@@ -129,6 +129,8 @@ let quota = next.await_result()?;
 
 String、Hash 与 ZSet 共提供九个 `*_idempotent` helper。nonce 不能为空；同一目标、结构成员与 nonce 在窗口内只结算一次，即使重放时改变方向或 delta 也返回首次结果。专用会话只在 `execute()` 提交；达到普通 Pipeline 的条数或字节上限会在入队前拒绝，尚未提交的整会话确定未发送。普通 `pipeline()` 不推断 nonce，也不会改变原命令语义。首次调用会确认账本布局；受管 Redis 仅预留本地指标，未显式配置且未调用时不会探测额外能力。
 
+首次调用 `h_decr_by_idempotent` 时，减量为零也会写入凭证。字段不存在时创建值为 `0` 的字段，已有整数字段保留原值。窗口内即使改用相同 nonce 增加 12，也只返回首次结果。直发和管线在两种账本布局下都遵守这一规则。
+
 `HASH_FIELD` 需要全部 master 支持 `HPEXPIRE`；`HASH_BUCKET` 使用时间桶；`AUTO` 只在全量响应明确确认命令不存在时选择时间桶。探测超时、ACL 拒绝、拓扑不稳或节点结果缺失会拒绝本次准备且不建立 marker，后续调用可重新探测。与 Java `LegacyV1` 共享账本还要求 key、Hash field 和 ZSet member 的序列化字节一致。
 
 单节点和集群的能力探测都校验 `COMMAND INFO HPEXPIRE` 的唯一响应及命令定义结构；仅唯一的 nil 项表示

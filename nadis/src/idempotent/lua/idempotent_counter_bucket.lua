@@ -58,7 +58,8 @@ if opType == 'HASH_DECR' then
     end
     if string.sub(delta, 1, 1) == '-' then
         delta = string.sub(delta, 2)
-    else
+    elseif delta ~= '0' then
+        -- 零步长仍登记首次结算，统一发送 Redis 整数协议接受的规范零。
         delta = '-' .. delta
     end
 end

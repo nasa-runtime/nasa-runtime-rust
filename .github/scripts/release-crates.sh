@@ -69,7 +69,7 @@ release_items() {
       items=(
         "config-boot@2.0.2"
         "hystrix@2.0.1"
-        "nadis@2.0.1"
+        "nadis@2.0.2"
         "nadisc-kubernetes@1.0.1"
         "nafka@2.0.4"
         "namapper-core@2.0.1"
@@ -182,10 +182,10 @@ PLAN
 patch_candidates() {
   local item
   local items
-  items="$(release_items new-update-storage-adapters) $(release_items update-application-runtime) $(release_items update-facade)" || return 1
+  items="$(release_items update-core-services)" || return 1
   for item in $items; do
     case "${item%@*}" in
-      nagrpc|napp|nasa)
+      nadis)
         printf '%s\n' "$item"
         ;;
     esac
