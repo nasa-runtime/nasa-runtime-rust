@@ -64,6 +64,62 @@ if opType == 'HASH_DECR' then
     end
 end
 
+-- 业务作用：在写入前区分真实零与被 Lua 数值接口舍入为零的极小分数。
+-- 参数说明:
+--   - key：目标有序集合。
+--   - field：参与结算的原始成员字节。
+-- 返回：成员缺失时返回零，否则返回原始分数。读取失败时由调用方拒绝本次结算。
+local function previousScore(key, field)
+    local score = redis.call('ZSCORE', key, field)
+    if score ~= 0 then
+        return score or 0
+    end
+
+    -- 文本回包不进入此分支。数值零可能掩盖非零尾数，按零两侧的成员数确认符号和真实零。
+    local rank = redis.call('ZRANK', key, field)
+    local negative = rank < redis.call('ZCOUNT', key, '-inf', '(0')
+    if not negative and rank < redis.call('ZCOUNT', key, '-inf', '0') then
+        return 0
+    end
+
+    -- 业务作用：用有序集合的排名判断绝对值上界，同分成员使用同一闭区间。
+    -- 参数说明:
+    --   - bound：候选非负分数。
+    -- 返回：原分数的绝对值不大于候选值时为真。
+    local function within(bound)
+        local text = string.format('%.17g', bound)
+        if negative then
+            return redis.call('ZCOUNT', key, '-inf', '(-' .. text) <= rank
+        end
+        return redis.call('ZCOUNT', key, '-inf', text) > rank
+    end
+
+    -- 仅在分数已被折为零时按 binary64 的指数和尾数定位，避免遍历整个有序集合。
+    -- 最小正数为 2^-1074，先确定覆盖绝对值的最小二次幂，再细分至相邻可表示值。
+    local low, high = -1075, 0
+    while high - low > 1 do
+        local mid = math.floor((low + high) / 2)
+        if within(2 ^ mid) then
+            high = mid
+        else
+            low = mid
+        end
+    end
+    low, high = 2 ^ low, 2 ^ high
+    for _ = 1, 52 do
+        local mid = (low + high) / 2
+        if mid == low or mid == high then
+            break
+        end
+        if within(mid) then
+            high = mid
+        else
+            low = mid
+        end
+    end
+    return negative and -high or high
+end
+
 -- 原生命令负责类型、数值、NaN 与 int64 越界校验；拒绝时不会写目标键。
 local result
 if opType == 'STR_INCR' then
@@ -73,7 +129,20 @@ elseif opType == 'STR_DECR' then
 elseif opType == 'HASH_INCR' or opType == 'HASH_DECR' then
     result = redis.pcall('HINCRBY', targetKey, member, delta)
 elseif opType == 'ZSET_INCR' then
+    -- 必须在修改分数前确认可读旧值。权限不足或目标类型错误时不得留下无凭证的写入。
+    local ok, previous = pcall(previousScore, targetKey, member)
+    if not ok then
+        return { 'REJECTED_COMMAND', '', tostring(previous) }
+    end
     result = redis.pcall('ZINCRBY', targetKey, delta, member)
+    if type(result) == 'number' then
+        -- 部分后端将极小分数转换为数值零，按同一原子脚本内的旧值和增量还原。
+        -- 17 位有效数字可往返 binary64，也让整数分数与首次回执均按文本传递。
+        if result == 0 then
+            result = previous + tonumber(delta)
+        end
+        result = string.format('%.17g', result)
+    end
 else
     return { 'REJECTED_OPERATION', '', '' }
 end
