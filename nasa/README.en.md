@@ -44,6 +44,18 @@ the complete statement in `NOTICE`.
 
 Existing Kafka consumers must migrate public APIs and configuration defaults; see the [migration requirements](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/docs/migration.en.md#migrate-kafka-source-and-configuration).
 
+## RedisJob and counters across Java, Rust and Go
+
+Use the same Redis source `primary`, namespace `billing`, manual job `wallet-sweep` and JSON schema `wallet-sweep`. Retry request `settle-42` with its original payload to recover the same Run ID while the record exists.
+
+| Client | Submit the request | Decrement a Hash field by zero |
+| --- | --- | --- |
+| Java | `scheduler.triggerJson("wallet-sweep", "settle-42", params)` | `proxy.hDecrByIdempotent(key, field, 0L, nonce)` |
+| Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
+| Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
+
+For shared counters, use the Java-compatible profile and the same layout marker (`redisProxy` for `primary`). A retry returns the original value. Keep Fanout cancellation and cleanup under one compatible coordinator implementation per source and namespace. See [setup, handlers, permissions and failure outcomes](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.en.md).
+
 ## Managed protocol hosting
 
 Enable `application` and `ws`, declare the `"ws"` component and install

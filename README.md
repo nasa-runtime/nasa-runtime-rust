@@ -8,6 +8,8 @@
 并通过事务、Inbox/Outbox、Saga 与有序消息处理支持可恢复的业务流程。应用按 feature 选择能力，
 使用已有的数据库和消息系统承载持久事实；各组件保留明确的资源、事务和失败边界。
 
+**Java、Rust 和 Go 可以共享 RedisJob 任务记录和 nonce 计数凭证。** [三端接入与调用示例](nadis/docs/redis-interop.md)介绍如何跨语言提交、重试和处理 Fanout。
+
 受管长连接把监听、连接容量、首次认证期限和任务排空交给 `naws`，应用可使用内置消息模型，
 也可接管原始 TCP/WebSocket 连接并定义自己的协议。动态 ProtocolBytes schema、共享接收预算和
 独立资源指标支持配置驱动的连接服务；路由、订阅和业务授权仍由应用负责。
@@ -59,6 +61,18 @@ secret/TLS 与本地文件监听。业务提交配置与 handler，框架在接�
 隔离命令由本代 Application 统一拥有，停机等待在途责任，旧句柄不能重新开放。
 
 采用 Kafka 能力的现有应用需要完成公开 API 与默认配置迁移，详见[迁移要求](docs/migration.md#kafka-源码与配置迁移)。
+
+## Java、Rust 和 Go 的 RedisJob 与计数互通
+
+三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
+
+| 端 | 提交手工任务 | Hash 字段减零 |
+| --- | --- | --- |
+| Java | `scheduler.triggerJson("wallet-sweep", "settle-42", params)` | `proxy.hDecrByIdempotent(key, field, 0L, nonce)` |
+| Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
+| Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
+
+共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](nadis/docs/redis-interop.md)。
 
 ## 受管协议与资源边界
 
