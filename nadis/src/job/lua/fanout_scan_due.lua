@@ -13,7 +13,12 @@ for keyIndex = 2, #KEYS do
     local due = redis.call('ZRANGEBYSCORE', key, '-inf', now, 'WITHSCORES', 'LIMIT', 0, limit)
     local nextEntry = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
     result[#result + 1] = nextEntry[2] or ''
-    result[#result + 1] = tostring(#due / 2)
+    -- WITHSCORES 必须按成员和分数成对返回，残缺记录会使后续索引的游标错位。
+    if #due % 2 ~= 0 then
+        return redis.error_reply('ERR incomplete fanout due entry')
+    end
+    -- 部分 Lua 运行时把除法结果转为带小数点的文本，协议中的成员数必须是十进制整数。
+    result[#result + 1] = string.format('%.0f', #due / 2)
     for index = 1, #due do
         result[#result + 1] = due[index]
     end
