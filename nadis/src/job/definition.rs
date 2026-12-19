@@ -9,7 +9,7 @@ use crate::job::identifiers::worker_key;
 use crate::job::model::{
     JobConcurrency, JobFanoutFailurePolicy, JobMisfire, JobScheduleType, JobTrigger, JobWireCodec,
 };
-use crate::job::names::require_name;
+use crate::job::names::{qualifier_or_primary, require_name};
 use crate::job::trigger::validate_cron_compatibility;
 
 /// 已冻结并校验的任务定义；字段私有，只能经 builder 构造以保证不变量与摘要一致。
@@ -341,7 +341,7 @@ impl JobDefinitionBuilder {
     /// 业务作用：把定义强路由到指定 Redis source；运行期不会按 Handler 结果改选数据源。
     ///
     /// 参数说明：
-    /// - `qualifier`: 语言无关 source id；空值规范化为 `primary`。
+    /// - `qualifier`：来源名，构造定义时仅裁剪外侧普通空格，空值采用 `primary`，控制字符被拒绝。
     ///
     /// 返回：更新后的 builder。
     pub fn qualifier(mut self, qualifier: impl Into<String>) -> Self {
@@ -549,15 +549,8 @@ impl JobDefinitionBuilder {
     ///
     /// 返回：定义合法时返回冻结定义；名称非法、调度声明冲突、正数字段非正或线编码为空时返回配置错误。
     pub fn build(self) -> Result<JobDefinition> {
-        let qualifier_source = if self.qualifier.trim().is_empty() {
-            "primary"
-        } else {
-            self.qualifier.trim()
-        };
-        let qualifier = require_name(qualifier_source, "qualifier")?;
-        if qualifier.contains(':') {
-            return Err(cfg("qualifier 不得包含 ':'"));
-        }
+        // 任务摘要和运行时必须使用同一来源身份，不能先裁掉非法字符再交给来源表。
+        let qualifier = qualifier_or_primary(&self.qualifier)?;
         let name = require_name(&self.name, "name")?;
         // FANOUT_ONLY 或未显式给出 Worker 名时回退为任务名，避免空能力名破坏 dispatch 路由键。
         let worker_source = if self.trigger == JobTrigger::FanoutOnly

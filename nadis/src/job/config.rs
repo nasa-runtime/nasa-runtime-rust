@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{NasaRedisError, Result};
 use crate::job::model::{JobPubSubMode, JobSerialOverflowPolicy};
+use crate::job::source::JobSourceId;
 
 /// 当前支持的持久协议版本；注册表和共享 Stream 不协商消费者兼容范围，禁止仅调高版本进行滚动切换。
 const SUPPORTED_PROTOCOL_VERSION: u32 = 1;
@@ -227,7 +228,10 @@ impl JobConfig {
     /// 返回：全部门禁成立时成功；协议版本、容量、时间关系或类型开关非法时返回配置错误。
     pub fn validate(&self) -> Result<()> {
         for (qualifier, source) in &self.sources {
-            crate::job::source::JobSourceId::new(qualifier)?;
+            // 原始配置表按键精确匹配，非规范键会让禁用或覆盖配置失效，必须在启动前拒绝。
+            if JobSourceId::new(qualifier)?.as_str() != qualifier {
+                return Err(cfg("job sources 的键必须使用规范来源名称"));
+            }
             if source.overrides.contains_key("application_name")
                 || source.overrides.contains_key("instance_identity")
             {
@@ -372,13 +376,16 @@ impl JobConfig {
     /// 业务作用：把根级默认与指定 source 的稀疏覆盖合并成独立冻结配置。
     ///
     /// 参数说明：
-    /// - `qualifier`: 计划实际引用的 canonical source id。
+    /// - `qualifier`：计划实际引用的来源名，校验原文后按规范标识匹配覆盖项。
     /// - `client_namespace`: 该 RedisClient 自身命名空间；根级未配置 namespace 时作为默认值。
     ///
     /// 返回：根配置和合并配置均通过门禁时返回独立配置；禁用数据源、身份覆盖、未知字段或非法值返回错误。
     pub fn resolve_source(&self, qualifier: &str, client_namespace: &str) -> Result<Self> {
         // 合并后会清除稀疏来源表，必须先检查原始覆盖，防止执行器身份约束随来源信息丢失。
         self.validate()?;
+        // 直接解析来源时也要校验原文，避免非法名称绕过逐源关闭并继承根配置。
+        let source_id = JobSourceId::new(qualifier)?;
+        let qualifier = source_id.as_str();
         let source = self.sources.get(qualifier);
         if source.and_then(|value| value.enabled) == Some(false) {
             return Err(crate::job::JobError::SourceDisabled(qualifier.to_owned()).into());
@@ -452,7 +459,7 @@ impl JobConfigBuilder {
     where
         F: FnOnce(JobSourceConfigBuilder) -> JobSourceConfigBuilder,
     {
-        let source_id = crate::job::source::JobSourceId::new(qualifier)?;
+        let source_id = JobSourceId::new(qualifier)?;
         if self.config.sources.contains_key(source_id.as_str()) {
             return Err(cfg(&format!("job source {} 重复配置", source_id.as_str())));
         }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::client::RedisClient;
 use crate::error::Result;
-use crate::job::names::require_name;
+use crate::job::names::qualifier_or_primary;
 
 /// 语言无关的 Redis Job source id；排序顺序用于确定准备、启动与反向停机次序。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -15,22 +15,11 @@ impl JobSourceId {
     /// 业务作用：规范化并校验 Job source id；空值表示默认 source，持久协议固定写 `primary`。
     ///
     /// 参数说明：
-    /// - `value`: 外部 source 名称。
+    /// - `value`：原始来源名称，外侧只允许普通空格。
     ///
     /// 返回：合法 canonical id；非法字符、冒号或超长返回配置错误。
     pub fn new(value: &str) -> Result<Self> {
-        let value = if value.trim().is_empty() {
-            "primary"
-        } else {
-            value.trim()
-        };
-        let value = require_name(value, "qualifier")?;
-        if value.contains(':') {
-            return Err(
-                crate::job::JobError::Config("job qualifier 不得包含 ':'".to_owned()).into(),
-            );
-        }
-        Ok(Self(value))
+        qualifier_or_primary(value).map(Self)
     }
 
     /// 业务作用：返回持久协议使用的 canonical source 文本。

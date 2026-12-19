@@ -5,6 +5,39 @@ use crate::error::{NasaRedisError, Result};
 /// 名称最大字节数；首字符外的部分允许有界 ASCII 标识字符。
 const MAX_NAME_BYTES: usize = 128;
 
+/// 业务作用：为允许省略来源的配置与任务定义选择默认来源，保持两处的身份规则一致。
+///
+/// 参数说明：
+/// - `value`：未裁剪的来源名称。
+///
+/// 返回：空串或纯普通空格采用 `primary`，其余名称经来源校验后返回，非法拼写直接拒绝。
+pub(crate) fn qualifier_or_primary(value: &str) -> Result<String> {
+    // 换行等控制字符不能作为省略来源的依据，否则错误配置会取得默认源权限。
+    if value.trim_matches(' ').is_empty() {
+        return Ok("primary".to_owned());
+    }
+    require_qualifier(value)
+}
+
+/// 业务作用：在来源登记、调度路由和键布局之间统一校验来源原文，避免非法拼写落到已有来源。
+///
+/// 参数说明：
+/// - `value`：调用方提供的来源名称，允许外侧普通空格。
+///
+/// 返回：合法时返回规范标识，控制字符、非 ASCII 字符、空名称或包含冒号时拒绝。
+pub(crate) fn require_qualifier(value: &str) -> Result<String> {
+    // 普通名称会裁剪多种空白，必须先排除控制字符及非 ASCII 空白，避免来源身份被改写。
+    if !value.bytes().all(|b| matches!(b, b' '..=b'~')) {
+        return Err(err("qualifier", "只允许可打印的 ASCII 字符"));
+    }
+    let name = require_name(value, "qualifier")?;
+    // 冒号用于分隔来源和命名空间，来源不能占用这条边界。
+    if name.contains(':') {
+        return Err(err("qualifier", "不得包含 ':'"));
+    }
+    Ok(name)
+}
+
 /// 业务作用：校验一个 Job 名称或命名空间，去除首尾空白后必须满足固定 ASCII 名称合同。
 ///
 /// 参数说明：

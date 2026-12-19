@@ -8,7 +8,7 @@
 
 use crate::error::Result;
 use crate::job::identifiers::worker_key;
-use crate::job::names::require_name;
+use crate::job::names::{require_name, require_qualifier};
 
 /// FNV-1a 32 位偏移基。
 const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
@@ -32,7 +32,7 @@ impl JobKeyspace {
     /// 业务作用：构造键模型；namespace 校验合法且分片/桶数为正时冻结持久布局。
     ///
     /// 参数说明：
-    /// - `qualifier`：语言无关的 source id，校验后禁止冒号，避免前缀边界歧义。
+    /// - `qualifier`：显式来源标识，外侧仅允许普通空格，禁止控制字符和冒号。
     /// - `namespace`：任务命名空间，校验并移除首尾空白后冻结。
     /// - `shard_count`：调度分片总数，必须大于零。
     /// - `fanout_bucket_count`：Fanout 桶总数，必须大于零。
@@ -44,12 +44,7 @@ impl JobKeyspace {
         shard_count: u32,
         fanout_bucket_count: u32,
     ) -> Result<Self> {
-        let qualifier = require_name(qualifier, "qualifier")?;
-        if qualifier.contains(':') {
-            return Err(
-                crate::job::JobError::Config("job qualifier 不得包含 ':'".to_owned()).into(),
-            );
-        }
+        let qualifier = require_qualifier(qualifier)?;
         let namespace = require_name(namespace, "namespace")?;
         if shard_count == 0 {
             return Err(
