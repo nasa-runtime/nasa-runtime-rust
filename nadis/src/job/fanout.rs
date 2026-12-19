@@ -568,6 +568,16 @@ pub struct FanoutRepository {
 }
 
 impl FanoutRepository {
+    /// 业务作用：向控制入口提供已核对客户端来源的键空间，防止普通任务与分片跨源组合。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仓库绑定正确时借用完整布局，客户端来源冲突时拒绝组合。
+    pub(crate) fn bound_keyspace(&self) -> Result<&JobKeyspace> {
+        self.keyspace.bound_client(&self.client)?;
+        Ok(&self.keyspace)
+    }
+
     /// 业务作用：绑定连接、键模型与配置，创建 Fanout 数据模型仓库。
     ///
     /// 参数说明：
@@ -595,7 +605,7 @@ impl FanoutRepository {
     /// - `contract`: 本次冻结的目标 Worker、合同、schema、编码与失败策略。
     /// - `shard_total`: 分片总数。
     ///
-    /// 返回：首次建立返回 `Ok`；同快照重放返回 `Adopted`；绑定了不同快照返回 `Conflict`。
+    /// 返回：来源不符时在发命令前拒绝。首次建立返回 `Ok`；同快照重放返回 `Adopted`；绑定了不同快照返回 `Conflict`。
     #[allow(clippy::too_many_arguments)]
     pub async fn begin(
         &self,
@@ -607,6 +617,8 @@ impl FanoutRepository {
         contract: &FanoutContract,
         shard_total: i64,
     ) -> Result<FanoutBeginOutcome> {
+        // 根定义决定普通任务的调度分片，来源不符时不能建立桶意图。
+        root_definition.require_source(&self.keyspace, &self.client)?;
         let root_shard = self.keyspace.schedule_shard(root_definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.fanout_root(fanout_id).into_bytes(),
@@ -644,7 +656,13 @@ impl FanoutRepository {
             self.keyspace.qualifier().as_bytes().to_vec(),
         ];
         // 先冻结快照和创建截止，后续分批写入中断时才能由持久 intent 接续或收敛。
-        let raw = eval(&self.client, &FANOUT_BEGIN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_BEGIN,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "ADOPTED" => FanoutBeginOutcome::Adopted,
@@ -721,7 +739,13 @@ impl FanoutRepository {
                     payload.into_bytes(),
                 ]);
             }
-            let raw = eval(&self.client, &FANOUT_ADD_SHARDS, &keys, &argv).await?;
+            let raw = eval(
+                self.keyspace.bound_client(&self.client)?,
+                &FANOUT_ADD_SHARDS,
+                &keys,
+                &argv,
+            )
+            .await?;
             let code = raw.first().map(value_to_string).unwrap_or_default();
             match code.as_str() {
                 "STATE_MISMATCH" => return Ok(FanoutAddShardsOutcome::StateMismatch),
@@ -753,7 +777,7 @@ impl FanoutRepository {
         ];
         // 在同桶内复验 shard 已齐全后才发布提交状态，禁止投递半创建批次。
         let raw = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &FANOUT_COMMIT,
             &keys,
             &[fanout_id.as_bytes().to_vec()],
@@ -779,7 +803,13 @@ impl FanoutRepository {
     /// 返回：根存在时返回投影；不存在返回 `None`；字段数不符合合同时 fail-closed。
     pub async fn read_root(&self, fanout_id: &str) -> Result<Option<FanoutRoot>> {
         let key = self.keyspace.fanout_root(fanout_id).into_bytes();
-        let raw = eval(&self.client, &READ_FANOUT_ROOT, &[key], &[]).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &READ_FANOUT_ROOT,
+            &[key],
+            &[],
+        )
+        .await?;
         if raw.is_empty() {
             return Ok(None);
         }
@@ -822,7 +852,13 @@ impl FanoutRepository {
     /// 返回：shard 存在时返回投影；不存在返回 `None`；字段数不符合合同时 fail-closed。
     pub async fn read_shard(&self, fanout_id: &str, seq: i64) -> Result<Option<FanoutShard>> {
         let key = self.keyspace.fanout_shard(fanout_id, seq).into_bytes();
-        let raw = eval(&self.client, &READ_FANOUT_SHARD, &[key], &[]).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &READ_FANOUT_SHARD,
+            &[key],
+            &[],
+        )
+        .await?;
         if raw.is_empty() {
             return Ok(None);
         }
@@ -866,15 +902,17 @@ impl FanoutRepository {
     /// 参数说明：
     /// - `fanout_id`: Fanout 标识。
     /// - `snapshot`：冻结快照，成员数量确定首次投递要读取的连续 shard 序号范围。
-    /// - `_definition`：保留的根定义参数；投递期限取持久根记录，当前调用不读取该参数。
+    /// - `definition`：核对投递所属的来源，投递期限仍取持久根记录。
     ///
-    /// 返回：全部批次成功返回累计投递数与投递游标；根未提交返回 `NotCommitted`。只投递当前 assignment 且尚无 inbox 消息的 shard。
+    /// 返回：来源不符时在发命令前拒绝。全部批次成功返回累计投递数与投递游标；根未提交返回 `NotCommitted`。只投递当前 assignment 且尚无 inbox 消息的 shard。
     pub async fn deliver_batch(
         &self,
         fanout_id: &str,
         snapshot: &ClusterSnapshot,
-        _definition: &JobDefinition,
+        definition: &JobDefinition,
     ) -> Result<FanoutDeliverOutcome> {
+        // 在首批投递前核实来源，防止部分分片已写入错误来源的收件流。
+        definition.require_source(&self.keyspace, &self.client)?;
         let batch_size = self.config.fanout_delivery_batch_size.max(1) as usize;
         let mut delivered_total = 0_i64;
         let mut delivery_cursor = 0_i64;
@@ -980,7 +1018,13 @@ impl FanoutRepository {
                 ]);
             }
             // 由同桶脚本先建立 inbox 与回执期限，再发通知；通知丢失仍有持久恢复入口。
-            let raw = eval(&self.client, &FANOUT_DELIVER_BATCH, &keys, &argv).await?;
+            let raw = eval(
+                self.keyspace.bound_client(&self.client)?,
+                &FANOUT_DELIVER_BATCH,
+                &keys,
+                &argv,
+            )
+            .await?;
             let code = raw.first().map(value_to_string).unwrap_or_default();
             match code.as_str() {
                 "NOT_COMMITTED" => return Ok(FanoutDeliverOutcome::NotCommitted),
@@ -1008,7 +1052,7 @@ impl FanoutRepository {
     /// - `assignment_epoch`: 当前 assignment epoch，必须与 shard 记录一致。
     /// - `origin_executor_id`: 发起执行器身份（从 shard 记录读得），决定回执频道。
     ///
-    /// 返回：接收成功返回权威时刻与 start 可见截止；根未提交/已接收/状态或 assignment 不符返回对应结局。
+    /// 返回：来源不符时在发命令前拒绝。接收成功返回权威时刻与 start 可见截止；根未提交/已接收/状态或 assignment 不符返回对应结局。
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_shard(
         &self,
@@ -1020,6 +1064,8 @@ impl FanoutRepository {
         assignment_epoch: i64,
         origin_executor_id: &str,
     ) -> Result<FanoutAcceptOutcome> {
+        // 持久回执会撤除重发索引，仅允许本来源的处理器接收。
+        definition.require_source(&self.keyspace, &self.client)?;
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.fanout_root(fanout_id).into_bytes(),
             self.keyspace.fanout_shard(fanout_id, seq).into_bytes(),
@@ -1048,7 +1094,13 @@ impl FanoutRepository {
             definition.wire_codecs().as_bytes().to_vec(),
         ];
         // 接收前必须在脚本中复验来源、合同和 assignment；旧代次通知不能取得新代次接收权。
-        let raw = eval(&self.client, &FANOUT_ACCEPT_SHARD, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_ACCEPT_SHARD,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "NOT_COMMITTED" => FanoutAcceptOutcome::NotCommitted,
@@ -1101,7 +1153,13 @@ impl FanoutRepository {
             root.failure_policy.as_bytes().to_vec(),
             self.config.max_scan_interval_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &FANOUT_RETRY_RECEIPT, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_RETRY_RECEIPT,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "STALE" => FanoutReceiptRetryOutcome::Stale,
@@ -1155,7 +1213,13 @@ impl FanoutRepository {
             root.failure_policy.as_bytes().to_vec(),
             self.config.max_scan_interval_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &FANOUT_PROMOTE_READY, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_PROMOTE_READY,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "STALE" => FanoutReadyPromoteOutcome::Stale,
@@ -1224,7 +1288,13 @@ impl FanoutRepository {
             },
         ];
         // 容量等待不能绕过 assignment CAS，也不能把执行槽不足归因为执行器失联。
-        let raw = eval(&self.client, &FANOUT_DEFER_READY, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_DEFER_READY,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "STALE" => FanoutReadyDeferOutcome::Stale,
@@ -1251,7 +1321,7 @@ impl FanoutRepository {
     /// - `assignment_epoch`: 当前 assignment epoch，必须与 shard 记录一致。
     /// - `message_id`: 当前 inbox 消息 ID，随领取一并 ACK/删除。
     ///
-    /// 返回：成功返回 Started/Adopted 及 attempt、token、租约；根未提交、assignment 或 fencing 不符返回对应结局。
+    /// 返回：来源不符时在发命令前拒绝。成功返回 Started/Adopted 及 attempt、token、租约；根未提交、assignment 或 fencing 不符返回对应结局。
     /// 与普通 Run 共用同一 `start_run` 内核，不分叉。
     #[allow(clippy::too_many_arguments)]
     pub async fn start_shard(
@@ -1264,6 +1334,8 @@ impl FanoutRepository {
         assignment_epoch: i64,
         message_id: &str,
     ) -> Result<StartOutcome> {
+        // 分片持权前核验来源，避免同名 Worker 把其它源的合同用于本次领取。
+        definition.require_source(&self.keyspace, &self.client)?;
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.fanout_shard(fanout_id, seq).into_bytes(),
             self.keyspace.fanout_leases(fanout_id).into_bytes(),
@@ -1303,7 +1375,13 @@ impl FanoutRepository {
             definition.wire_codecs().as_bytes().to_vec(),
         ];
         // 执行权、租约与 inbox 确认由同一脚本提交；调用方只能在权威结局允许时进入 Handler。
-        let raw = eval(&self.client, &START_RUN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &START_RUN,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_start(&raw)
     }
 
@@ -1334,7 +1412,13 @@ impl FanoutRepository {
             attempt_token.to_string().into_bytes(),
             self.config.lease_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &RENEW_RUN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &RENEW_RUN,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_renew(&raw)
     }
 
@@ -1351,7 +1435,7 @@ impl FanoutRepository {
     /// - `result_code`: Handler 结果码。
     /// - `summary`：原样写入的结果摘要，调用方须保证有界且不包含敏感载荷。
     ///
-    /// 返回：提交成功返回 shard 下一状态与权威时刻；owner/token/assignment 不符返回对应结局，迟到提交不覆盖新 attempt。
+    /// 返回：来源不符时在发命令前拒绝。提交成功返回 shard 下一状态与权威时刻；owner/token/assignment 不符返回对应结局，迟到提交不覆盖新 attempt。
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_shard(
         &self,
@@ -1365,6 +1449,8 @@ impl FanoutRepository {
         result_code: JobResultCode,
         summary: &str,
     ) -> Result<FinishOutcome> {
+        // 写入分片结果会推进根计数，先确认重试与终态策略来自当前来源。
+        definition.require_source(&self.keyspace, &self.client)?;
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.fanout_shard(fanout_id, seq).into_bytes(),
             self.keyspace.fanout_leases(fanout_id).into_bytes(),
@@ -1392,7 +1478,13 @@ impl FanoutRepository {
             self.keyspace.execution_key(fanout_id, seq).into_bytes(),
         ];
         // 完成提交必须复验 owner、token 和 assignment；迟到结果不能覆盖新尝试或重复累计根计数。
-        let raw = eval(&self.client, &FINISH_RUN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FINISH_RUN,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_finish(&raw)
     }
 
@@ -1403,15 +1495,38 @@ impl FanoutRepository {
     ///
     /// 返回：根存在返回状态与定位字段；不存在返回 `NotFound`。
     pub async fn watch_root(&self, fanout_id: &str) -> Result<FanoutWatchRootOutcome> {
+        self.watch_root_for(fanout_id, None).await
+    }
+
+    /// 业务作用：按调用者持有的普通删除责任判读永久缺席保护，普通看门继续观察原状态。
+    /// 参数说明：
+    /// - `fanout_id`：已按原尝试定位的桶。
+    /// - `absence_intent`：删除候选按原普通创建材料重算的摘要，普通看门传入空值。
+    /// 返回：根观察或无执行权的缺席结果，保护不完整时拒绝回填。
+    pub(crate) async fn watch_root_for(
+        &self,
+        fanout_id: &str,
+        absence_intent: Option<&str>,
+    ) -> Result<FanoutWatchRootOutcome> {
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.fanout_root(fanout_id).into_bytes(),
             self.keyspace.fanout_roots(fanout_id).into_bytes(),
         ];
-        let argv: Vec<Vec<u8>> = vec![
+        let mut argv: Vec<Vec<u8>> = vec![
             fanout_id.as_bytes().to_vec(),
             self.config.max_scan_interval_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &FANOUT_WATCH_ROOT, &keys, &argv).await?;
+        if let Some(intent) = absence_intent {
+            argv.push(b"JOB_DELETED".to_vec());
+            argv.push(intent.as_bytes().to_vec());
+        }
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_WATCH_ROOT,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "NOT_FOUND" => FanoutWatchRootOutcome::NotFound,
@@ -1440,7 +1555,7 @@ impl FanoutRepository {
             self.keyspace.fanout_roots(fanout_id).into_bytes(),
         ];
         let raw = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &FANOUT_MARK_RECONCILED,
             &keys,
             &[fanout_id.as_bytes().to_vec()],
@@ -1475,7 +1590,7 @@ impl FanoutRepository {
             next_cursor.to_string().into_bytes(),
         ];
         let raw = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &FANOUT_ADVANCE_CAPABILITY_CURSOR,
             &[self.keyspace.fanout_root(fanout_id).into_bytes()],
             &argv,
@@ -1511,7 +1626,13 @@ impl FanoutRepository {
             fanout_id.as_bytes().to_vec(),
             self.config.fanout_retention_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &FANOUT_FAIL_CREATING, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_FAIL_CREATING,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "STATE_MISMATCH" => FanoutFailCreatingOutcome::StateMismatch,
@@ -1561,7 +1682,13 @@ impl FanoutRepository {
             result_summary.as_bytes().to_vec(),
             self.config.fanout_retention_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &FANOUT_AGGREGATE, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_AGGREGATE,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "ALREADY_COMPLETED" => FanoutAggregateOutcome::AlreadyCompleted,
@@ -1640,7 +1767,13 @@ impl FanoutRepository {
             self.config.fanout_capacity_wait_ms.to_string().into_bytes(),
         ];
         // 在持久脚本中复验旧目标、epoch 与模式证据，成功后才使新目标取得下一 assignment。
-        let raw = eval(&self.client, &FANOUT_REASSIGN_SHARD, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_REASSIGN_SHARD,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "BUSY" => FanoutReassignOutcome::Busy,
@@ -1702,7 +1835,13 @@ impl FanoutRepository {
             root.cleanup_cursor.to_string().into_bytes(),
         ];
         // 键列表与观察游标一并提交；并发清理已推进时必须零写入返回，不能用旧键推进新游标。
-        let raw = eval(&self.client, &FANOUT_CLEANUP, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_CLEANUP,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "STATE_MISMATCH" => FanoutCleanupOutcome::StateMismatch,
@@ -1778,7 +1917,13 @@ impl FanoutRepository {
             INBOX_GROUP.as_bytes().to_vec(),
             self.config.min_scan_interval_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &FANOUT_CANCEL_BATCH, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_CANCEL_BATCH,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         let tag = raw.get(1).map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
@@ -1805,7 +1950,7 @@ impl FanoutRepository {
     /// - `shard`: shard 投影，提供 seq 与 Worker 名。
     /// - `definition`：目标 Worker 定义，提供重试上限与重试延迟基数。
     ///
-    /// 返回：恢复成功返回下一状态与可选唤醒延迟；租约未到期返回 `NotDue`；状态或索引不一致返回 `Stale`。
+    /// 返回：来源不符时在发命令前拒绝。恢复成功返回下一状态与可选唤醒延迟；租约未到期返回 `NotDue`；状态或索引不一致返回 `Stale`。
     /// 与普通 Run 共用同一 `recover_expired` 内核，不分叉。
     pub async fn recover_shard(
         &self,
@@ -1813,6 +1958,8 @@ impl FanoutRepository {
         shard: &FanoutShard,
         definition: &JobDefinition,
     ) -> Result<RecoverOutcome> {
+        // 到期处理会撤权或改派，不能套用其它来源的重试预算。
+        definition.require_source(&self.keyspace, &self.client)?;
         self.recover_shard_with_mode(
             root,
             shard,
@@ -1886,7 +2033,13 @@ impl FanoutRepository {
             Vec::new(),
         ];
         // 旧投影不能直接撤权；服务端按当前租约和根状态复验，再撤销旧 owner 并推进恢复结局。
-        let raw = eval(&self.client, &RECOVER_EXPIRED, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &RECOVER_EXPIRED,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_recover(&raw)
     }
 
@@ -1906,7 +2059,13 @@ impl FanoutRepository {
             self.keyspace.fanout_gc_at(bucket).into_bytes(),
         ];
         let argv: Vec<Vec<u8>> = vec![self.config.scan_batch_size.to_string().into_bytes()];
-        let raw = eval(&self.client, &FANOUT_SCAN_DUE, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_SCAN_DUE,
+            &keys,
+            &argv,
+        )
+        .await?;
         if raw.len() < 2 {
             return Err(protocol("fanout_scan_due 返回缺少时间头"));
         }

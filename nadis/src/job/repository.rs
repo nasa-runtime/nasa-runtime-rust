@@ -54,6 +54,8 @@ static PROMOTE_VISIBLE: JobScript = JobScript::new(include_str!("lua/promote_vis
 /// 请求取消普通 Run 的脚本。
 static REQUEST_CANCEL: JobScript = JobScript::new(include_str!("lua/request_cancel.lua"));
 /// Fanout 根未按时提交时收敛普通根 Run 的脚本。
+static SEAL_ABSENT_CREATION: JobScript =
+    JobScript::new(include_str!("lua/seal_absent_native_fanout_creation.lua"));
 static FAIL_WAITING_CREATION: JobScript =
     JobScript::new(include_str!("lua/fail_waiting_creation.lua"));
 /// 暂停任务新自动触发的脚本。
@@ -505,7 +507,7 @@ pub enum FailWaitingOutcome {
         /// 供调度器重新唤醒的延迟毫秒；无则为 `None`。
         wake_delay_ms: Option<i64>,
     },
-    /// Run 不在 FANOUT_CREATING，收敛无效。
+    /// Run 已离开创建阶段、删除边界已覆盖原修订或普通证据不完整。
     StateMismatch,
     /// 创建截止点尚未到达，收敛请求过早。
     NotDue {
@@ -590,6 +592,8 @@ pub struct JobReapOutcome {
 /// 删除收敛中一个到期 Fanout 根的跨 slot 定位证据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JobReapFanoutRequest {
+    /// 普通删除候选包含的原创建意图摘要，仅用于复验永久缺席屏障。
+    pub(crate) absence_intent: String,
     /// 普通根任务名。
     pub(crate) job_name: String,
     /// 普通根 Run 标识。
@@ -612,6 +616,26 @@ pub struct JobRepository {
 }
 
 impl JobRepository {
+    /// 业务作用：向控制入口提供已核对客户端来源的键空间，防止普通任务与分片跨源组合。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：仓库绑定正确时借用完整布局，客户端来源冲突时拒绝组合。
+    pub(crate) fn bound_keyspace(&self) -> Result<&JobKeyspace> {
+        self.keyspace.bound_client(&self.client)?;
+        Ok(&self.keyspace)
+    }
+
+    /// 业务作用：在读取任务或向 Redis 提交操作前核对定义归属，避免跨源使用同名任务的状态。
+    ///
+    /// 参数说明：
+    /// - `definition`：调用方指定的任务定义。
+    ///
+    /// 返回：来源与仓库键空间及客户端一致时允许操作，否则返回来源不匹配。
+    pub(crate) fn require_definition_source(&self, definition: &JobDefinition) -> Result<()> {
+        definition.require_source(&self.keyspace, &self.client)
+    }
+
     /// 业务作用：返回当前 source 冻结的调度分片数，供命名空间控制面逐分片传播状态。
     ///
     /// 参数说明: 无。
@@ -678,7 +702,7 @@ impl JobRepository {
     /// 时间分量或毫秒范围非法时在删除前拒绝；后续步骤失败不会撤销已完成删除。
     /// 时间裁剪按读取时的边界最多选择配置批量的过期项。
     async fn trim_completion_key(&self, key: &str) -> Result<CompletionTrimOutcome> {
-        let mut connection = self.client.conn();
+        let mut connection = self.keyspace.bound_client(&self.client)?.conn();
         let (seconds, micros): (i64, i64) = redis::cmd("TIME")
             .query_async(&mut connection)
             .await
@@ -766,7 +790,7 @@ impl JobRepository {
             self.config.pubsub_mode.wire_name(),
         );
         let raw = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &JOB_LAYOUT,
             &[self.keyspace.layout_marker().into_bytes()],
             &[fingerprint.as_bytes().to_vec()],
@@ -826,7 +850,7 @@ impl JobRepository {
             crate::job::trigger::CRON_TZDB_VERSION,
         );
         let runtime = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &JOB_LAYOUT,
             &[self.keyspace.runtime_layout_marker().into_bytes()],
             &[runtime_fingerprint.into_bytes()],
@@ -874,7 +898,7 @@ impl JobRepository {
                 names.extend(["PUBLISH", "SUBSCRIBE", "UNSUBSCRIBE"]);
             }
         }
-        let supported = match self.client.conn() {
+        let supported = match self.keyspace.bound_client(&self.client)?.conn() {
             Conn::Single(mut connection) => {
                 let command = command_info(&names);
                 command
@@ -927,7 +951,7 @@ impl JobRepository {
     /// - `request_id`: 调用方幂等请求标识，按名称合同校验。
     /// - `payload`: 业务参数载荷，必须匹配已登记 Worker 的线编码与 schema。
     ///
-    /// 返回：首次触发返回 Run 与消息 ID；重复 requestId 返回既有 Run；任务/命名空间未启用或不存在返回
+    /// 返回：来源不符时在发命令前拒绝。首次触发返回 Run 与消息 ID；重复 requestId 返回既有 Run；任务/命名空间未启用或不存在返回
     /// 对应结局；载荷超限或契约不符时在发命令前拒绝。
     pub async fn manual_fire(
         &self,
@@ -935,6 +959,8 @@ impl JobRepository {
         request_id: &str,
         payload: &JobPayload,
     ) -> Result<ManualFireOutcome> {
+        // 手工请求号只在本来源内去重，错用定义会在另一源生成独立的 Run。
+        self.require_definition_source(definition)?;
         let request_id = require_name(request_id, "requestId")?;
         // 载荷契约在发命令前复验：超过参数上限或线编码/schema 与登记定义不符的载荷不能进入执行链。
         if payload.bytes().len() > self.config.max_parameter_bytes as usize {
@@ -975,7 +1001,13 @@ impl JobRepository {
             shard.to_string().into_bytes(),
             definition.name().as_bytes().to_vec(),
         ];
-        let raw = eval(&self.client, &MANUAL_FIRE, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &MANUAL_FIRE,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_manual_fire(&raw, run_id)
     }
 
@@ -989,7 +1021,13 @@ impl JobRepository {
     pub async fn read_run(&self, job_name: &str, run_id: &str) -> Result<Option<JobRun>> {
         let shard = self.keyspace.schedule_shard(job_name);
         let key = self.keyspace.run(shard, run_id).into_bytes();
-        let raw = eval(&self.client, &READ_RUN, &[key], &[]).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &READ_RUN,
+            &[key],
+            &[],
+        )
+        .await?;
         if raw.is_empty() {
             return Ok(None);
         }
@@ -1013,7 +1051,13 @@ impl JobRepository {
             b"SCHEDULE".to_vec(),
             self.keyspace.shard_prefix(shard).into_bytes(),
         ];
-        let raw = eval(&self.client, &SCAN_DUE, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &SCAN_DUE,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_schedule_scan(&raw)
     }
 
@@ -1046,7 +1090,7 @@ impl JobRepository {
     /// 返回：Run 存在时返回投影；不存在返回 `None`；字段异常 fail-closed。
     pub async fn read_run_at_shard(&self, shard: u32, run_id: &str) -> Result<Option<JobRun>> {
         let raw = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &READ_RUN,
             &[self.keyspace.run(shard, run_id).into_bytes()],
             &[],
@@ -1070,7 +1114,13 @@ impl JobRepository {
             Vec::new(),
             Vec::new(),
         ];
-        let raw = eval(&self.client, &SCAN_DUE, &[key.into_bytes()], &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &SCAN_DUE,
+            &[key.into_bytes()],
+            &argv,
+        )
+        .await?;
         interpret_index_scan(&raw)
     }
 
@@ -1083,7 +1133,7 @@ impl JobRepository {
     /// - `skip_run`: 误触发跳过时为真，只推进调度时刻不创建 Run。
     /// - `misfire`: 记为补偿触发时为真，triggerType 用 `MISFIRE`，据此派生独立 runId。
     ///
-    /// 返回：首次创建返回 Run 与消息 ID；重放返回既有 Run；未到期/需重算/状态或修订不符时返回对应结局，均不覆盖新 attempt。
+    /// 返回：来源不符时在发命令前拒绝。首次创建返回 Run 与消息 ID；重放返回既有 Run；未到期/需重算/状态或修订不符时返回对应结局，均不覆盖新 attempt。
     pub async fn fire_due(
         &self,
         definition: &JobDefinition,
@@ -1092,6 +1142,8 @@ impl JobRepository {
         skip_run: bool,
         misfire: bool,
     ) -> Result<FireDueOutcome> {
+        // 逻辑时刻只能消费原来源的调度槽，不能以同名定义推进其它来源。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let schedule_type = definition.schedule_type().wire_name();
         // triggerType 决定 runId 派生：补偿触发与常规触发即使同一逻辑时刻也必须是不同 Run。
@@ -1142,7 +1194,13 @@ impl JobRepository {
             },
             trigger_type.as_bytes().to_vec(),
         ];
-        let raw = eval(&self.client, &FIRE_DUE, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FIRE_DUE,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_fire_due(&raw, run_id)
     }
 
@@ -1152,12 +1210,16 @@ impl JobRepository {
     /// - `shard`: 目标调度分片；全部项必须属于该分片。
     /// - `items`: 批量触发项，各自携带定义与计算好的时刻/标志。
     ///
-    /// 返回：与输入等长的结果序列，逐项给出派生 Run 标识、状态码与消息 ID；返回结构不符合合同时 fail-closed。
+    /// 返回：来源不符时在发命令前拒绝。与输入等长的结果序列，逐项给出派生 Run 标识、状态码与消息 ID；返回结构不符合合同时 fail-closed。
     pub async fn fire_due_batch(
         &self,
         shard: u32,
         items: &[FireDueBatchItem<'_>],
     ) -> Result<Vec<FireDueBatchResult>> {
+        // 整批必须同源。任何一项错绑时拒绝整批，避免已发送的前缀与后续项分属不同来源。
+        for item in items {
+            self.require_definition_source(item.definition)?;
+        }
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -1220,7 +1282,13 @@ impl JobRepository {
             ]);
             run_ids.push(run_id);
         }
-        let raw = eval(&self.client, &FIRE_DUE_BATCH, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FIRE_DUE_BATCH,
+            &keys,
+            &argv,
+        )
+        .await?;
         // 返回为 {redisNow, (code, messageId)*}；逐项按序解出状态码与消息 ID。
         let mut results = Vec::with_capacity(items.len());
         for (index, run_id) in run_ids.into_iter().enumerate() {
@@ -1270,7 +1338,13 @@ impl JobRepository {
                 self.config.lease_ms.to_string().into_bytes(),
             ]);
         }
-        let raw = eval(&self.client, &RENEW_BATCH, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &RENEW_BATCH,
+            &keys,
+            &argv,
+        )
+        .await?;
         // 返回为 {redisNow, (code, deadline, cancelRequestedAt)*}；逐项解出三元组。
         let mut results = Vec::with_capacity(items.len());
         for index in 0..items.len() {
@@ -1306,7 +1380,7 @@ impl JobRepository {
     /// - `executor_id`: 本地执行器身份，成为新 owner。
     /// - `message_id`: 当前 Dispatch Stream 消息 ID，随领取一并 ACK/删除。
     ///
-    /// 返回：成功返回 Started/Adopted 及 attempt、token、租约；任务门禁、协议或合同不满足返回对应结局，
+    /// 返回：来源不符时在发命令前拒绝。成功返回 Started/Adopted 及 attempt、token、租约；任务门禁、协议或合同不满足返回对应结局，
     /// 均不越权开放第二个执行权。
     pub async fn start_run(
         &self,
@@ -1315,6 +1389,8 @@ impl JobRepository {
         executor_id: &str,
         message_id: &str,
     ) -> Result<StartOutcome> {
+        // 只有同源定义可接管派发消息，避免误领另一源的执行令牌。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.run(shard, run_id).into_bytes(),
@@ -1357,7 +1433,13 @@ impl JobRepository {
             self.keyspace.qualifier().as_bytes().to_vec(),
             self.config.max_scan_interval_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &START_RUN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &START_RUN,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_start(&raw)
     }
 
@@ -1369,7 +1451,7 @@ impl JobRepository {
     /// - `executor_id`: 当前 owner，必须与记录一致才能续期。
     /// - `attempt_token`: 当前 fencing token，必须与记录一致。
     ///
-    /// 返回：续期成功返回新截止与取消标志；owner/token 不符或状态非运行态时返回对应结局，失权 attempt 不能续期。
+    /// 返回：来源不符时在发命令前拒绝。续期成功返回新截止与取消标志；owner/token 不符或状态非运行态时返回对应结局，失权 attempt 不能续期。
     pub async fn renew_run(
         &self,
         definition: &JobDefinition,
@@ -1377,6 +1459,8 @@ impl JobRepository {
         executor_id: &str,
         attempt_token: i64,
     ) -> Result<RenewOutcome> {
+        // 续期必须沿用原来源，不能凭同名定义延长另一源租约。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.run(shard, run_id).into_bytes(),
@@ -1389,7 +1473,13 @@ impl JobRepository {
             attempt_token.to_string().into_bytes(),
             self.config.lease_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &RENEW_RUN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &RENEW_RUN,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_renew(&raw)
     }
 
@@ -1403,7 +1493,7 @@ impl JobRepository {
     /// - `result_code`: Handler 结果码。
     /// - `summary`: 结果摘要，写入前按 `max_result_summary_bytes` 在字符边界截断。
     ///
-    /// 返回：提交成功返回下一状态与可选唤醒延迟；owner/token 不符或状态非运行态时返回对应结局，迟到提交不覆盖新 attempt。
+    /// 返回：来源不符时在发命令前拒绝。提交成功返回下一状态与可选唤醒延迟；owner/token 不符或状态非运行态时返回对应结局，迟到提交不覆盖新 attempt。
     pub async fn finish_run(
         &self,
         definition: &JobDefinition,
@@ -1413,6 +1503,8 @@ impl JobRepository {
         result_code: JobResultCode,
         summary: &str,
     ) -> Result<FinishOutcome> {
+        // 核实来源后才能发布结果并释放该源串行队首。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.run(shard, run_id).into_bytes(),
@@ -1446,7 +1538,13 @@ impl JobRepository {
             b"0".to_vec(),
             self.keyspace.shard_prefix(shard).into_bytes(),
         ];
-        let raw = eval(&self.client, &FINISH_RUN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FINISH_RUN,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_finish(&raw)
     }
 
@@ -1456,12 +1554,14 @@ impl JobRepository {
     /// - `definition`: 目标任务定义，提供重试上限与延迟基数。
     /// - `run_id`: 目标 Run 标识。
     ///
-    /// 返回：恢复成功返回下一状态与可选唤醒延迟；租约未到期返回 `NotDue`；状态或索引不一致返回 `Stale`。
+    /// 返回：来源不符时在发命令前拒绝。恢复成功返回下一状态与可选唤醒延迟；租约未到期返回 `NotDue`；状态或索引不一致返回 `Stale`。
     pub async fn recover_expired(
         &self,
         definition: &JobDefinition,
         run_id: &str,
     ) -> Result<RecoverOutcome> {
+        // 租约到期撤权只作用于原来源，同名任务不能代替其重试策略。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.run(shard, run_id).into_bytes(),
@@ -1487,7 +1587,13 @@ impl JobRepository {
             b"0".to_vec(),
             self.keyspace.shard_prefix(shard).into_bytes(),
         ];
-        let raw = eval(&self.client, &RECOVER_EXPIRED, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &RECOVER_EXPIRED,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_recover(&raw)
     }
 
@@ -1498,13 +1604,15 @@ impl JobRepository {
     /// - `run_id`: 目标 Run 标识。
     /// - `message_id`: 当前 Dispatch Stream 消息 ID，随延后一并 ACK/删除。
     ///
-    /// 返回：延后成功返回下次可见延迟；Run 不在 QUEUED 返回 `Stale`；删除 fence 命中返回 `JobDeleted`。
+    /// 返回：来源不符时在发命令前拒绝。延后成功返回下次可见延迟；Run 不在 QUEUED 返回 `Stale`；删除 fence 命中返回 `JobDeleted`。
     pub async fn defer_run(
         &self,
         definition: &JobDefinition,
         run_id: &str,
         message_id: &str,
     ) -> Result<DeferOutcome> {
+        // 推迟派发会改变可见性和原消息责任，须先排除跨源输入。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.run(shard, run_id).into_bytes(),
@@ -1522,7 +1630,13 @@ impl JobRepository {
             self.config.dispatch_group.as_bytes().to_vec(),
             self.config.run_retention_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &DEFER_RUN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &DEFER_RUN,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_defer(&raw)
     }
 
@@ -1557,7 +1671,13 @@ impl JobRepository {
             self.config.dispatch_group.as_bytes().to_vec(),
             self.config.run_retention_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &DEFER_RUN, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &DEFER_RUN,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_defer(&raw)
     }
 
@@ -1580,7 +1700,13 @@ impl JobRepository {
             self.keyspace.shard_prefix(shard).into_bytes(),
             self.config.run_retention_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &PROMOTE_VISIBLE, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &PROMOTE_VISIBLE,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_promotion(&raw)
     }
 
@@ -1591,7 +1717,7 @@ impl JobRepository {
     ///
     /// 返回：当前 visible ZSET 成员数；传输或类型异常时返回错误并交由扫描监督处理。
     pub async fn visible_size(&self, shard: u32) -> Result<i64> {
-        let mut connection = self.client.conn();
+        let mut connection = self.keyspace.bound_client(&self.client)?.conn();
         redis::cmd("ZCARD")
             .arg(self.keyspace.visible(shard))
             .query_async(&mut connection)
@@ -1607,7 +1733,7 @@ impl JobRepository {
     /// 返回：waitq ZSET 当前成员数；传输或类型异常时返回错误并交由扫描监督处理。
     pub(crate) async fn serial_wait_depth(&self, job_name: &str) -> Result<i64> {
         let shard = self.keyspace.schedule_shard(job_name);
-        let mut connection = self.client.conn();
+        let mut connection = self.keyspace.bound_client(&self.client)?.conn();
         redis::cmd("ZCARD")
             .arg(self.keyspace.waitq(shard, job_name))
             .query_async(&mut connection)
@@ -1621,13 +1747,15 @@ impl JobRepository {
     /// - `definition`: 目标任务定义（决定分片与串行队列）。
     /// - `run_id`: 目标 Run 标识。
     ///
-    /// 返回：取消受理返回 `Ok`（可能带释放串行槽后的唤醒延迟）；Run 不存在或已终态返回对应结局，
+    /// 返回：来源不符时在发命令前拒绝。取消受理返回 `Ok`（可能带释放串行槽后的唤醒延迟）；Run 不存在或已终态返回对应结局，
     /// 运行中 Run 不被伪造为已停止。
     pub async fn request_cancel(
         &self,
         definition: &JobDefinition,
         run_id: &str,
     ) -> Result<CancelOutcome> {
+        // 取消会撤销执行资格，必须先确认目标定义属于本来源。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.run(shard, run_id).into_bytes(),
@@ -1646,40 +1774,331 @@ impl JobRepository {
             self.config.run_retention_ms.to_string().into_bytes(),
             self.keyspace.shard_prefix(shard).into_bytes(),
         ];
-        let raw = eval(&self.client, &REQUEST_CANCEL, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &REQUEST_CANCEL,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_cancel(&raw)
     }
 
-    /// 业务作用：在跨 slot Fanout 桶未于创建截止点前提交时，把普通根 Run 收敛为失败并释放串行槽。
+    /// 业务作用：为到期的普通根 Run 复验同次桶的提交或缺席，已提交时交接子任务等待，缺席时才提交创建超时。
     ///
     /// 参数说明：
     /// - `definition`: 根任务定义（决定分片与串行队列）。
     /// - `run_id`: 普通根 Run 标识。
     ///
-    /// 返回：确已到期返回 `Ok(FAILED)`；Run 不在 FANOUT_CREATING 返回 `StateMismatch`；截止点未到返回 `NotDue`。
+    /// 返回：来源不符时在发命令前拒绝。真实桶已提交时交接为 WAITING_CHILDREN；当前定义允许原修订、已到期且桶缺席时返回 `Ok(FAILED)`；阶段或删除权威不允许时返回 `StateMismatch` 并保留等待责任；截止点未到返回 `NotDue`。
     pub async fn fail_waiting_creation(
         &self,
         definition: &JobDefinition,
         run_id: &str,
     ) -> Result<FailWaitingOutcome> {
+        // 创建超时只能结束本来源的等待，不能借另一源的定义推进串行队列。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
-        let keys: Vec<Vec<u8>> = vec![
+        let mut keys: Vec<Vec<u8>> = vec![
             self.keyspace.run(shard, run_id).into_bytes(),
             self.keyspace.waiting(shard).into_bytes(),
             self.keyspace.running(shard).into_bytes(),
             self.keyspace.visible(shard).into_bytes(),
             self.keyspace.waitq(shard, definition.name()).into_bytes(),
             self.keyspace.completion(shard).into_bytes(),
+            self.keyspace.job(shard, definition.name()).into_bytes(),
         ];
-        let argv: Vec<Vec<u8>> = vec![
+        let mut argv: Vec<Vec<u8>> = vec![
             run_id.as_bytes().to_vec(),
             definition.name().as_bytes().to_vec(),
             self.config.run_retention_ms.to_string().into_bytes(),
             self.config.visibility_timeout_ms.to_string().into_bytes(),
             self.keyspace.shard_prefix(shard).into_bytes(),
         ];
-        let raw = eval(&self.client, &FAIL_WAITING_CREATION, &keys, &argv).await?;
-        interpret_fail_waiting(&raw)
+        argv.push(b"CHECK".to_vec());
+        let qualifier = self.keyspace.qualifier();
+        let namespace = self.keyspace.namespace();
+        argv.push(qualifier.as_bytes().to_vec());
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FAIL_WAITING_CREATION,
+            &keys,
+            &argv,
+        )
+        .await?;
+        if raw.first().map(value_to_string).as_deref() != Some("READY") {
+            return interpret_fail_waiting(&raw);
+        }
+        let fields: Vec<String> = raw.iter().map(value_to_string).collect();
+        let [_, fanout, attempt, snapshot, total, cutoff, token, owner, observed] =
+            fields.as_slice()
+        else {
+            return Err(protocol("创建等待的普通证明不完整"));
+        };
+        let name = definition.name();
+        let count = total
+            .parse::<u32>()
+            .map_err(|_| protocol("创建等待的分片数非法"))?;
+        let number = attempt
+            .parse::<i32>()
+            .map_err(|_| protocol("创建等待的根尝试非法"))?;
+        if number <= 0
+            || *fanout != crate::job::identifiers::fanout_id(run_id, number)
+            || !(1..=self.config.fanout_max_members).contains(&count)
+        {
+            return Ok(FailWaitingOutcome::StateMismatch);
+        }
+        let intent = crate::job::identifiers::digest256(&[
+            qualifier, namespace, fanout, run_id, name, attempt, snapshot, total, cutoff, token,
+            owner,
+        ]);
+        let bucket = self.timeout_bucket_keys(fanout, count);
+        let shard_text = shard.to_string();
+        let drift = self.config.clock_drift_allowance_ms.to_string();
+        let check: Vec<Vec<u8>> = [
+            fanout.as_str(),
+            run_id,
+            attempt,
+            name,
+            &shard_text,
+            qualifier,
+            total,
+            cutoff,
+            snapshot,
+            &intent,
+            observed,
+            &drift,
+            "30000",
+            "CHECK_CREATION",
+        ]
+        .iter()
+        .map(|field| field.as_bytes().to_vec())
+        .collect();
+        // 先在桶槽裁决真实提交与缺席保护；从观察到普通收尾之间，迟到的创建者不能再次打开桶。
+        let guard = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &SEAL_ABSENT_CREATION,
+            &bucket,
+            &check,
+        )
+        .await?;
+        let reply: Vec<String> = guard.iter().map(value_to_string).collect();
+        if reply.first().map(String::as_str) == Some("COMMITTED") {
+            let handoff = self
+                .finish_fanout_root(
+                    definition,
+                    run_id,
+                    fanout,
+                    i64::from(number),
+                    "COMMITTED",
+                    "",
+                    "",
+                )
+                .await?;
+            return Ok(match handoff {
+                FinishFanoutRootOutcome::Ok {
+                    state,
+                    redis_now_or_deadline,
+                    wake_delay_ms,
+                } => FailWaitingOutcome::Ok {
+                    next_state: state,
+                    redis_now: redis_now_or_deadline,
+                    wake_delay_ms,
+                },
+                _ => FailWaitingOutcome::StateMismatch,
+            });
+        }
+        let [status, protected, _] = reply.as_slice() else {
+            return Ok(FailWaitingOutcome::StateMismatch);
+        };
+        if status != "OK" && status != "ADOPTED" {
+            return Ok(FailWaitingOutcome::StateMismatch);
+        }
+        let payload = [
+            run_id, name, attempt, total, cutoff, snapshot, &intent, protected,
+        ]
+        .join("\n");
+        let checksum =
+            crate::job::identifiers::digest256(&[qualifier, namespace, &shard_text, &payload]);
+        let member = format!("{checksum}\n{payload}");
+        let outbox = self.timeout_outbox(shard, count);
+        keys.push(outbox.clone());
+        argv[5] = b"FINISH".to_vec();
+        argv.extend(fields[1..8].iter().map(|field| field.as_bytes().to_vec()));
+        argv.push(member.as_bytes().to_vec());
+        // 普通结果与凭据同槽提交；任一跨槽回执丢失都保留同一笔公布责任。
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FAIL_WAITING_CREATION,
+            &keys,
+            &argv,
+        )
+        .await?;
+        let result = interpret_fail_waiting(&raw)?;
+        if let FailWaitingOutcome::Ok {
+            redis_now,
+            ..
+        } = &result
+        {
+            self.publish_timeout_receipt(shard, &redis_now.to_string(), &member)
+                .await?;
+        }
+        Ok(result)
+    }
+
+    /// 业务作用：定位普通分片内可与 Go 共享的公布队列，超过共同布局上限的原生成员单独分页。
+    /// 参数说明：
+    /// - `shard`：原任务所在分片。
+    /// - `count`：该次尝试冻结的成员数。
+    /// 返回：对应规模的同槽队列键。
+    fn timeout_outbox(&self, shard: u32, count: u32) -> Vec<u8> {
+        let suffix = if count > 1024 {
+            ":native-timeout-publications"
+        } else {
+            ":timeout-publications"
+        };
+        format!("{}{suffix}", self.keyspace.waiting(shard)).into_bytes()
+    }
+
+    /// 业务作用：将每个物理分片和控制索引交给桶槽原子核验，拒绝不完整的缺席证据。
+    /// 参数说明：
+    /// - `fanout`：原尝试派生的 Fanout 标识。
+    /// - `count`：普通记录声明且已核验的分片总数。
+    /// 返回：根、索引及该次尝试的全部物理键。
+    fn timeout_bucket_keys(&self, fanout: &str, count: u32) -> Vec<Vec<u8>> {
+        let mut bucket: Vec<Vec<u8>> = [
+            self.keyspace.fanout_root(fanout),
+            self.keyspace.fanout_roots(fanout),
+            self.keyspace.fanout_gc(fanout),
+            self.keyspace.fanout_receipts(fanout),
+            self.keyspace.fanout_ready(fanout),
+            self.keyspace.fanout_leases(fanout),
+        ]
+        .into_iter()
+        .map(String::into_bytes)
+        .collect();
+        bucket.extend(
+            (0..i64::from(count)).map(|seq| self.keyspace.fanout_shard(fanout, seq).into_bytes()),
+        );
+        bucket
+    }
+
+    /// 业务作用：恢复本分片已经提交的普通超时，覆盖普通记录到期或上一节点在公布前退出的情况。
+    /// 参数说明：
+    /// - `shard`：此次受管等待维护的普通分片。
+    /// 返回：本页全部获桶确认才成功；失败时保留未确认的凭据。
+    pub(crate) async fn replay_waiting_publications(&self, shard: u32) -> Result<()> {
+        let keys = [
+            self.timeout_outbox(shard, 1),
+            self.timeout_outbox(shard, 1025),
+        ];
+        let rows = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FAIL_WAITING_CREATION,
+            &keys,
+            &[b"PENDING_TIMEOUT".to_vec()],
+        )
+        .await?;
+        let (now, members) = rows
+            .split_first()
+            .ok_or_else(|| protocol("普通公布页缺少时刻"))?;
+        if members.len() > 16 {
+            return Err(protocol("普通公布页超出上限"));
+        }
+        let observed = value_to_string(now);
+        for member in members {
+            self.publish_timeout_receipt(shard, &observed, &value_to_string(member))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 业务作用：以已提交的完整凭据公布缺席桶终态，仅在同一首次保护获确认后撤销队列责任。
+    /// 参数说明：
+    /// - `shard`：持有凭据的普通分片。
+    /// - `observed`：普通槽本次读取或提交时刻。
+    /// - `member`：绑定来源、分片和尝试的完整队列成员。
+    /// 返回：原桶已采用且凭据已确认时成功；未知或冲突时保留原成员。
+    async fn publish_timeout_receipt(
+        &self,
+        shard: u32,
+        observed: &str,
+        member: &str,
+    ) -> Result<()> {
+        let (checksum, payload) = member
+            .split_once('\n')
+            .ok_or_else(|| protocol("普通公布凭据缺少摘要"))?;
+        let qualifier = self.keyspace.qualifier();
+        let shard_text = shard.to_string();
+        if crate::job::identifiers::digest256(&[
+            qualifier,
+            self.keyspace.namespace(),
+            &shard_text,
+            payload,
+        ]) != checksum
+        {
+            return Err(protocol("普通公布凭据与分片不匹配"));
+        }
+        let fields: Vec<_> = payload.split('\n').collect();
+        let [run, name, attempt, total, cutoff, snapshot, intent, protected] = fields.as_slice()
+        else {
+            return Err(protocol("普通公布坐标不完整"));
+        };
+        let number = attempt
+            .parse::<i32>()
+            .map_err(|_| protocol("普通公布尝试非法"))?;
+        let count = total
+            .parse::<u32>()
+            .map_err(|_| protocol("普通公布范围非法"))?;
+        if number <= 0
+            || count == 0
+            || count > self.config.fanout_max_members
+            || self.keyspace.schedule_shard(name) != shard
+        {
+            return Err(protocol("普通公布坐标超界"));
+        }
+        let fanout = crate::job::identifiers::fanout_id(run, number);
+        let drift = self.config.clock_drift_allowance_ms.to_string();
+        let args: Vec<Vec<u8>> = [
+            fanout.as_str(),
+            *run,
+            *attempt,
+            *name,
+            &shard_text,
+            qualifier,
+            *total,
+            *cutoff,
+            *snapshot,
+            *intent,
+            observed,
+            &drift,
+            "30000",
+            "NATIVE_CONFIRMED_TIMEOUT",
+            *protected,
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        let bucket = self.timeout_bucket_keys(&fanout, count);
+        // 桶侧复验首次保护与全部物理坐标；普通记录可以已经过期。
+        let published = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &SEAL_ABSENT_CREATION,
+            &bucket,
+            &args,
+        )
+        .await?;
+        if published.first().map(value_to_string).as_deref() != Some("ADOPTED") {
+            return Err(protocol("桶未确认原创建超时，保留普通公布凭据"));
+        }
+        eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FAIL_WAITING_CREATION,
+            &[self.timeout_outbox(shard, count)],
+            &[b"ACK_TIMEOUT".to_vec(), member.as_bytes().to_vec()],
+        )
+        .await?;
+        Ok(())
     }
 
     /// 业务作用：暂停一个任务的新自动触发，并从调度索引移除；已取得的执行权不受影响。
@@ -1695,7 +2114,7 @@ impl JobRepository {
             self.keyspace.job(shard, job_name).into_bytes(),
         ];
         let raw = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &JOB_PAUSE,
             &keys,
             &[job_name.as_bytes().to_vec()],
@@ -1725,7 +2144,13 @@ impl JobRepository {
             job_name.as_bytes().to_vec(),
             next_fire_at.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &JOB_RESUME, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &JOB_RESUME,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_control(&raw)
     }
 
@@ -1749,7 +2174,13 @@ impl JobRepository {
             revision.to_string().into_bytes(),
             self.config.tombstone_retention_ms.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &JOB_DELETE, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &JOB_DELETE,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_delete(&raw)
     }
 
@@ -1759,12 +2190,14 @@ impl JobRepository {
     /// - `definition`: 管理者选定的目标定义，提供修订号与摘要基准。
     /// - `next_fire_at`: 解除后的下一逻辑触发时刻毫秒。
     ///
-    /// 返回：解除成功返回 `Ok`；不存在返回 `NotFound`；非 CONFLICT 返回 `StateMismatch`；修订号或摘要不符返回 `Stale`。
+    /// 返回：来源不符时在发命令前拒绝。解除成功返回 `Ok`；不存在返回 `NotFound`；非 CONFLICT 返回 `StateMismatch`；修订号或摘要不符返回 `Stale`。
     pub async fn resolve_conflict(
         &self,
         definition: &JobDefinition,
         next_fire_at: i64,
     ) -> Result<DefinitionControlOutcome> {
+        // 解开冲突会重新开放调度，必须核实仲裁定义的来源。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.schedule(shard).into_bytes(),
@@ -1777,7 +2210,13 @@ impl JobRepository {
             JobDefinitionState::Enabled.wire_name().as_bytes().to_vec(),
             next_fire_at.to_string().into_bytes(),
         ];
-        let raw = eval(&self.client, &JOB_RESOLVE_CONFLICT, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &JOB_RESOLVE_CONFLICT,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_control(&raw)
     }
 
@@ -1798,7 +2237,13 @@ impl JobRepository {
         let actor = require_name(actor, "actor")?;
         let key = self.keyspace.control(shard).into_bytes();
         let argv: Vec<Vec<u8>> = vec![state.wire_name().as_bytes().to_vec(), actor.into_bytes()];
-        let raw = eval(&self.client, &NAMESPACE_SET_STATE, &[key], &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &NAMESPACE_SET_STATE,
+            &[key],
+            &argv,
+        )
+        .await?;
         interpret_namespace_state(&raw)
     }
 
@@ -1812,7 +2257,7 @@ impl JobRepository {
     /// 返回：三字段的原样快照；分片从未被治理操作触达时三者均为 `None`(消费方按缺省 ENABLED 解释)。
     pub async fn namespace_state_snapshot(&self, shard: u32) -> Result<NamespaceShardSnapshot> {
         let key = self.keyspace.control(shard);
-        let mut connection = self.client.conn();
+        let mut connection = self.keyspace.bound_client(&self.client)?.conn();
         let (state, updated_at_ms, updated_by): (Option<String>, Option<i64>, Option<String>) =
             redis::cmd("HMGET")
                 .arg(&key)
@@ -1847,7 +2292,13 @@ impl JobRepository {
             self.config.scan_batch_size.to_string().into_bytes(),
             self.keyspace.shard_prefix(shard).into_bytes(),
         ];
-        let raw = eval(&self.client, &JOB_CLEANUP_TOMBSTONES, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &JOB_CLEANUP_TOMBSTONES,
+            &keys,
+            &argv,
+        )
+        .await?;
         raw.first()
             .map(value_to_string)
             .ok_or_else(|| protocol("job_cleanup_tombstones 返回结构非法"))?
@@ -1872,9 +2323,16 @@ impl JobRepository {
             self.config.scan_batch_size.to_string().into_bytes(),
             self.config.run_retention_ms.to_string().into_bytes(),
             self.keyspace.shard_prefix(shard).into_bytes(),
+            b"ABSENCE_PROOF".to_vec(),
         ];
-        let raw = eval(&self.client, &JOB_REAP, &keys, &argv).await?;
-        if raw.len() < 3 || (raw.len() - 3) % 3 != 0 {
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &JOB_REAP,
+            &keys,
+            &argv,
+        )
+        .await?;
+        if raw.len() < 3 || (raw.len() - 3) % 8 != 0 {
             return Err(protocol("job_reap 返回结构非法"));
         }
         let job_name = value_to_string(&raw[0]);
@@ -1886,8 +2344,8 @@ impl JobRepository {
             "1" => true,
             _ => return Err(protocol("job_reap active 非法")),
         };
-        let mut fanout_requests = Vec::with_capacity((raw.len() - 3) / 3);
-        for fields in raw[3..].as_chunks::<3>().0 {
+        let mut fanout_requests = Vec::with_capacity((raw.len() - 3) / 8);
+        for fields in raw[3..].as_chunks::<8>().0 {
             let run_id = value_to_string(&fields[0]);
             let fanout_id = value_to_string(&fields[1]);
             let root_attempt = value_to_string(&fields[2])
@@ -1896,7 +2354,22 @@ impl JobRepository {
             if job_name.is_empty() || run_id.is_empty() || fanout_id.is_empty() {
                 return Err(protocol("job_reap Fanout 定位字段为空"));
             }
+            let proof = fields[2..].iter().map(value_to_string).collect::<Vec<_>>();
+            let absence_intent = crate::job::identifiers::digest256(&[
+                self.keyspace.qualifier(),
+                self.keyspace.namespace(),
+                &fanout_id,
+                &run_id,
+                &job_name,
+                &proof[0],
+                &proof[1],
+                &proof[2],
+                &proof[3],
+                &proof[4],
+                &proof[5],
+            ]);
             fanout_requests.push(JobReapFanoutRequest {
+                absence_intent,
                 job_name: job_name.clone(),
                 run_id,
                 fanout_id,
@@ -1921,7 +2394,7 @@ impl JobRepository {
     /// - `snapshot_id`：本批绑定的兼容能力快照身份。
     /// - `shard_total`：本批计划创建的分片总数。
     ///
-    /// 返回：首次转入返回 `Prepared`；同 fanoutId 重放返回 `Adopted`；删除 fence、非 RUNNING 或执行权不符返回对应结局。
+    /// 返回：来源不符时在发命令前拒绝。首次转入返回 `Prepared`；同 fanoutId 重放返回 `Adopted`；删除 fence、非 RUNNING 或执行权不符返回对应结局。
     #[allow(clippy::too_many_arguments)]
     pub async fn prepare_fanout_root(
         &self,
@@ -1933,6 +2406,8 @@ impl JobRepository {
         snapshot_id: &str,
         shard_total: i64,
     ) -> Result<PrepareFanoutRootOutcome> {
+        // 移交后普通执行权失效，须在移交前排除跨源快照调用。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         let keys: Vec<Vec<u8>> = vec![
             self.keyspace.run(shard, run_id).into_bytes(),
@@ -1952,7 +2427,13 @@ impl JobRepository {
                 .to_string()
                 .into_bytes(),
         ];
-        let raw = eval(&self.client, &PREPARE_FANOUT_ROOT, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &PREPARE_FANOUT_ROOT,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "STATE_MISMATCH" => PrepareFanoutRootOutcome::StateMismatch,
@@ -1995,7 +2476,7 @@ impl JobRepository {
     /// - `error_type`：终态时写入的错误分类，不应包含业务载荷或凭据。
     /// - `result_summary`：终态时写入的结果摘要，调用方负责容量和敏感信息边界。
     ///
-    /// 返回：回填成功返回状态与时刻；删除 fence 命中返回 `JobDeleted`；已回填、定位不符或根已终态返回对应结局。
+    /// 返回：来源不符时在发命令前拒绝。回填成功返回状态与时刻；删除 fence 命中返回 `JobDeleted`；已回填、定位不符或根已终态返回对应结局。
     #[allow(clippy::too_many_arguments)]
     pub async fn finish_fanout_root(
         &self,
@@ -2007,6 +2488,8 @@ impl JobRepository {
         error_type: &str,
         result_summary: &str,
     ) -> Result<FinishFanoutRootOutcome> {
+        // 普通根回填会释放等待责任，必须使用本来源的完成策略。
+        self.require_definition_source(definition)?;
         self.finish_fanout_root_for_job(
             definition.name(),
             run_id,
@@ -2064,7 +2547,13 @@ impl JobRepository {
             self.config.visibility_timeout_ms.to_string().into_bytes(),
             self.keyspace.shard_prefix(shard).into_bytes(),
         ];
-        let raw = eval(&self.client, &FINISH_FANOUT_ROOT, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FINISH_FANOUT_ROOT,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_finish_fanout_root(&raw)
     }
 
@@ -2088,12 +2577,14 @@ impl JobRepository {
     /// - `definition`: 已冻结并校验的任务定义。
     /// - `next_fire_at`: 逻辑下一触发时刻毫秒；`ENABLED` 且大于 0 时进入调度，否则移出调度。
     ///
-    /// 返回：登记结局与当前生效修订号；返回结构或返回码不符合脚本合同时 fail-closed。
+    /// 返回：来源不符时在发命令前拒绝。登记结局与当前生效修订号；返回结构或返回码不符合脚本合同时 fail-closed。
     pub async fn register(
         &self,
         definition: &JobDefinition,
         next_fire_at: i64,
     ) -> Result<JobRegisterOutcome> {
+        // 先确认定义归属，避免同名定义在另一源写入调度索引或触发修订冲突。
+        self.require_definition_source(definition)?;
         let shard = self.keyspace.schedule_shard(definition.name());
         // 三个 key 都由同分片 hash tag 派生，保证 SADD/HSET/ZADD 在一段 Lua 内跨 key 原子提交。
         let keys: Vec<Vec<u8>> = vec![
@@ -2139,7 +2630,13 @@ impl JobRepository {
             next_fire_at.to_string().into_bytes(),
             self.keyspace.qualifier().as_bytes().to_vec(),
         ];
-        let raw = eval(&self.client, &JOB_REGISTER, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &JOB_REGISTER,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_register(&raw)
     }
 
@@ -2152,7 +2649,7 @@ impl JobRepository {
     pub async fn definition_record(&self, job_name: &str) -> Result<Option<JobDefinitionRecord>> {
         let shard = self.keyspace.schedule_shard(job_name);
         let key = self.keyspace.job(shard, job_name);
-        let mut conn = self.client.conn();
+        let mut conn = self.keyspace.bound_client(&self.client)?.conn();
         let raw: Vec<Option<Vec<u8>>> = redis::cmd("HMGET")
             .arg(key.as_bytes())
             .arg("state")

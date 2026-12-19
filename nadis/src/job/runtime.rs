@@ -882,9 +882,13 @@ impl RedisJobRuntime {
                 while !stop.is_cancelled() {
                     let result = async {
                         for bucket in 0..bucket_count {
+                            // 当前桶的推进与回填必须配对收口，停机后不再为剩余桶发起新一轮读写。
+                            if stop.is_cancelled() {
+                                return Ok(());
+                            }
                             monitor.reconcile_bucket(bucket).await?;
                         }
-                        if tokio::time::Instant::now() >= next_registry_gc {
+                        if !stop.is_cancelled() && tokio::time::Instant::now() >= next_registry_gc {
                             let outcome = registry.registry_gc().await?;
                             fanout_metrics.add(
                                 "redis_job_registry_gc_total",
@@ -948,6 +952,10 @@ impl RedisJobRuntime {
                         for shard in 0..completion_shard_count {
                             // 单轮每个分片只推进有限批次，积压再大也不能长期占用 control lane。
                             for _ in 0..10 {
+                                // 仅在批次之间响应停机。已取得的删除请求必须先关闭对应桶的执行权。
+                                if completion_stop.is_cancelled() {
+                                    return Ok(());
+                                }
                                 let outcome = completion_repository.reap_deleted(shard).await?;
                                 for request in &outcome.fanout_requests {
                                     completion_monitor.drive_deleted_fanout(request).await?;
@@ -956,7 +964,14 @@ impl RedisJobRuntime {
                                     break;
                                 }
                             }
+                            // 墓碑清理和事件裁剪可由后续周期接续，停机预算留给已接纳任务与注销。
+                            if completion_stop.is_cancelled() {
+                                return Ok(());
+                            }
                             completion_repository.cleanup_tombstones(shard).await?;
+                            if completion_stop.is_cancelled() {
+                                return Ok(());
+                            }
                             let outcome = completion_repository.trim_completion(shard).await?;
                             completion_metrics.record_completion_trim(
                                 outcome.length_trimmed,
@@ -966,6 +981,10 @@ impl RedisJobRuntime {
                             );
                         }
                         for bucket in 0..completion_buckets {
+                            // 各桶独立维护，停机无需等待所有未开始的裁剪。
+                            if completion_stop.is_cancelled() {
+                                return Ok(());
+                            }
                             let outcome =
                                 completion_repository.trim_fanout_completion(bucket).await?;
                             completion_metrics.record_completion_trim(
@@ -1068,6 +1087,8 @@ impl RedisJobRuntime {
                                 }
                             }
                         }
+                        // 先兑现普通槽已经提交的超时，即便原等待成员已退队也能接续桶公布。
+                        repository.replay_waiting_publications(shard).await?;
                         for entry in repository.scan_waiting_due(shard).await?.entries {
                             if let Some(run) =
                                 repository.read_run_at_shard(shard, &entry.member).await?

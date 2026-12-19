@@ -25,145 +25,32 @@ use crate::error::{NasaRedisError, Result};
 /// "key 不存在则 JSON.SET 初始化 array,否则 JSON.ARRAPPEND 追加"。单 key,多 value。
 /// JSON.ARRAPPEND 要求目标 key 已存在，因此先在同一脚本内判定并用 JSON.SET 初始化，
 /// 避免独立检查与追加之间的键存在性竞争。
-pub const INIT_OR_APPEND: &str = r#"-- 非数组根的追加可能返回空结果，覆盖还可能删除对象成员，必须在任何写入前拒绝。
-local root_type = redis.call('JSON.TYPE', KEYS[1])
-if root_type and root_type ~= 'array' then
-  return redis.error_reply('ARRAY root must be an array')
-end
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  redis.call('JSON.SET', KEYS[1], '$', '[' .. table.concat(ARGV, ',') .. ']')
-else
-  for i = 1, #ARGV do
-    redis.call('JSON.ARRAPPEND', KEYS[1], '$', ARGV[i])
-  end
-end
-return #ARGV
-"#;
+pub const INIT_OR_APPEND: &str = include_str!("lua/init_or_append.lua");
 
 /// 替换-或-追加:先 JSON.DEL 旧子文档(若 key 存在),再判断 key 是否还在
 /// (DEL 可能把数组删空导致 key 整体消失),不在则 JSON.SET 初始化,在则 ARRAPPEND。
 /// 二次 EXISTS 是为了规避"DEL 把唯一子文档删除后 key 被回收"的边界。
 /// `ARGV[1]` = idFilter，`ARGV[2]` = 新子文档 JSON，`ARGV[3]` = 大整数命中项的 ID 属性路径；
 /// 不需要数值类型保护时仍传空字符串。大整数命中浮点身份时，在删除前拒绝整个覆盖。
-pub const REPLACE_OR_APPEND: &str = r#"-- 非数组根的追加可能返回空结果，覆盖还可能删除对象成员，必须在任何写入前拒绝。
-local root_type = redis.call('JSON.TYPE', KEYS[1])
-if root_type and root_type ~= 'array' then
-  return redis.error_reply('ARRAY root must be an array')
-end
-if type(ARGV[3]) ~= 'string' then
-  return redis.error_reply('ARRAY identity guard is required')
-end
--- 大整数与已有浮点身份比较可能合并相邻值；同一脚本先检查全部命中类型，避免误删后才发现歧义。
-if root_type and ARGV[3] ~= '' then
-  local id_types = redis.call('JSON.TYPE', KEYS[1], ARGV[3])
-  if type(id_types) ~= 'table' then
-    return redis.error_reply('ARRAY identity types are unavailable')
-  end
-  for i = 1, #id_types do
-    if id_types[i] ~= 'integer' then
-      return redis.error_reply('ARRAY large integer identity matches a non-integer value')
-    end
-  end
-end
-if redis.call('EXISTS', KEYS[1]) == 1 then
-  redis.call('JSON.DEL', KEYS[1], ARGV[1])
-end
-if redis.call('EXISTS', KEYS[1]) == 0 then
-  redis.call('JSON.SET', KEYS[1], '$', '[' .. ARGV[2] .. ']')
-else
-  redis.call('JSON.ARRAPPEND', KEYS[1], '$', ARGV[2])
-end
-return 1
-"#;
+pub const REPLACE_OR_APPEND: &str = include_str!("lua/replace_or_append.lua");
 
 // 大整数按 ID 删除先在同一脚本中复验根类型与全部命中身份，避免浮点舍入误选其它文档。
 // ARGV[1] 为文档条件，ARGV[2] 为命中项的 ID 属性路径；缺失键直接返回零。
-const REMOVE_INTEGER_ID: &str = r#"local root_type = redis.call('JSON.TYPE', KEYS[1])
-if not root_type then
-  return 0
-end
-if root_type ~= 'array' then
-  return redis.error_reply('ARRAY root must be an array')
-end
-if type(ARGV[2]) ~= 'string' or ARGV[2] == '' then
-  return redis.error_reply('ARRAY integer identity path is required')
-end
--- 类型复验与删除不能分成两个请求，否则检查之后出现的浮点身份仍可能被删除。
-local id_types = redis.call('JSON.TYPE', KEYS[1], ARGV[2])
-if type(id_types) ~= 'table' then
-  return redis.error_reply('ARRAY identity types are unavailable')
-end
-for i = 1, #id_types do
-  if id_types[i] ~= 'integer' then
-    return redis.error_reply('ARRAY large integer identity matches a non-integer value')
-  end
-end
-return redis.call('JSON.DEL', KEYS[1], ARGV[1])
-"#;
+const REMOVE_INTEGER_ID: &str = include_str!("lua/remove_integer_id.lua");
 
 // 大整数按 ID 读取在同一次脚本中检查身份类型并取回原始 JSON，避免在客户端用浮点数重新解析身份。
-const READ_INTEGER_ID: &str = r#"local root_type = redis.call('JSON.TYPE', KEYS[1])
-if not root_type then
-  return false
-end
-if root_type ~= 'array' then
-  return redis.error_reply('ARRAY root must be an array')
-end
-if type(ARGV[2]) ~= 'string' or ARGV[2] == '' then
-  return redis.error_reply('ARRAY integer identity path is required')
-end
--- 类型复验与读取不能分成两个请求，否则检查之后出现的浮点身份仍可能被当作目标文档。
-local id_types = redis.call('JSON.TYPE', KEYS[1], ARGV[2])
-if type(id_types) ~= 'table' then
-  return redis.error_reply('ARRAY identity types are unavailable')
-end
-for i = 1, #id_types do
-  if id_types[i] ~= 'integer' then
-    return redis.error_reply('ARRAY large integer identity matches a non-integer value')
-  end
-end
-return redis.call('JSON.GET', KEYS[1], ARGV[1])
-"#;
+const READ_INTEGER_ID: &str = include_str!("lua/read_integer_id.lua");
 
 /// 跨桶 JSON.GET filter：KEYS = N 桶，`ARGV[1]` = JSONPath filter，
 /// 返回每桶非空 JSON 字符串的 list(空桶/无命中跳过,客户端不用判空)。
-pub const MULTI_GET: &str = r#"local out = {}
-for i = 1, #KEYS do
-  if redis.call('EXISTS', KEYS[i]) == 1 then
-    local s = redis.call('JSON.GET', KEYS[i], ARGV[1])
-    if s and s ~= '[]' and s ~= 'null' then
-      out[#out+1] = s
-    end
-  end
-end
-return out
-"#;
+pub const MULTI_GET: &str = include_str!("lua/multi_get.lua");
 
 /// 跨桶 JSON.DEL filter:返回总删除子文档数(sum)。
 /// 单桶不存在直接跳过(JSON.DEL 在 missing key 上某些版本报错)。
-pub const MULTI_DEL: &str = r#"local total = 0
-for i = 1, #KEYS do
-  if redis.call('EXISTS', KEYS[i]) == 1 then
-    local n = redis.call('JSON.DEL', KEYS[i], ARGV[1])
-    if n then total = total + n end
-  end
-end
-return total
-"#;
+pub const MULTI_DEL: &str = include_str!("lua/multi_del.lua");
 
 /// 跨桶 count:cjson.decode 解每桶 GET 结果 + 数子文档数,返回 sum。
-pub const MULTI_COUNT: &str = r#"local total = 0
-for i = 1, #KEYS do
-  if redis.call('EXISTS', KEYS[i]) == 1 then
-    local s = redis.call('JSON.GET', KEYS[i], ARGV[1])
-    if s and s ~= '[]' and s ~= 'null' then
-      local arr = cjson.decode(s)
-      total = total + #arr
-    end
-  end
-end
-return total
-"#;
+pub const MULTI_COUNT: &str = include_str!("lua/multi_count.lua");
 
 // ───────────────────────── JsonArrayOps ─────────────────────────
 

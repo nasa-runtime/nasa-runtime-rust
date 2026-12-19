@@ -184,7 +184,7 @@ impl JobDispatcher {
     /// 参数说明：
     /// - `shard`：当前实例负责轮询的调度分片，用于选取 Worker Stream 和阻塞连接。
     ///
-    /// 返回：成功时返回实际调用 Handler 的数量；读取失败为 `Recoverable`，消息处理失败为 `Authority`。
+    /// 返回：成功时返回实际调用 Handler 的数量。定义错源时在建组前拒绝。读取失败为 `Recoverable`，消息处理失败为 `Authority`。
     pub(crate) async fn poll_shard_supervised(
         &self,
         shard: u32,
@@ -194,8 +194,13 @@ impl JobDispatcher {
             .definitions
             .values()
             .filter(|definition| self.keyspace.schedule_shard(definition.name()) == shard)
-            .map(|definition| self.keyspace.dispatch(shard, definition.worker_name()))
-            .collect();
+            // 建组或领取 PEL 会改变消费进度，必须在首条命令前核对本分片的全部 Handler。
+            .map(|definition| {
+                self.repository.require_definition_source(definition)?;
+                Ok(self.keyspace.dispatch(shard, definition.worker_name()))
+            })
+            .collect::<Result<_>>()
+            .map_err(JobDispatcherPollError::Authority)?;
         streams.sort();
         streams.dedup();
         for stream in &streams {
@@ -287,7 +292,7 @@ impl JobDispatcher {
             .arg(group)
             .arg("0")
             .arg("MKSTREAM");
-        let mut conn = self.client.conn();
+        let mut conn = self.keyspace.bound_client(&self.client)?.conn();
         match cmd.query_async::<()>(&mut conn).await {
             Ok(()) => Ok(()),
             // 组已存在是并发建组的正常结果，按幂等成功处理。
@@ -412,7 +417,8 @@ impl JobDispatcher {
             return Ok(lane);
         }
         let conn = self
-            .client
+            .keyspace
+            .bound_client(&self.client)?
             .dedicated_conn("Job Dispatch blocking lane")
             .await?;
         let candidate = Arc::new(BlockingLane {

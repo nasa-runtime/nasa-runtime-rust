@@ -155,6 +155,40 @@ return out.RunID, nil
 
 An executor should also call `profile.ProbeCapabilities(ctx)`, bind its handlers, create the appropriate `RuntimeNode` and call `Run`. At shutdown call `StopAdmission`, then `Wait` before closing dependencies. The submission code alone does not start a consumer.
 
+## Multiple Redis sources
+
+A source ID is part of the job identity. Map `primary` and `archive` consistently in every process. They can point to the same Redis instance or to separate deployments. Identical job names and request IDs create separate runs in each source even in the same namespace. Keep the original source ID on every retry.
+
+| Client | Binding and invocation |
+| --- | --- |
+| Java | Register both `RedisProxy` instances. Enable `@EnableRedisJob` and `nasa.redis.job.enabled=true`. Annotate separate methods with `@RedisJob(qualifier = "primary", name = "billing")` and `@RedisJob(qualifier = "archive", name = "billing")`. Call `RedisJobSchedulers.scheduler("archive").triggerJson("billing", requestId, payload)`. Set a namespace override with `nasa.redis.job.sources.archive.namespace`. |
+| Rust | Match each `RedisConfig.qualifier` to its source. Use `RedisJobSources::new().insert("primary", primary)?.insert("archive", archive)?`. Register definitions with `.qualifier("primary")` and `.qualifier("archive")` on the same plan and call `prepare_sources` and `start`. Use `running.control("archive")?` to trigger and `running.query("archive")?` to inspect the run. |
+| Go | Pass two `job.SourceConfig` values with matching `Qualifier` and `Client` to `job.NewSources`. Resolve `sources.Source("primary")` and `sources.Source("archive")`. Check errors and create separate layouts, definitions, profiles and nodes. Use the archive profile and definition in `profile.ManualFire(ctx, definition, requestID, payload)`. |
+
+Use the same Rust `qualifier` for the definition, keyspace and client. When combining the run repository, Fanout repository and executor registry, match the namespace, shard count and bucket count too. Mismatched bindings return `JobError::SourceMismatch`. Batch triggers check every item before sending the batch. Local registration on a low-level scanner or monitor returns no status. Rebuild it after registering a definition from a different source, as the next scan or reconciliation will be rejected. Verify that the configured Redis addresses lead to the intended data in every client.
+
+Align layout and runtime settings separately for each source. Use the canonical ID `archive` across clients. Java bean aliases are local to Java. Stop submission on a missing, disabled or mismatched source. Never fall back to another source. Pause, drain, heartbeats, leases, shard completion and monitoring are scoped by source. Sources sharing one Redis instance share its availability risks.
+
+## Schedule the same job in all three clients
+
+Choose one schedule for the manual example and keep the name, worker, schema, schedule and definition revision in sync. Increase the revision on all clients when changing an existing definition. Different contents at the same revision put the job in conflict.
+
+| Schedule | Java builder | Rust builder | Go `DefinitionConfig` |
+| --- | --- | --- | --- |
+| Every minute on the minute in UTC | `.cron("0 * * * * *", ZoneId.of("UTC"))` | `.cron("0 * * * * *", "UTC")?` | Set `Cron` to `"0 * * * * *"` and `Zone` to `"UTC"` |
+| Fixed rate of one minute | `.fixedRate(Duration.ofMinutes(1))` | `.fixed_rate_ms(60_000)` | Set `FixedRateMillis` to `60_000` |
+| One minute after completion | `.fixedDelay(Duration.ofMinutes(1))` | `.fixed_delay_ms(60_000)` | Set `FixedDelayMillis` to `60_000` |
+
+Java uses `ZoneId` and `Duration` from `java.time`. Replace `.manual()` in Rust with the selected builder call. In Go, pass the result of `definition.NextFireAt(redisNowMillis)` as the third argument of `layout.Register`. Java and Rust calculate the first fire time during registration. Start each executor and let the scheduler fire the job. The handler must accept scheduled runs without a manual payload.
+
+A fixed rate follows logical time. A fixed delay starts at terminal completion using Redis time. A `MISFIRE` run also restores the next fixed delay for the same enabled revision. A pending retry, a manual run, a paused definition or an older revision cannot replace that schedule.
+
+Shared atomic operations use identical Lua resources. The client supplies the keys, arguments and reply format. Some operations support both a base call and an extended call that also checks execution identity and stored snapshots. Use the client API and preserve its validation arguments.
+
+Redis time determines the lease deadline. A matching owner and token cannot extend a lease once that deadline has been reached. The deadline must match the expiry index. In the basic Rust and Java protocols, `STALE_OWNER` signals lost authority and `STATE_MISMATCH` covers a missing or inconsistent index. Inspect each result in a renewal batch. Go's extended renewal checks the execution contract as well and uses `LEASE_EXPIRED` for expiry. Stop external writes on lost authority and wait for recovery to acquire a new token.
+
+The visibility index drives retries and serial handoffs. Go's `OrdinaryNode` and `RuntimeNode` recheck the relevant shard early after confirmed completion hints. Hosts calling `FinishRun` independently still schedule their own scans. When an executor disappears, a successor must wait for Redis to confirm lease expiry and take a higher attempt token. Downstream services should reject stale tokens and deduplicate by a stable business key.
+
 ## Fanout boundaries
 
 The clients freeze compatible executors in a snapshot and direct shards to selected executors. Declare the target as `FANOUT_ONLY` and align its Worker, schema, codec and contract revision. Notifications wake executors. Durable acceptance, claiming and completion are distinct steps. Stop external writes when a lease or token is lost. Deduplicate redelivery using the stable `executionKey`.
@@ -164,6 +198,8 @@ The clients freeze compatible executors in a snapshot and direct shards to selec
 | Java | Start with `context.fanout(worker)`, call `partition(items, RedisJobPartitioners.balanced())`, then `dispatch()` |
 | Rust | Build with `context.fanout(worker)?`, supply `shards(payloads)` matching the snapshot, then call `dispatch().await?` |
 | Go | Call `Execution.PrepareFanoutRoot`, then `BeginFanout`, `AddFanoutShards`, `CommitFanout` and `MarkFanoutRootWaiting` on `RuntimeProfile`. Check each outcome. |
+
+Go can claim a shard from a Rust or Java batch after checking the commit event, frozen snapshot, published shards, current inbox entry, target registration and waiting parent run. A native first delivery can start on receipt. A repeated wakeup cannot shorten a business retry delay. Leave `deliveryRootProof` absent on native batches. Go-created batches still require that proof and its digest. Stop admission on a missing first-delivery message, an incomplete commit or contradictory evidence. Use the stable `executionKey` to identify each shard across clients.
 
 Within a shared source and namespace, use one compatible coordinator implementation for cancellation and cleanup. Clients differ in cancellation checks, cleanup cursors and payload reclamation. Keep Go's `CLEANING` and `CLEANED` workflow separate from Java or Rust coordinators for the same batch. Before switching, stop the old coordinators and inspect pending batches and cleanup progress. Use another namespace when necessary. RedisJob scripts can differ in scope and parameters. Do not swap them across clients.
 

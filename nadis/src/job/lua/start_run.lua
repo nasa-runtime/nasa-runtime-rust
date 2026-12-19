@@ -1,3 +1,5 @@
+-- 固定延迟的补跑保留 MISFIRE 身份，派发时同样移除了调度成员。终态须按同修订且仍启用的
+-- FIXED_DELAY 定义重挂后继，手工触发和其它调度类型的补跑均不能改写该锚点。
 -- 业务作用：为普通 Run 或 Fanout shard 原子分配 attempt、单调 fencing token 和租约，同时确认当前持久消息。
 -- KEYS（NORMAL）：Run HASH、leases ZSET、visible ZSET、running HASH、任务 waitq、fences HASH、Dispatch Stream、completion Stream、任务定义 HASH、schedule ZSET、命名空间控制 HASH。
 -- KEYS（FANOUT）：shard HASH、leases ZSET、ready ZSET、Fanout 根 HASH、receipts ZSET、fence 所在根 HASH、inbox Stream、completion Stream、Fanout 根 HASH。
@@ -12,6 +14,25 @@
 -- 执行前重新复验根状态、目标 assignment、任务门禁、协议与合同；新 token 必须严格大于记录中历史 token；状态、租约和消息 ACK 一次提交。
 -- FANOUT 门禁拒绝时在 shard 写 rejectedCode/rejectedBy/rejectedExpectation/rejectedAt 供跨节点排查，不改 state；门禁通过则清除过时拒绝证据。
 -- 证据组独立于 errorType：errorType 由重分配、租约恢复和取消等状态推进路径改写，两组语义互不覆盖。
+
+-- 业务作用：按原生正整数修订判断一次运行是否落入删除范围，避免浮点舍入取消较新的运行。
+-- 参数说明：
+-- - revision：运行保存的规范十进制修订。
+-- - deleted：任务保留的删除修订，-1 表示尚无删除。
+-- - reaping：释放串行槽后的同槽回收集合，其它调用省略。
+-- - job：需要保留后续交接责任的任务名。
+-- 返回：只有不高于已有删除边界的运行才可按删除处理。
+local function coveredByDeletion(revision, deleted, reaping, job)
+    if (revision ~= '0' and not string.match(revision, '^[1-9]%d*$'))
+            or (deleted ~= '-1' and deleted ~= '0' and not string.match(deleted, '^[1-9]%d*$')) then
+        if reaping then
+            -- 原 owner 已收尾；队首保持原位，由回收器在记录恢复后继续交接。
+            redis.call('SADD', reaping, job)
+        end
+        error('invalid stored definition revision')
+    end
+    return deleted ~= '-1' and (#revision < #deleted or (#revision == #deleted and revision <= deleted))
+end
 
 local state = redis.call('HGET', KEYS[1], 'state')
 if ARGV[11] == 'FANOUT' then
@@ -90,6 +111,17 @@ if ARGV[11] == 'FANOUT' then
     -- 成功取得执行权说明此前的推进异常（NO_CAPABLE_EXECUTOR、LEASE_EXPIRED 等）已经解除，
     -- errorType 只保留未解除的异常，避免健康运行的分片带着看似当前故障的标记。
     redis.call('HDEL', KEYS[1], 'errorType')
+    -- RECEIVED 信号允许已经就绪的执行器直接领取。此时 Ready 上的未来时刻只用于漏通知后的再次唤醒。
+    -- 扩展投递账要求接收、可见、开始依次成立。仅在持有新令牌且唤醒索引吻合时记录实际可见时刻。
+    -- 原生账的 startVisibleAt 记录原始重唤醒计划，到期撤权时仍沿用该坐标。
+    local visible = tonumber(redis.call('HGET', KEYS[1], 'startVisibleAt'))
+    local received = tonumber(redis.call('HGET', KEYS[1], 'receivedAt'))
+    if redis.call('HEXISTS', KEYS[4], 'deliveryRootProof') == 1
+            and redis.call('HEXISTS', KEYS[1], 'shardPlanDigest') == 1
+            and visible and visible > now and received and received <= now
+            and tonumber(redis.call('ZSCORE', KEYS[3], ARGV[14] .. ':' .. ARGV[15])) == visible then
+        redis.call('HSET', KEYS[1], 'startVisibleAt', now)
+    end
     redis.call('HSET', KEYS[1], 'state', 'RUNNING', 'owner', ARGV[3],
             'attemptToken', token, 'startedAt', now, 'leaseUntil', leaseUntil)
     redis.call('ZADD', KEYS[2], leaseUntil, ARGV[14] .. ':' .. ARGV[15])
@@ -106,14 +138,35 @@ end
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
 
--- 确定性终态与 finish_run.lua 同一组收尾：索引清理、串行槽释放与队首唤醒、FIXED_DELAY 重排、
--- Completion 与保留期一次提交。终态出口若各自维护不完整的收尾，FIXED_DELAY 任务会在确定性异常后
--- 从 Schedule ZSET 永久消失（同修订号重启只返回 ADOPTED、不重写调度时刻），串行 BLOCKED 成员也可能
--- 失去唯一唤醒者。
+-- finalize 业务作用：收尾确定性终态，并将串行槽交给有资格接手的运行。
+-- 参数说明：
+-- - terminalState：已写入当前运行的最终状态。
+-- - resultCode：用于完成流的终态原因。
+-- 返回：原消息已确认且运行按期保留；队首修订异常时保留原位置与后续回收责任。
 local function finalize(terminalState, resultCode)
     redis.call('ZREM', KEYS[2], ARGV[2])
     redis.call('ZREM', KEYS[3], ARGV[2])
     redis.call('ZREM', KEYS[5], ARGV[2])
+    -- 队首的修订可能受损，先提交原运行的调度、完成事件与消息确认，保留其独立终态。
+    -- 与 finish_run 相同的固定延迟重排：任何终态都要产生下一逻辑时刻，任务不得脱离调度
+    -- 固定延迟重排前必须复验定义未换代：Run 携带的 definitionRevision 与当前定义相等、
+    -- 定义仍为 ENABLED 且仍声明 FIXED_DELAY。缺任一条件时，旧执行实例会取得新定义的调度写权，
+    -- 把已改为 FIXED_RATE/CRON 的定义拉回旧固定延迟节奏，覆盖新修订已计算的调度时刻。
+    local terminalTrigger = redis.call('HGET', KEYS[1], 'triggerType')
+    if (terminalTrigger == 'FIXED_DELAY' or terminalTrigger == 'MISFIRE')
+            and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
+            and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
+            and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then
+        local nextFireAt = now + tonumber(redis.call('HGET', KEYS[9], 'intervalMs') or '0')
+        redis.call('HSET', KEYS[9], 'lastFireAt', redis.call('HGET', KEYS[1], 'logicalFireAt'),
+                'nextFireAt', nextFireAt)
+        redis.call('ZADD', KEYS[10], nextFireAt, ARGV[1])
+    end
+    redis.call('XADD', KEYS[8], 'MAXLEN', '~', 100000, '*',
+            'runId', ARGV[2], 'state', terminalState, 'resultCode', resultCode)
+    redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[10]))
+    redis.call('XACK', KEYS[7], ARGV[9], ARGV[4])
+    redis.call('XDEL', KEYS[7], ARGV[4])
     -- 单活槽以 jobName 为 field；QUEUED Run 常态不持槽，这里是异常路径的防御性复验后释放
     if redis.call('HGET', KEYS[4], ARGV[1]) == ARGV[2] then
         redis.call('HDEL', KEYS[4], ARGV[1])
@@ -122,17 +175,22 @@ local function finalize(terminalState, resultCode)
         -- 超出部分交给分批收敛入口，避免积压量决定 Lua 原子段时长。
         local handoffComplete = false
         local handoffJobState = redis.call('HGET', KEYS[9], 'state')
-        local handoffDeletedRevision = tonumber(redis.call('HGET', KEYS[9], 'deletedRevision') or '-1')
+        local handoffDeletedRevision = redis.call('HGET', KEYS[9], 'deletedRevision') or '-1'
         for index = 1, 100 do
-            local nextEntry = redis.call('ZPOPMIN', KEYS[5], 1)
+            local nextEntry = redis.call('ZRANGE', KEYS[5], 0, 0)
             if not nextEntry[1] then
                 handoffComplete = true
                 break
             end
             local nextRunKey = ARGV[18] .. 'run:' .. nextEntry[1]
-            if redis.call('HGET', nextRunKey, 'state') == 'BLOCKED' then
-                local nextRevision = tonumber(redis.call('HGET', nextRunKey, 'definitionRevision') or '0')
-                if handoffJobState == 'DELETED' or nextRevision <= handoffDeletedRevision then
+            local blocked = redis.call('HGET', nextRunKey, 'state') == 'BLOCKED'
+            -- Lua 报错不会回滚已执行的出队，因此先核实删除范围，再交接或取消原队首。
+            local nextRevision = blocked and (redis.call('HGET', nextRunKey, 'definitionRevision') or '0')
+            local deleted = blocked and (handoffJobState == 'DELETED'
+                    or coveredByDeletion(nextRevision, handoffDeletedRevision, ARGV[18] .. 'reaping', ARGV[1]))
+            redis.call('ZREM', KEYS[5], nextEntry[1])
+            if blocked then
+                if deleted then
                     redis.call('HSET', nextRunKey, 'state', 'CANCELLED', 'finishedAt', now,
                             'resultCode', 'JOB_DELETED')
                     redis.call('ZREM', KEYS[2], nextEntry[1])
@@ -152,24 +210,6 @@ local function finalize(terminalState, resultCode)
             redis.call('SADD', ARGV[18] .. 'reaping', ARGV[1])
         end
     end
-    -- 与 finish_run 相同的固定延迟重排：任何终态都要产生下一逻辑时刻，任务不得脱离调度
-    -- 固定延迟重排前必须复验定义未换代：Run 携带的 definitionRevision 与当前定义相等、
-    -- 定义仍为 ENABLED 且仍声明 FIXED_DELAY。缺任一条件时，旧执行实例会取得新定义的调度写权，
-    -- 把已改为 FIXED_RATE/CRON 的定义拉回旧固定延迟节奏，覆盖新修订已计算的调度时刻。
-    if redis.call('HGET', KEYS[1], 'triggerType') == 'FIXED_DELAY'
-            and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
-            and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
-            and redis.call('HGET', KEYS[1], 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then
-        local nextFireAt = now + tonumber(redis.call('HGET', KEYS[9], 'intervalMs') or '0')
-        redis.call('HSET', KEYS[9], 'lastFireAt', redis.call('HGET', KEYS[1], 'logicalFireAt'),
-                'nextFireAt', nextFireAt)
-        redis.call('ZADD', KEYS[10], nextFireAt, ARGV[1])
-    end
-    redis.call('XADD', KEYS[8], 'MAXLEN', '~', 100000, '*',
-            'runId', ARGV[2], 'state', terminalState, 'resultCode', resultCode)
-    redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[10]))
-    redis.call('XACK', KEYS[7], ARGV[9], ARGV[4])
-    redis.call('XDEL', KEYS[7], ARGV[4])
 end
 
 -- 状态门禁先于一切会写记录或索引的业务门禁：终态是最终事实，迟到的重复消息不得改写它，
@@ -222,9 +262,9 @@ end
 -- finalize 的固定延迟重排门禁要求定义 ENABLED 且修订号相等，两种情形都不满足，因删除终态化的
 -- FIXED_DELAY Run 不会重新排程。
 local jobState = redis.call('HGET', KEYS[9], 'state')
-local deletedRevision = tonumber(redis.call('HGET', KEYS[9], 'deletedRevision') or '-1')
-local runRevision = tonumber(redis.call('HGET', KEYS[1], 'definitionRevision') or '0')
-if jobState == 'DELETED' or runRevision <= deletedRevision then
+local deletedRevision = redis.call('HGET', KEYS[9], 'deletedRevision') or '-1'
+local runRevision = redis.call('HGET', KEYS[1], 'definitionRevision') or '0'
+if jobState == 'DELETED' or coveredByDeletion(runRevision, deletedRevision) then
     redis.call('HSET', KEYS[1], 'state', 'CANCELLED', 'finishedAt', now, 'resultCode', 'JOB_DELETED')
     finalize('CANCELLED', 'JOB_DELETED')
     return {'JOB_DELETED'}
@@ -301,7 +341,8 @@ if ARGV[6] ~= 'PARALLEL' then
                     -- 占槽与新入队的可能都是 MANUAL，它们的 finish 不会执行固定延迟重排，
                     -- 而被淘汰的 FIXED_DELAY Run 已从 Schedule 取出且就此终态，缺这一步任务永久脱离调度。
                     -- 门禁与其它终态出口同一条：定义未换代（修订号相等）、仍 ENABLED、仍声明 FIXED_DELAY。
-                    if redis.call('HGET', oldestKey, 'triggerType') == 'FIXED_DELAY'
+                    local oldestTrigger = redis.call('HGET', oldestKey, 'triggerType')
+                    if (oldestTrigger == 'FIXED_DELAY' or oldestTrigger == 'MISFIRE')
                             and redis.call('HGET', KEYS[9], 'state') == 'ENABLED'
                             and redis.call('HGET', KEYS[9], 'scheduleType') == 'FIXED_DELAY'
                             and redis.call('HGET', oldestKey, 'definitionRevision') == redis.call('HGET', KEYS[9], 'definitionRevision') then

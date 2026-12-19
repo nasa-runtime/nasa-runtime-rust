@@ -19,30 +19,7 @@ use crate::error::{NasaRedisError, Result};
 
 /// Hash 字段自减及非正余值删除脚本，KEYS 为键，ARGV 为字段与已校验可取负的 i64 减量。
 /// 步长和余值始终使用十进制文本，避免 Lua 数字舍入改变持久增量或回包；返回删除前的精确余值文本。
-const H_DECR_BY_AND_DEL_LUA: &str = r#"
-local k = KEYS[1]
-local hk = ARGV[1]
-local delta = ARGV[2]
-local increment
--- 调用入口已校验有符号范围；这里只改变文本符号，不让完整整数经过 Lua 浮点数。
-if delta == '0' then
-    increment = '0'
-elseif string.sub(delta, 1, 1) == '-' then
-    increment = string.sub(delta, 2)
-else
-    increment = '-' .. delta
-end
--- 精确回读要求 HGET 权限；先执行只读检查，避免因缺少读取权限而在减量之后留下失败结果。
-redis.call('HGET', k, hk)
--- HINCRBY 负责整数合法性和溢出裁决；忽略其 Lua 数字回包，从持久字段读取精确十进制结果。
-redis.call('HINCRBY', k, hk, increment)
-local value = redis.call('HGET', k, hk)
-if value == '0' or string.sub(value, 1, 1) == '-' then
-    -- 先保留余值再删除字段，使最后一个字段被删时仍能返回本次更新结果。
-    redis.call('HDEL', k, hk)
-end
-return value
-"#;
+const H_DECR_BY_AND_DEL_LUA: &str = include_str!("lua/hash_hdecriby_del.lua");
 
 /// 单条命令的失败形态(经 oneshot 分发;RedisError 不 Clone,传输错误需广播给
 /// 整批 ticket,故自定义枚举承载)。

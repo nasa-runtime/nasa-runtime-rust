@@ -3,7 +3,7 @@
 -- KEYS[7..n] 按“shard HASH、目标 inbox Stream”成对排列。
 -- ARGV[1] fanoutId；ARGV[2] 本批数量；ARGV[3] inbox 消费组；ARGV[4] 构造 KEYS 时观察的清理游标。
 -- 返回：STATE_MISMATCH、{NOT_DUE, expireAt}、NOT_RECONCILED、{OK, deletedCount, nextCursor} 或 {COMPLETED, deletedCount, cursor}。
--- 安全不变量：未对账或未到保留期的根绝不删除；旧游标零写入返回，先删 shard 及 inbox 消息，最后删根与索引。
+-- 安全不变量：未对账或未到保留期的根绝不删除；旧游标零写入返回，按消费组所有权回收 inbox，最后删根与索引。
 
 local state = redis.call('HGET', KEYS[1], 'state')
 if state ~= 'SUCCEEDED' and state ~= 'PARTIAL_FAILED' and state ~= 'FAILED' and state ~= 'CANCELLED' then
@@ -35,24 +35,85 @@ if not count or count < 0 or count ~= math.floor(count)
     or #KEYS ~= 6 + count * 2 or (count == 0 and cursor < total) then
     return redis.error_reply('ERR invalid cleanup range')
 end
+-- 业务作用：按本批原 inbox 识别自有组与共享组，外组继续持有正文与待确认项。
+-- 参数说明：
+-- - inbox：已确认类型为 Stream 的目标键。
+-- 返回：自有组和共享状态；无法确认组集合时返回 nil，整批保留原状。
+local function inboxGroups(inbox)
+    local groups = redis.call('XINFO', 'GROUPS', inbox)
+    if type(groups) ~= 'table' or #groups > 1024 then
+        return nil
+    end
+    local owned, shared = false, false
+    for _, row in ipairs(groups) do
+        local name
+        for i = 1, #row, 2 do
+            if row[i] == 'name' then
+                name = row[i + 1]
+            end
+        end
+        if type(name) ~= 'string' then
+            return nil
+        end
+        if name == ARGV[3] then
+            owned = true
+        else
+            shared = true
+        end
+    end
+    return {owned = owned, shared = shared}
+end
+
+-- 全页先收集 Stream 所有权，后续即使同一 inbox 跨多个分片，也只按同一份组证据裁决。
+local releases, groupsByInbox = {}, {}
 for index = 1, count do
-    local seq = cursor + index - 1
-    local member = ARGV[1] .. ':' .. seq
     local shardKey = KEYS[6 + (index - 1) * 2 + 1]
     local inboxKey = KEYS[6 + (index - 1) * 2 + 2]
     local messageId = redis.call('HGET', shardKey, 'inboxMessageId')
     if messageId and messageId ~= '' then
-        redis.pcall('XACK', inboxKey, ARGV[3], messageId)
-        redis.call('XDEL', inboxKey, messageId)
+        local kind = redis.call('TYPE', inboxKey).ok
+        if kind ~= 'none' and kind ~= 'stream' then
+            return redis.error_reply('ERR invalid cleanup inbox type')
+        end
+        if kind == 'stream' then
+            if not string.match(messageId, '^%d+%-%d+$') then
+                return redis.error_reply('ERR invalid cleanup message id')
+            end
+            local messages = redis.call('XRANGE', inboxKey, messageId, messageId, 'COUNT', 1)
+            if #messages == 1 then
+                local groups = groupsByInbox[inboxKey] or inboxGroups(inboxKey)
+                if not groups then
+                    return redis.error_reply('ERR invalid cleanup consumer groups')
+                end
+                groupsByInbox[inboxKey] = groups
+                releases[index] = {inbox = inboxKey, id = messageId, groups = groups}
+            end
+        end
     end
+end
+for index = 1, count do
+    local release = releases[index]
+    if release then
+        -- 只能撤销运行时自有组的待确认项。共享 Stream 仍承担外组的投递责任。
+        if release.groups.owned then
+            redis.call('XACK', release.inbox, ARGV[3], release.id)
+        end
+        if not release.groups.shared then
+            redis.call('XDEL', release.inbox, release.id)
+        end
+    end
+    local member = ARGV[1] .. ':' .. (cursor + index - 1)
     redis.call('ZREM', KEYS[4], member)
     redis.call('ZREM', KEYS[5], member)
     redis.call('ZREM', KEYS[6], member)
-    redis.call('DEL', shardKey)
-    if redis.call('XLEN', inboxKey) == 0 then
-        local pending = redis.pcall('XPENDING', inboxKey, ARGV[3])
-        if type(pending) == 'table' and tonumber(pending[1] or '0') == 0 then
-            redis.call('DEL', inboxKey)
+    redis.call('DEL', KEYS[6 + (index - 1) * 2 + 1])
+end
+for inbox, groups in pairs(groupsByInbox) do
+    if groups.owned and not groups.shared and redis.call('XLEN', inbox) == 0 then
+        -- 保留仍含旧待确认项的 Stream，避免重建时丢失确认责任及原组的序号空间。
+        local pending = redis.call('XPENDING', inbox, ARGV[3], '-', '+', 1)
+        if #pending == 0 then
+            redis.call('DEL', inbox)
         end
     end
 end

@@ -5,6 +5,7 @@
 //! 稳定，否则同一逻辑 Run/Fanout 会被路由或识别成不同批次。
 
 mod api;
+mod binding;
 pub mod config;
 pub mod coordinator;
 pub mod definition;

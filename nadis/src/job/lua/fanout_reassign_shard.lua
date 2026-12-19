@@ -48,7 +48,8 @@ if capacityRoute then
     end
 end
 -- 新 assignment 必须重新累计自己的容量窗口，不能继承旧目标的背压时长。
-redis.call('HDEL', KEYS[1], 'capacityDeferredAt')
+-- 换代会撤销旧执行人的业务退避与容量等待，旧目标后续不能据此重领。
+redis.call('HDEL', KEYS[1], 'capacityDeferredAt', 'retryNotBefore')
 -- 旧 inbox 必须与 assignment 切换同时撤销，否则旧节点可能在新代次已发布后再次接收。
 if oldMessageId and oldMessageId ~= '' then
     redis.pcall('XACK', KEYS[5], ARGV[8], oldMessageId)

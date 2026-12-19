@@ -155,6 +155,40 @@ return out.RunID, nil
 
 执行节点还应调用 `profile.ProbeCapabilities(ctx)`，绑定 Handler，按角色创建 `RuntimeNode` 并调用 `Run`。退出时先 `StopAdmission`，再 `Wait` 等执行结束后关闭依赖。仅执行上面的提交代码不会启动消费循环。
 
+## 多个 Redis 数据源
+
+把数据源标识当作任务身份的一部分。以 `primary` 和 `archive` 为例，三个进程都将同一个标识绑定到同一份数据。两个标识可以指向同一实例或不同实例。即使共用命名空间，同名任务使用相同的 `requestId` 也会在两边各自登记。重试时必须保留原数据源。切换到另一个源提交会创建独立任务。
+
+| 端 | 绑定与调用 |
+| --- | --- |
+| Java | 为两个源登记 `RedisProxy`，启用 `@EnableRedisJob` 和 `nasa.redis.job.enabled=true`。分别用 `@RedisJob(qualifier = "primary", name = "billing")` 和 `@RedisJob(qualifier = "archive", name = "billing")` 标注处理方法。用 `RedisJobSchedulers.scheduler("archive").triggerJson("billing", requestId, payload)` 选择归档源。逐源命名空间用 `nasa.redis.job.sources.archive.namespace`。 |
+| Rust | 两个 `RedisConfig.qualifier` 分别与来源一致。用 `RedisJobSources::new().insert("primary", primary)?.insert("archive", archive)?` 建表。两份定义分别调用 `.qualifier("primary")` 和 `.qualifier("archive")`，注册到同一个计划后调用 `prepare_sources` 和 `start`。由 `running.control("archive")?` 触发，`running.query("archive")?` 查询。 |
+| Go | 把两份含 `Qualifier` 和对应 `Client` 的 `job.SourceConfig` 一起传给 `job.NewSources`。分别调用 `sources.Source("primary")` 和 `sources.Source("archive")`，检查错误后各自创建布局、定义、运行参数和节点。用归档源的 `profile.ManualFire(ctx, definition, requestID, payload)` 提交。 |
+
+Rust 的任务定义、键空间和客户端须使用相同的 `qualifier`。手工组合普通仓库与 Fanout 仓库或注册表时，还需对齐命名空间、分片数与桶数。错绑会返回 `JobError::SourceMismatch`。批量触发在发送前检查整批。底层扫描器和监视器的本地登记没有返回值，混入其它来源定义后必须按源重建，下一次扫描或对账会拒绝执行。三端均需自行确认各自配置的实际 Redis 地址指向同一份数据。
+
+各源分别对齐布局和运行参数。Java 的 Bean 别名只用于 Java 本地查找，跨端统一使用 `archive`。遇到未知来源、来源禁用或绑定不一致时停止提交，禁止回退到其它源。暂停、排空、心跳、租约与分片完成均按来源处理。按来源检查监控和积压，保留其它来源的服务。共用同一个 Redis 实例会共用它的故障范围。
+
+## 让三端共同调度一个任务
+
+在手工示例的定义上选用下面一行，三端使用相同的任务名、Worker、schema、调度参数和修订号。变更已有手工定义时三端一致提高定义修订号。相同修订号对应不同内容会使调度进入冲突状态。
+
+| 调度方式 | Java 定义构造器 | Rust 定义构造器 | Go 的 `DefinitionConfig` |
+| --- | --- | --- | --- |
+| UTC 每分钟整点 | `.cron("0 * * * * *", ZoneId.of("UTC"))` | `.cron("0 * * * * *", "UTC")?` | `Cron` 设为 `"0 * * * * *"`，`Zone` 设为 `"UTC"` |
+| 固定频率一分钟 | `.fixedRate(Duration.ofMinutes(1))` | `.fixed_rate_ms(60_000)` | `FixedRateMillis` 设为 `60_000` |
+| 完成后延迟一分钟 | `.fixedDelay(Duration.ofMinutes(1))` | `.fixed_delay_ms(60_000)` | `FixedDelayMillis` 设为 `60_000` |
+
+Java 使用 `java.time` 的 `ZoneId` 和 `Duration`。Rust 将 `.manual()` 换成所选调度方式。Go 使用 `definition.NextFireAt(redisNowMillis)` 计算首次逻辑时刻，把结果传给 `layout.Register` 的第三个参数。Java 和 Rust 由注册流程计算首个时刻。启动各端执行器后由调度器触发，处理器应能接收没有手工参数的定时任务。
+
+固定频率沿逻辑时间推进。固定延迟在终态后从 Redis 时间重新计算。错过调度后执行的 `MISFIRE` 仍须为同一修订、已启用的固定延迟定义重挂下一次调度。重试等待、手工触发、已暂停的定义和旧修订不能改写该锚点。
+
+三端对共同的 Redis 原子操作使用相同的 Lua 资源。客户端负责选择调用所需的键、参数和回执格式。部分操作有基础与扩展两种调用，扩展请求还会校验执行身份和持久快照。应通过对应客户端调用，不能省略校验参数或自行拼接另一端的脚本调用。
+
+租约截止点以 Redis 的时间为准。即使所有者和令牌尚未被替换，到达截止点后也不能续租。记录中的截止点必须与到期索引一致。Rust 和 Java 的基础单项和批量协议用 `STALE_OWNER` 表示已失权，用 `STATE_MISMATCH` 表示到期索引缺失或与记录不符。批量回执须逐项检查。Go 的扩展续租会进一步校验执行合同，明确的到期拒绝码为 `LEASE_EXPIRED`。失权后停止外部写入，等待恢复流程取得新的执行权。
+
+普通任务的重试和串行交接由可见性索引推进。Go 的 `OrdinaryNode` 和 `RuntimeNode` 收到确定的完成提示后提前复查本分片。独立调用 `FinishRun` 的宿主仍须自行安排扫描。上一执行器失联时，接管必须等 Redis 确认租约到期，新执行器使用更高的 attempt token。外部系统应拒绝旧令牌，并按稳定的业务键去重。
+
 ## Fanout 的互通范围
 
 三端以兼容执行器快照冻结成员，将分片投递给指定执行器。目标声明为 `FANOUT_ONLY`，并对齐 Worker、schema、编码和合同修订号。通知只用于唤醒，持久接收、领取和完成是不同状态。执行器失去租约或令牌后应停止产生外部写入，重投时按稳定的 `executionKey` 去重。
@@ -164,6 +198,8 @@ return out.RunID, nil
 | Java | 从 `context.fanout(worker)` 开始，调用 `partition(items, RedisJobPartitioners.balanced())`，再调用 `dispatch()` |
 | Rust | 用 `context.fanout(worker)?` 创建构造器，传入与快照对应的 `shards(payloads)`，再 `dispatch().await?` |
 | Go | 先 `Execution.PrepareFanoutRoot`，再由 `RuntimeProfile` 执行 `BeginFanout`、`AddFanoutShards`、`CommitFanout` 和 `MarkFanoutRootWaiting`，按阶段检查回执 |
+
+Go 处理 Rust 或 Java 创建的批次时，先核实原提交事件、冻结快照、已发布分片、当前收件、目标登记和仍在等待的普通根。通过后可直接领取原生首投，重复唤醒不会提前开放业务重试。原生批次不需要补写 `deliveryRootProof`。Go 创建的批次仍须保留该证明和摘要。缺少原消息、出现未完成的提交或证据相互矛盾时，停止接单并核查原批次。三端处理同一批次时，按各自的 `executionKey` 识别分片。
 
 同一来源和命名空间内，Fanout 的取消与回收只交给一种兼容的协调器实现。各端对取消状态、清理游标和载荷回收阶段的处理有差异。尤其不要让 Go 的 `CLEANING`、`CLEANED` 流程与 Java 或 Rust 协调器并行推进同一批次。切换时先停旧协调器，核对未完批次与清理进度，必要时隔离命名空间。RedisJob 的脚本拆分和入参可能不同，不要跨端替换脚本。
 

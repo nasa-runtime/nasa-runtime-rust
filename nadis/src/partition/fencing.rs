@@ -45,21 +45,10 @@ const WAIT_POLL_MS: u64 = 200;
 const WAIT_DEADLINE_MS: u64 = 30_000;
 
 /// 仅原 token 匹配时释放初始化租约，避免删除后继初始化者的租约。
-const RELEASE_OWNER_LUA: &str = r#"
-if redis.call('GET', KEYS[1]) == ARGV[1] then
-    return redis.call('DEL', KEYS[1])
-end
-return 0
-"#;
+const RELEASE_OWNER_LUA: &str = include_str!("lua/release_owner.lua");
 
 /// 单键比较原文后发布全局状态；租约到期后，旧初始化者不能覆盖接管者已提交的标记。
-const COMPARE_MARKER_LUA: &str = r#"
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then
-    return 0
-end
-redis.call('SET', KEYS[1], ARGV[2])
-return 1
-"#;
+const COMPARE_MARKER_LUA: &str = include_str!("lua/compare_marker.lua");
 
 /// 业务作用：定位当前物理分区组的共享 fencing 元数据与各分区任期计数。
 ///
@@ -229,197 +218,17 @@ fn check_tag_reply(reply: redis::Value) -> Result<()> {
 
 /// 仅从不存在或完整的 Initializing 状态准备组；任何已有计数字段都禁止重建未就绪组。
 /// round 按完整十进制比较，Ready 只接受同轮幂等读取，字段残缺不得猜测或覆盖。
-const TAG_INIT_LUA: &str = r#"
--- 输入不可表示为协议数字时不得创建任何持久状态。
-if #ARGV ~= 2 then
-    return 'INVALID_INPUT'
-end
-for _, value in ipairs({ARGV[1], ARGV[2]}) do
-    if string.match(value, '^%d+$') == nil then
-        return 'INVALID_INPUT'
-    end
-    local normalized = string.gsub(value, '^0+', '')
-    if string.len(normalized) > 20 or
-        (string.len(normalized) == 20 and normalized > '18446744073709551615') then
-        return 'INVALID_INPUT'
-    end
-end
-if string.sub(ARGV[1], 1, 1) == '0' then
-    return 'INVALID_INPUT'
-end
-if redis.call('EXISTS', KEYS[1]) == 0 then
-    redis.call('HSET', KEYS[1], 'state', 'Initializing', 'round', ARGV[1], 'epoch', ARGV[2])
-    return 'OK'
-end
-local state = redis.call('HGET', KEYS[1], 'state')
-local round = redis.call('HGET', KEYS[1], 'round')
-local epoch = redis.call('HGET', KEYS[1], 'epoch')
-local nonce = redis.call('HGET', KEYS[1], 'nonce')
--- 存在 HASH 却缺身份不能解释为新组，否则会掩盖既有任期或改变恢复依据。
-if state ~= 'Initializing' and state ~= 'Ready' then
-    return 'CORRUPT'
-end
-for _, value in ipairs({round, epoch}) do
-    if value == false or string.match(value, '^%d+$') == nil then
-        return 'CORRUPT'
-    end
-    local normalized = string.gsub(value, '^0+', '')
-    if string.len(normalized) > 20 or
-        (string.len(normalized) == 20 and normalized > '18446744073709551615') then
-        return 'CORRUPT'
-    end
-end
-if string.sub(round, 1, 1) == '0' or
-    (state == 'Ready' and (nonce == false or nonce == '')) or
-    (state == 'Initializing' and nonce ~= false and nonce ~= '') then
-    return 'CORRUPT'
-end
--- 先按位数再按字典序比较，不能把相邻大整数折叠成同一轮次。
-local input = ARGV[1]
-if string.len(round) > string.len(input) or
-    (string.len(round) == string.len(input) and round > input) then
-    return 'REJECT_OLD_OWNER'
-end
-if state == 'Ready' then
-    if round == input then
-        return 'OK'
-    end
-    return 'REJECT_READY'
-end
--- 未就绪却已有任期表示状态不一致；即使同轮重入也不能继续激活或清空计数。
-for _, key in ipairs(redis.call('HKEYS', KEYS[1])) do
-    if string.sub(key, 1, 2) == 'c:' then
-        return 'REJECT_HAS_COUNTERS'
-    end
-end
-if round == input then
-    return 'OK'
-end
--- 仅未发出任期的旧 Initializing 可以重建，已就绪凭据不会经过这条路径。
-redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[1], 'state', 'Initializing', 'round', ARGV[1], 'epoch', ARGV[2])
-return 'OK'
-"#;
+const TAG_INIT_LUA: &str = include_str!("lua/tag_init.lua");
 
 /// 完整的同轮 Initializing 才能激活；Ready 只接受相同 nonce 的只读幂等重入。
-const TAG_ACTIVATE_LUA: &str = r#"
--- 激活身份必须完整，错误参数不得写成可获取任期的 Ready 状态。
-if #ARGV ~= 2 or ARGV[2] == '' or string.match(ARGV[1], '^%d+$') == nil or
-    string.sub(ARGV[1], 1, 1) == '0' or string.len(ARGV[1]) > 20 or
-    (string.len(ARGV[1]) == 20 and ARGV[1] > '18446744073709551615') then
-    return 'INVALID_INPUT'
-end
-local state = redis.call('HGET', KEYS[1], 'state')
-local round = redis.call('HGET', KEYS[1], 'round')
-local epoch = redis.call('HGET', KEYS[1], 'epoch')
-local nonce = redis.call('HGET', KEYS[1], 'nonce')
--- 不能利用激活覆盖残缺元数据，否则后续 owner 无法判断既有凭据的归属。
-if state ~= 'Initializing' and state ~= 'Ready' then
-    return 'CORRUPT'
-end
-for _, value in ipairs({round, epoch}) do
-    if value == false or string.match(value, '^%d+$') == nil then
-        return 'CORRUPT'
-    end
-    local normalized = string.gsub(value, '^0+', '')
-    if string.len(normalized) > 20 or
-        (string.len(normalized) == 20 and normalized > '18446744073709551615') then
-        return 'CORRUPT'
-    end
-end
-if string.sub(round, 1, 1) == '0' or
-    (state == 'Ready' and (nonce == false or nonce == '')) or
-    (state == 'Initializing' and nonce ~= false and nonce ~= '') then
-    return 'CORRUPT'
-end
-if round ~= ARGV[1] then
-    return 'ROUND_MISMATCH'
-end
--- 已发布的 nonce 不可替换；迟到初始化者只能沿用同一激活身份。
-if state == 'Ready' then
-    if nonce ~= ARGV[2] then
-        return 'NONCE_MISMATCH'
-    end
-    return 'OK'
-end
-for _, key in ipairs(redis.call('HKEYS', KEYS[1])) do
-    if string.sub(key, 1, 2) == 'c:' then
-        return 'REJECT_HAS_COUNTERS'
-    end
-end
--- 元数据完整且从未发出任期时，一次原子写入发布组就绪身份。
-redis.call('HSET', KEYS[1], 'state', 'Ready', 'nonce', ARGV[2])
-return 'OK'
-"#;
+const TAG_ACTIVATE_LUA: &str = include_str!("lua/tag_activate.lua");
 
 /// 取得任期前验证组身份和 epoch，递增后直接读取十进制计数，避免 Lua 数值转换损失精度。
-const ACQUIRE_STAMP_LUA: &str = r#"
-if redis.call('HGET', KEYS[1], 'state') ~= 'Ready' then
-    return {'FENCE_NOT_READY'}
-end
-if redis.call('HGET', KEYS[1], 'round') ~= ARGV[1] then
-    return {'ROUND_MISMATCH'}
-end
-if redis.call('HGET', KEYS[1], 'nonce') ~= ARGV[2] then
-    return {'NONCE_MISMATCH'}
-end
-local epoch = redis.call('HGET', KEYS[1], 'epoch')
--- 无法建立完整凭据时不得先推进任期；十进制比较保持 u64 全宽精度。
-if epoch == false or string.match(epoch, '^%d+$') == nil then
-    return {'INVALID_EPOCH'}
-end
-local normalized_epoch = string.gsub(epoch, '^0+', '')
-if string.len(normalized_epoch) > 20 or
-    (string.len(normalized_epoch) == 20 and normalized_epoch > '18446744073709551615') then
-    return {'INVALID_EPOCH'}
-end
-local field = 'c:' .. ARGV[3]
-local previous = redis.call('HGET', KEYS[1], field)
--- 负计数表示持久权威已损坏，递增不能把它重新解释成合法任期。
-if previous ~= false and string.sub(previous, 1, 1) == '-' then
-    return {'INVALID_COUNTER'}
-end
-redis.call('HINCRBY', KEYS[1], field, 1)
-return {'OK', epoch, redis.call('HGET', KEYS[1], field)}
-"#;
+const ACQUIRE_STAMP_LUA: &str = include_str!("lua/acquire_stamp.lua");
 
 /// 原子复验锁 holder、组激活身份、任期计数与 epoch 后确认记录。
 /// KEYS 依次为锁、Stream、fence；ARGV 依次为 holder、group、round、nonce、p、counter、epoch 和完整 ID 列表。
-const FENCED_ACK_LUA: &str = r#"
-if redis.call('hexists', KEYS[1], ARGV[1]) == 0 then
-    return 'NOT_HOLDER'
-end
-if redis.call('HGET', KEYS[3], 'state') ~= 'Ready' then
-    return 'FENCE_NOT_READY'
-end
-if redis.call('HGET', KEYS[3], 'round') ~= ARGV[3] then
-    return 'ROUND_MISMATCH'
-end
-if redis.call('HGET', KEYS[3], 'nonce') ~= ARGV[4] then
-    return 'NONCE_MISMATCH'
-end
-local cur = redis.call('HGET', KEYS[3], 'c:' .. ARGV[5])
-if cur ~= ARGV[6] then
-    return 'STALE_STAMP'
-end
--- epoch 与计数共同组成凭据；缺失、损坏或其它 epoch 都不能在当前消息上行使确认权。
-local epoch = redis.call('HGET', KEYS[3], 'epoch')
-if epoch == false or string.match(epoch, '^%d+$') == nil then
-    return 'EPOCH_MISMATCH'
-end
-local normalized_epoch = string.gsub(epoch, '^0+', '')
-if normalized_epoch == '' then
-    normalized_epoch = '0'
-end
-if normalized_epoch ~= ARGV[7] then
-    return 'EPOCH_MISMATCH'
-end
-local n = 0
-for i = 8, #ARGV do
-    n = n + redis.call('XACK', KEYS[2], ARGV[2], ARGV[i])
-end
-return n
-"#;
+const FENCED_ACK_LUA: &str = include_str!("lua/fenced_ack.lua");
 
 /// 业务作用：复用已就绪的组凭据，或取得初始化租约后为当前物理组推进 fencing 准备。
 ///

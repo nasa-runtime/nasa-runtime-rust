@@ -2,14 +2,27 @@
 -- 而收敛不依赖本地定义仍然存在——删除分片最后一个定义后，常规索引扫描不再覆盖该分片，
 -- 这里是这些存量唯一的推进者。
 -- KEYS[1] 分片 reaping SET；KEYS[2] visible ZSET；KEYS[3] leases ZSET；KEYS[4] completion Stream。
--- ARGV[1] 单批上限；ARGV[2] 终态保留期毫秒；ARGV[3] 调度分片键前缀。
+-- ARGV[1] 单批上限；ARGV[2] 终态保留期毫秒；ARGV[3] 调度分片键前缀；可选 ABSENCE_PROOF 请求同次读取原保护身份。
 -- 返回：{jobName 或空串, reapedCount, active, runId, fanoutId, rootAttempt, ...}；active=1 表示该任务仍有待推进存量；
--- 尾部三元组是已到等待截止点、需跨 slot 协作式取消的 Fanout 根。
+-- 每个候选含运行、批次和尝试号；请求保护身份时再附快照、分片数、创建截止、token 和 owner。
 -- 安全不变量：只终态化删除 fence 内（definitionRevision <= deletedRevision）的成员；未到期租约按
 -- "允许当前 attempt 完成"保留。共享索引用 ZSCAN 游标跨轮接力，游标与周期结果持久在任务 HASH 上，
 -- 前 N 个外部成员不会永久遮挡目标；完整周期无 pending 才判定该索引 clean。所有状态入口与
 -- 串行槽移交都在写回索引前复验删除 fence，因此收敛期间旧任务的索引成员只减不增。reaping 标记只有在 waitq
 -- 旧存量清完且三个索引都 clean 后才撤销——它是 tombstone 清理的唯一存量门禁。
+
+-- 业务作用：按原生正整数修订判断一次运行是否落入删除范围，避免浮点舍入取消较新的运行。
+-- 参数说明：
+-- - revision：运行保存的规范十进制修订。
+-- - deleted：任务保留的删除修订，-1 表示尚无删除。
+-- 返回：只有不高于已有删除边界的运行才可按删除处理。
+local function coveredByDeletion(revision, deleted)
+    if (revision ~= '0' and not string.match(revision, '^[1-9]%d*$'))
+            or (deleted ~= '-1' and deleted ~= '0' and not string.match(deleted, '^[1-9]%d*$')) then
+        error('invalid stored definition revision')
+    end
+    return deleted ~= '-1' and (#revision < #deleted or (#revision == #deleted and revision <= deleted))
+end
 
 local jobName = redis.call('SRANDMEMBER', KEYS[1])
 if not jobName then return {'', '0', '0'} end
@@ -21,19 +34,31 @@ local waitqKey = prefix .. 'waitq:' .. jobName
 local waitingKey = prefix .. 'waiting'
 local runningKey = prefix .. 'running'
 local jobState = redis.call('HGET', jobKey, 'state')
-local deletedRevision = tonumber(redis.call('HGET', jobKey, 'deletedRevision') or '-1')
+local deletedRevision = redis.call('HGET', jobKey, 'deletedRevision') or '-1'
 local batch = tonumber(ARGV[1])
 local reaped = 0
 local pendingRound = 0
 local fanoutRequests = {}
+local withProof = ARGV[4] == 'ABSENCE_PROOF'
+local candidateWidth = withProof and 8 or 3
+local proofNames = {'snapshotId', 'shardTotal', 'createDeadlineAt', 'attemptToken', 'owner'}
+-- 分片数来自原生配置，正 uint32 的十进制表示最多十位，完整文本参与原封桶摘要。
+local proofLimits = {32, 10, 16, 16, 386}
 
+-- usedBudget 业务作用：普通终态和跨槽候选共用本轮条数上限，附带的保护身份不增加或减少候选额度。
+-- 参数说明: 无。
+-- 返回：本轮已经完成或已交给跨槽删除入口的运行数。
 local function usedBudget()
-    return reaped + math.floor(#fanoutRequests / 3)
+    return reaped + math.floor(#fanoutRequests / candidateWidth)
 end
 
+-- fenced 业务作用：在交接排队位置前确定普通运行是否仍受删除栅栏约束。
+-- 参数说明：
+-- - runKey：当前准备处理的普通运行记录。
+-- 返回：已删除定义或栅栏覆盖时返回真，无法解释修订时终止本次回收。
 local function fenced(runKey)
     return jobState == 'DELETED'
-            or tonumber(redis.call('HGET', runKey, 'definitionRevision') or '0') <= deletedRevision
+            or coveredByDeletion(redis.call('HGET', runKey, 'definitionRevision') or '0', deletedRevision)
 end
 
 local function terminalState(state)
@@ -64,26 +89,31 @@ local function terminate(runId, runKey, expiredLease)
     if releasedSlot and handoff then handoff() end
 end
 
--- 槽位移交与本轮收敛共用 batch 预算，且单次最多扫过 100 个队首。旧成员终态化后
--- 继续向后寻找；遇到新修订号成员时，只在槽位仍空闲时转为 QUEUED。
+-- handoff 业务作用：在本轮剩余预算内收敛已删除的队首，并在串行槽空闲时唤醒首个有效成员。
+-- 参数说明: 无。
+-- 返回：完成交接、已有槽主或等候队列为空时返回真，预算用尽且仍有队首时返回假。
 handoff = function()
     local remaining = batch - usedBudget()
     if remaining <= 0 then return false end
     local limit = math.min(100, remaining)
     for index = 1, limit do
-        local entry = redis.call('ZPOPMIN', waitqKey, 1)
+        local entry = redis.call('ZRANGE', waitqKey, 0, 0)
         if not entry[1] then return true end
         local runId = entry[1]
         local runKey = prefix .. 'run:' .. runId
-        if redis.call('HGET', runKey, 'state') == 'BLOCKED' then
-            if fenced(runKey) then
+        local blocked = redis.call('HGET', runKey, 'state') == 'BLOCKED'
+        -- 受损修订仍占原排队位置，核实删除范围与槽位归属后才可出队。
+        local deleted = blocked and fenced(runKey)
+        if blocked and not deleted and redis.call('HGET', runningKey, jobName) then
+            return true
+        end
+        redis.call('ZREM', waitqKey, runId)
+        if blocked then
+            if deleted then
                 terminate(runId, runKey, false)
-            elseif not redis.call('HGET', runningKey, jobName) then
+            else
                 redis.call('HSET', runKey, 'state', 'QUEUED', 'nextVisibleAt', now)
                 redis.call('ZADD', KEYS[2], now, runId)
-                return true
-            else
-                redis.call('ZADD', waitqKey, entry[2], runId)
                 return true
             end
         end
@@ -93,11 +123,11 @@ handoff = function()
 end
 
 -- 第一段：waitq。成员按逻辑时刻有序，旧存量必然先出队；fence 外成员说明该任务已被更高修订号
--- 重新登记且旧存量已清完，放回并视为本段收敛完成。
+-- 重新登记且旧存量已清完，依当前槽位决定是否交接。
 local waitqClean = false
 for index = 1, batch do
     if usedBudget() >= batch then break end
-    local entry = redis.call('ZPOPMIN', waitqKey, 1)
+    local entry = redis.call('ZRANGE', waitqKey, 0, 0)
     if not entry[1] then
         waitqClean = true
         break
@@ -108,15 +138,15 @@ for index = 1, batch do
         -- 槽位仍有主时保留原顺序，由真正的 owner 结束后移交。
         if redis.call('HGET', runKey, 'state') == 'BLOCKED'
                 and not redis.call('HGET', runningKey, jobName) then
+            redis.call('ZREM', waitqKey, entry[1])
             redis.call('HSET', runKey, 'state', 'QUEUED', 'nextVisibleAt', now)
             redis.call('ZADD', KEYS[2], now, entry[1])
-        else
-            redis.call('ZADD', waitqKey, entry[2], entry[1])
         end
         waitqClean = true
         break
     end
     local state = redis.call('HGET', runKey, 'state')
+    redis.call('ZREM', waitqKey, entry[1])
     if state == 'BLOCKED' or state == 'QUEUED' or state == 'RETRY_WAIT' then
         terminate(entry[1], runKey, false)
     end
@@ -169,6 +199,16 @@ local function scanIndex(zsetKey, cursorField, dirtyField, cleanField, mode)
                             table.insert(fanoutRequests, runId)
                             table.insert(fanoutRequests, fanoutId)
                             table.insert(fanoutRequests, redis.call('HGET', runKey, 'rootAttempt') or '0')
+                            if withProof then
+                                -- 缺席保护只来自仍持有原创建权的尝试；缺失或过大的控制字段不能充当有效摘要材料。
+                                for i, name in ipairs(proofNames) do
+                                    local value = ''
+                                    if state == 'FANOUT_CREATING' and redis.call('HSTRLEN', runKey, name) <= proofLimits[i] then
+                                        value = redis.call('HGET', runKey, name) or ''
+                                    end
+                                    table.insert(fanoutRequests, value)
+                                end
+                            end
                             redis.call('HSET', jobKey, dirtyField, '1')
                             pendingRound = pendingRound + 1
                         end

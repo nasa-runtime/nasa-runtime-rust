@@ -706,7 +706,7 @@ impl FanoutDispatcher {
             .arg(INBOX_GROUP)
             .arg("0")
             .arg("MKSTREAM");
-        let mut connection = self.client.conn();
+        let mut connection = self.keyspace.bound_client(&self.client)?.conn();
         match cmd.query_async::<()>(&mut connection).await {
             Ok(()) => Ok(()),
             Err(error) if error.code() == Some("BUSYGROUP") => Ok(()),

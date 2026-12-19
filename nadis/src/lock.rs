@@ -22,43 +22,13 @@ use crate::error::{NasaRedisError, Result};
 
 // 锁脚本共享 hash holder 协议；修改布局会影响节点之间的互斥。
 
-const LOCK_LUA: &str = r#"if redis.call('exists', KEYS[1]) == 0 then
-    redis.call('hincrby', KEYS[1], ARGV[2], 1)
-    redis.call('pexpire', KEYS[1], ARGV[1])
-    return nil
-end
-if redis.call('hexists', KEYS[1], ARGV[2]) == 1 then
-    redis.call('hincrby', KEYS[1], ARGV[2], 1)
-    redis.call('pexpire', KEYS[1], ARGV[1])
-    return nil
-end
-return redis.call('pttl', KEYS[1])
-"#;
+const LOCK_LUA: &str = include_str!("lua/lock.lua");
 
-const UNLOCK_LUA: &str = r#"if redis.call('hexists', KEYS[1], ARGV[2]) == 0 then
-    return nil
-end
-local count = redis.call('hincrby', KEYS[1], ARGV[2], -1)
-if count > 0 then
-    redis.call('pexpire', KEYS[1], ARGV[1])
-    return 0
-end
-redis.call('del', KEYS[1])
-return 1
-"#;
+const UNLOCK_LUA: &str = include_str!("lua/unlock.lua");
 
-const RENEW_LUA: &str = r#"if redis.call('hexists', KEYS[1], ARGV[2]) == 1 then
-    redis.call('pexpire', KEYS[1], ARGV[1])
-    return 1
-end
-return 0
-"#;
+const RENEW_LUA: &str = include_str!("lua/renew.lua");
 
-const HOLDS_LUA: &str = r#"if redis.call('hexists', KEYS[1], ARGV[1]) == 1 then
-    return 1
-end
-return 0
-"#;
+const HOLDS_LUA: &str = include_str!("lua/holds.lua");
 
 /// 业务作用：惰性生成进程级身份，作为 holder 前缀以隔离不同进程的锁所有权。
 ///

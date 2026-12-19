@@ -625,20 +625,7 @@ async fn commit(
         }
         (None, None) => {
             // 先前持锁检查的成功回包可能已经过时，Legacy ACK 必须与 holder 复验原子执行。
-            const ACK_LUA: &str = r#"
-local lock_type = redis.call('TYPE', KEYS[1])['ok']
-local stream_type = redis.call('TYPE', KEYS[2])['ok']
-if lock_type ~= 'none' and lock_type ~= 'hash' then
-    return {'PROTOCOL', 0}
-end
-if stream_type ~= 'none' and stream_type ~= 'stream' then
-    return {'PROTOCOL', 0}
-end
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then
-    return {'NOT_HOLDER', 0}
-end
-return {'OK', redis.call('XACK', KEYS[2], ARGV[2], ARGV[3])}
-"#;
+            const ACK_LUA: &str = include_str!("../../lua/ack.lua");
             let (status, count): (String, i64) = redis::Script::new(ACK_LUA)
                 .key(&source.lock_key)
                 .key(&*action.coordinate.identity.stream)

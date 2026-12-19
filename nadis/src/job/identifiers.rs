@@ -22,7 +22,7 @@ fn digest128(fields: &[&str]) -> String {
 /// - `fields`: 按协议顺序排列的字段。
 ///
 /// 返回：64 位小写 hex。
-fn digest256(fields: &[&str]) -> String {
+pub(crate) fn digest256(fields: &[&str]) -> String {
     hex::encode(framed_digest(
         &fields.iter().map(|f| f.as_bytes()).collect::<Vec<_>>(),
     ))

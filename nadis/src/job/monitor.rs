@@ -41,6 +41,8 @@ pub struct FanoutMonitor {
     registry: Arc<ExecutorRegistry>,
     /// 按任务名登记的本地定义，供普通根终态回填。
     root_definitions: HashMap<String, JobDefinition>,
+    /// 本地装配不返回错误，混入错源定义后必须重建，防止只运行部分定义。
+    source_mismatch: bool,
     /// 按 Worker 名登记的本地定义，供分片租约恢复取得执行策略。
     worker_definitions: HashMap<String, JobDefinition>,
     /// 受管运行时提供的指标容器，低层独立构造时缺省。
@@ -73,6 +75,7 @@ impl FanoutMonitor {
             config,
             registry,
             root_definitions: HashMap::new(),
+            source_mismatch: false,
             worker_definitions: HashMap::new(),
             metrics: None,
         }
@@ -105,12 +108,39 @@ impl FanoutMonitor {
     /// 参数说明：
     /// - `definition`：已经通过计划合同校验的任务定义；同名项会覆盖本地旧值。
     ///
-    /// 返回：无；更新两个本地索引，不写入 Redis 或在此处解决定义冲突。
+    /// 返回：更新两个本地索引。错源时后续对账返回来源不匹配，须重建监视器。
     pub fn register_definition(&mut self, definition: JobDefinition) {
+        // 登记接口只在本地装配。错源时封闭后续轮询，既不覆盖原定义，也不让不完整的计划运行。
+        if self
+            .repository
+            .require_definition_source(&definition)
+            .is_err()
+        {
+            self.source_mismatch = true;
+            return;
+        }
         self.worker_definitions
             .insert(definition.worker_name().to_owned(), definition.clone());
         self.root_definitions
             .insert(definition.name().to_owned(), definition);
+    }
+
+    /// 业务作用：确保分片失联证据、普通根回填与能力快照全部来自当前持久边界。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：定义、注册表和监视器同源且布局一致时允许推进，否则拒绝对账。
+    fn require_source(&self) -> Result<()> {
+        // 跨源的注册表可能把仍存活的执行器判断为缺席，不能据此撤权或改派。
+        if self.source_mismatch
+            || self.registry.bound_keyspace()? != self.repository.bound_keyspace()?
+        {
+            return Err(crate::job::JobError::SourceMismatch(
+                "监视器与定义或注册表的来源或布局不一致".to_owned(),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     /// 业务作用：读取一个 Fanout 根状态；若已终态，则把结果回填对应根 Run 并标记已对账，使根离开等待子任务态。
@@ -118,8 +148,10 @@ impl FanoutMonitor {
     /// 参数说明：
     /// - `fanout_id`: Fanout 标识。
     ///
-    /// 返回：根不存在返回 `None`；存在返回其状态；终态且已登记根定义时同步回填根 Run 与标记对账。
+    /// 返回：来源或布局不符时拒绝对账。根不存在返回 `None`；存在返回其状态；终态且已登记根定义时同步回填根 Run 与标记对账。
     pub async fn reconcile_root(&self, fanout_id: &str) -> Result<Option<String>> {
+        // 在推进任何看门狗或删除状态前确定证据来源。
+        self.require_source()?;
         let (state, root_run_id, root_attempt, root_job_name, cancel_reason, error_type) =
             match self.fanout.watch_root(fanout_id).await? {
                 FanoutWatchRootOutcome::NotFound => return Ok(None),
@@ -192,7 +224,20 @@ impl FanoutMonitor {
     ///
     /// 返回：桶不存在或已终态时完成普通根回填；桶未终态时发布一批协作式取消；定位冲突或 Redis 失败时返回错误。
     pub(crate) async fn drive_deleted_fanout(&self, request: &JobReapFanoutRequest) -> Result<()> {
-        let watched = self.fanout.watch_root(&request.fanout_id).await?;
+        // 在推进任何看门狗或删除状态前确定证据来源。
+        self.require_source()?;
+        let attempt =
+            i32::try_from(request.root_attempt).map_err(|_| protocol("删除收敛的根尝试越界"))?;
+        // 中性保护没有普通根投影，须先用原运行与尝试重算批次，避免借另一桶的缺席完成本次删除。
+        if attempt <= 0
+            || crate::job::identifiers::fanout_id(&request.run_id, attempt) != request.fanout_id
+        {
+            return Err(protocol("删除收敛的 Fanout 批次身份冲突"));
+        }
+        let watched = self
+            .fanout
+            .watch_root_for(&request.fanout_id, Some(&request.absence_intent))
+            .await?;
         let FanoutWatchRootOutcome::Ok {
             state,
             root_run_id,
@@ -203,7 +248,7 @@ impl FanoutMonitor {
             ..
         } = watched
         else {
-            // 桶从未建立或已被清理时已无跨 slot 执行权，普通根可直接按删除终态收口。
+            // 桶缺席或已被永久封闭时已无跨 slot 执行权，普通根可直接按删除终态收口。
             return self
                 .finish_deleted_root(request, "CANCELLED", "JOB_DELETED", "")
                 .await;
@@ -282,8 +327,10 @@ impl FanoutMonitor {
     /// 参数说明：
     /// - `bucket`: 目标 Fanout 桶下标。
     ///
-    /// 返回：本轮观察到的到期根数量；扫描或对账失败时向上返回错误。分片级看门狗按各自脚本证据推进，NOT_DUE 项不动。
+    /// 返回：来源或布局不符时拒绝对账。正常时返回本轮观察到的到期根数量；扫描或对账失败时向上返回错误。分片级看门狗按各自脚本证据推进，NOT_DUE 项不动。
     pub async fn reconcile_bucket(&self, bucket: u32) -> Result<usize> {
+        // 在推进任何看门狗或删除状态前确定证据来源。
+        self.require_source()?;
         let due = self.due_roots(bucket).await?;
         let count = due.len();
         for fanout_id in due {
@@ -767,7 +814,7 @@ impl FanoutMonitor {
         // 看门狗 ZSET score 为下一看门时刻；取不晚于当前时刻的到期根，成员即 fanoutId。
         let time = redis::cmd("TIME");
         let time_reply: (i64, i64) = {
-            let mut conn = self.client.conn();
+            let mut conn = self.keyspace.bound_client(&self.client)?.conn();
             time.query_async(&mut conn)
                 .await
                 .map_err(NasaRedisError::Redis)?
@@ -788,7 +835,7 @@ impl FanoutMonitor {
             .arg("LIMIT")
             .arg(0)
             .arg(self.config.scan_batch_size);
-        let mut conn = self.client.conn();
+        let mut conn = self.keyspace.bound_client(&self.client)?.conn();
         cmd.query_async::<Vec<String>>(&mut conn)
             .await
             .map_err(NasaRedisError::Redis)

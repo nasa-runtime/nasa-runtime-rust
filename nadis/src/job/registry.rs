@@ -292,6 +292,16 @@ pub struct ExecutorRegistry {
 }
 
 impl ExecutorRegistry {
+    /// 业务作用：供监视器在取得执行器缺席证据或改派分片前核对注册表归属。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：客户端与注册表同源时借用键布局，否则拒绝提供证据。
+    pub(crate) fn bound_keyspace(&self) -> Result<&JobKeyspace> {
+        self.keyspace.bound_client(&self.client)?;
+        Ok(&self.keyspace)
+    }
+
     /// 业务作用：绑定连接、键模型、配置与执行器身份，创建注册表客户端。
     ///
     /// 参数说明：
@@ -332,12 +342,14 @@ impl ExecutorRegistry {
     /// - `definition`: 本地任务定义，提供 Worker 名、契约修订号、schema 与线编码。
     /// - `state`: 本执行器当前状态（Active/Draining）。
     ///
-    /// 返回：登记成功返回存活截止与心跳修订号；Fanout workerKey 冲突或合同不一致返回对应结局，普通定义不会进入 Fanout 快照。
+    /// 返回：来源不符时在发命令前拒绝。登记成功返回存活截止与心跳修订号；Fanout workerKey 冲突或合同不一致返回对应结局，普通定义不会进入 Fanout 快照。
     pub async fn register(
         &self,
         definition: &JobDefinition,
         state: JobExecutorState,
     ) -> Result<RegisterCapabilityOutcome> {
+        // 注册表可能直接开放 Worker 能力，来源错绑会让其它源错误选中本节点。
+        definition.require_source(&self.keyspace, &self.client)?;
         let worker_name = definition.worker_name();
         let fanout_capable = definition.trigger() == crate::job::model::JobTrigger::FanoutOnly;
         let codecs = definition.wire_codecs();
@@ -395,7 +407,13 @@ impl ExecutorRegistry {
             }
             .to_vec(),
         ];
-        let raw = eval(&self.client, &EXECUTOR_REGISTER, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &EXECUTOR_REGISTER,
+            &keys,
+            &argv,
+        )
+        .await?;
         let outcome = interpret_register_capability(&raw)?;
         if fanout_capable && matches!(outcome, RegisterCapabilityOutcome::Ok { .. }) {
             self.workers
@@ -494,9 +512,21 @@ impl ExecutorRegistry {
         // 受监督心跳用同一请求 ID 重发，服务端只允许一次 revision 推进；低层单次调用没有该证据，
         // 写出后失联时必须维持结局未知，不能把新调用误当成同一逻辑请求。
         let raw = if idempotency.is_some() {
-            eval_retry_safe(&self.client, &EXECUTOR_HEARTBEAT, &keys, &argv).await?
+            eval_retry_safe(
+                self.keyspace.bound_client(&self.client)?,
+                &EXECUTOR_HEARTBEAT,
+                &keys,
+                &argv,
+            )
+            .await?
         } else {
-            eval(&self.client, &EXECUTOR_HEARTBEAT, &keys, &argv).await?
+            eval(
+                self.keyspace.bound_client(&self.client)?,
+                &EXECUTOR_HEARTBEAT,
+                &keys,
+                &argv,
+            )
+            .await?
         };
         interpret_heartbeat(&raw)
     }
@@ -527,7 +557,7 @@ impl ExecutorRegistry {
             keys.push(self.keyspace.capability_meta(worker).into_bytes());
         }
         let raw = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &EXECUTOR_UNREGISTER,
             &keys,
             &[self.identity.executor_id().as_bytes().to_vec()],
@@ -557,7 +587,7 @@ impl ExecutorRegistry {
                 .into_bytes(),
         ];
         let raw = eval(
-            &self.client,
+            self.keyspace.bound_client(&self.client)?,
             &EXECUTOR_REMOVE_CAPABILITY,
             &keys,
             &[
@@ -593,7 +623,13 @@ impl ExecutorRegistry {
             self.config.scan_batch_size.to_string().into_bytes(),
             self.keyspace.registry_prefix().into_bytes(),
         ];
-        let raw = eval(&self.client, &REGISTRY_GC, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &REGISTRY_GC,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_registry_gc(&raw)
     }
 
@@ -630,7 +666,13 @@ impl ExecutorRegistry {
             self.config.registry_gc_grace_ms.to_string().into_bytes(),
             self.keyspace.registry_prefix().into_bytes(),
         ];
-        let raw = eval(&self.client, &EXECUTOR_RECORD_FANOUT_EVIDENCE, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &EXECUTOR_RECORD_FANOUT_EVIDENCE,
+            &keys,
+            &argv,
+        )
+        .await?;
         let code = raw.first().map(value_to_string).unwrap_or_default();
         Ok(match code.as_str() {
             "STALE_STARTUP" => RecordEvidenceOutcome::StaleStartup,
@@ -692,7 +734,13 @@ impl ExecutorRegistry {
             self.config.fanout_max_members.to_string().into_bytes(),
             self.keyspace.registry_prefix().into_bytes(),
         ];
-        let raw = eval(&self.client, &FANOUT_SNAPSHOT, &keys, &argv).await?;
+        let raw = eval(
+            self.keyspace.bound_client(&self.client)?,
+            &FANOUT_SNAPSHOT,
+            &keys,
+            &argv,
+        )
+        .await?;
         interpret_snapshot(
             &raw,
             self.keyspace.qualifier(),

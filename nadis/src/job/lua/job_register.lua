@@ -19,15 +19,20 @@ if currentSource and currentSource ~= '' and currentSource ~= ARGV[25] then
 end
 
 local currentRevision = redis.call('HGET', KEYS[3], 'definitionRevision')
+if not string.match(ARGV[2], '^[1-9]%d*$') or (currentRevision and not string.match(currentRevision, '^[1-9]%d*$')) then
+    return redis.error_reply('invalid definition revision')
+end
 if currentRevision then
-    local requestedRevision = tonumber(ARGV[2])
-    if redis.call('HGET', KEYS[3], 'state') == 'DELETED' and requestedRevision <= tonumber(currentRevision) then
+    -- 正整数修订使用规范十进制文本；长度及同长度字典序可区分整个正 64 位范围内的相邻值。
+    local requestedRevision = ARGV[2]
+    local older = #requestedRevision < #currentRevision or (#requestedRevision == #currentRevision and requestedRevision < currentRevision)
+    if redis.call('HGET', KEYS[3], 'state') == 'DELETED' and (older or requestedRevision == currentRevision) then
         return {'DELETED', currentRevision}
     end
-    if tonumber(currentRevision) > requestedRevision then
+    if older then
         return {'STALE', currentRevision}
     end
-    if tonumber(currentRevision) == requestedRevision then
+    if currentRevision == requestedRevision then
         local currentDigest = redis.call('HGET', KEYS[3], 'definitionDigest')
         if currentDigest ~= ARGV[3] then
             -- 相同修订号出现两份语义不同的定义时封闭调度，必须经显式管理动作选择。

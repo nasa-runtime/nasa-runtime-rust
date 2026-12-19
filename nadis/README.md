@@ -33,6 +33,10 @@ nasa = { version = "2.0.6", features = ["redis"] }
 
 三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
 
+三端可同时运行同一普通任务。首次提交方写入 Run，符合合同的执行器竞争领取。Cron、固定频率、固定延迟和手工触发共用这套执行权规则。处理器在业务写入前检查当前租约，下游按业务键去重并校验令牌。进程退出后可能再次交付，首次载荷和 Run ID 保持不变。
+
+多个 Redis 数据源可共用任务名，各自维护去重记录、调度和执行权。使用 `RedisJobSources` 绑定客户端，按来源准备定义，再用 `running.control("archive")?` 和 `running.query("archive")?` 选取同一来源。定义、键空间与客户端的来源冲突时返回 `JobError::SourceMismatch`。三端通过相同的数据源标识路由。Go、Rust 和 Java 可在同一批次中分别执行分片，取消和回收由兼容的协调器统一负责。
+
 | 端 | 提交手工任务 | Hash 字段减零 |
 | --- | --- | --- |
 | Java | `scheduler.triggerJson("wallet-sweep", "settle-42", params)` | `proxy.hDecrByIdempotent(key, field, 0L, nonce)` |

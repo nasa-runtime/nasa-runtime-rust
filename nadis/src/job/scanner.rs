@@ -38,6 +38,8 @@ pub struct JobScanner {
     config: Arc<JobConfig>,
     /// 本地已登记的任务定义，缺少定义或修订不一致时不得生成触发请求。
     definitions: HashMap<String, JobDefinition>,
+    /// 本地装配不返回错误，混入错源定义后必须重建，防止只运行部分定义。
+    source_mismatch: bool,
 }
 
 impl JobScanner {
@@ -55,6 +57,7 @@ impl JobScanner {
             repository,
             config,
             definitions: HashMap::new(),
+            source_mismatch: false,
         }
     }
 
@@ -63,8 +66,17 @@ impl JobScanner {
     /// 参数说明：
     /// - `definition`: 任务定义。
     ///
-    /// 返回：无返回值；同名任务重复登记覆盖既有项。
+    /// 返回：同源同名任务覆盖既有项。错源时后续扫描返回来源不匹配，须重建扫描器。
     pub fn register_definition(&mut self, definition: JobDefinition) {
+        // 登记接口只在本地装配。错源时封闭后续轮询，既不覆盖原定义，也不让不完整的计划运行。
+        if self
+            .repository
+            .require_definition_source(&definition)
+            .is_err()
+        {
+            self.source_mismatch = true;
+            return;
+        }
         self.definitions
             .insert(definition.name().to_owned(), definition);
     }
@@ -85,8 +97,15 @@ impl JobScanner {
     /// 参数说明：
     /// - `shard`：当前冻结布局内需要扫描的调度分片。
     ///
-    /// 返回：全部有界重算期间实际产生的 Run 数、最大延迟和封闭结果计数。
+    /// 返回：错源时拒绝扫描。正常时返回全部有界重算期间实际产生的 Run 数、最大延迟和封闭结果计数。
     pub(crate) async fn scan_once_observed(&self, shard: u32) -> Result<JobScanOutcome> {
+        // 先排除错绑，避免在扫描或补偿链中推进其它来源的调度时刻。
+        if self.source_mismatch {
+            return Err(crate::job::JobError::SourceMismatch(
+                "调度定义与扫描器来源不一致".to_owned(),
+            )
+            .into());
+        }
         let mut outcome = JobScanOutcome {
             fired: 0,
             schedule_lag_ms: 0,

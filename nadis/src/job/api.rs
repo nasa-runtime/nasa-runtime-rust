@@ -565,9 +565,9 @@ impl JobControl {
     ///
     /// 参数说明：
     /// - `repository`：普通执行和定义治理仓库，其数据源、命名空间和配置须与 Fanout 仓库一致。
-    /// - `fanout`：同一持久边界中的 Fanout 仓库，由调用方保证与普通仓库对应。
+    /// - `fanout`：同一持久边界中的 Fanout 仓库，须使用相同来源、命名空间和分片布局。
     ///
-    /// 返回：不绑定运行时准入门禁的独立控制门面；构造时不探测网络或验证两个仓库的身份一致性。
+    /// 返回：不绑定运行时准入门禁的独立控制门面；每次控制操作前在本地复验两个仓库的来源和布局。
     pub fn new(repository: JobRepository, fanout: FanoutRepository) -> Self {
         Self {
             repository,
@@ -604,8 +604,15 @@ impl JobControl {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：未绑定生命周期或 source 仍接受准入时成功；停止后返回 `JobError::ExecutionStopped`。
+    /// 返回：仓库来源与布局一致且未绑定生命周期或仍接受准入时成功。错绑时返回来源不匹配，停止后返回 `JobError::ExecutionStopped`。
     fn ensure_accepting(&self) -> Result<()> {
+        // 取消会先改变普通 Run，再通知分片。两个仓库必须在首次写入前就确认属于同一持久边界。
+        if self.repository.bound_keyspace()? != self.fanout.bound_keyspace()? {
+            return Err(crate::job::JobError::SourceMismatch(
+                "普通任务和 Fanout 的来源或布局不一致".to_owned(),
+            )
+            .into());
+        }
         let Some(health) = &self.health else {
             return Ok(());
         };
@@ -794,13 +801,15 @@ impl JobControl {
     /// - `definition`：目标执行所属的冻结定义，用于定位当前数据源和调度合同。
     /// - `run_id`：待取消的普通执行标识，已经移交 Fanout 时同时请求取消其批次。
     ///
-    /// 返回：普通 Run 的封闭取消结局；Fanout 首批取消提交失败时返回错误并由持久看门狗继续处理。
+    /// 返回：错源时在读取执行记录前拒绝。同源时返回普通 Run 的取消结局，Fanout 首批取消提交失败时返回错误并由持久看门狗继续处理。
     pub async fn request_cancel(
         &self,
         definition: &JobDefinition,
         run_id: &str,
     ) -> Result<CancelOutcome> {
         self.ensure_accepting()?;
+        // 取消需要先定位已移交的批次，错源时连同名任务的执行记录也不应读取。
+        self.repository.require_definition_source(definition)?;
         let run = self.repository.read_run(definition.name(), run_id).await?;
         let outcome = self.repository.request_cancel(definition, run_id).await?;
         if matches!(outcome, CancelOutcome::Ok { .. }) {

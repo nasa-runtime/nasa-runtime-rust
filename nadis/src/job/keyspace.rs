@@ -16,7 +16,7 @@ const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
 const FNV_PRIME: u32 = 0x0100_0193;
 
 /// Job 的键与分片派生器；构造时冻结 namespace、shard 数与 fanout 桶数。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobKeyspace {
     /// 数据源的规范身份，参与全部键前缀并禁止冒号以保持 source 边界。
     qualifier: String,

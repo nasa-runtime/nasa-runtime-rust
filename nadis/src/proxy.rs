@@ -892,22 +892,7 @@ impl ProxyCloseOwner {
     /// 已完成的删除不会因后续失败回滚；脚本只保证每次复验与删除原子，不保证外部调用方之后不能重建同名消费者。
     async fn cleanup(&self, deadline: tokio::time::Instant) -> ProxyCleanup {
         // 空摘要与删除分开执行会留下重新分配 PEL 的窗口；原子复验只查询当前消费者的一条待确认记录。
-        let script = redis::Script::new(
-            r#"
-local pending = redis.call('XPENDING', KEYS[1], ARGV[1], '-', '+', 1, ARGV[2])
-if type(pending) ~= 'table' then
-    return redis.error_reply('PROXY pending reply is invalid')
-end
-if next(pending) ~= nil then
-    return 1
-end
-local removed = redis.call('XGROUP', 'DELCONSUMER', KEYS[1], ARGV[1], ARGV[2])
-if removed ~= 0 then
-    return redis.error_reply('PROXY consumer deletion reply is invalid')
-end
-return 0
-"#,
-        );
+        let script = redis::Script::new(include_str!("lua/proxy_remove_idle_consumer.lua"));
         let mut outcome = ProxyCleanup::Complete;
         for name in &self.names {
             // 排干和清理共用截止；预算耗尽后不再发起可能产生外部副作用的脚本。

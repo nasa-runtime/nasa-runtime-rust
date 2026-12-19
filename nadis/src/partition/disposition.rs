@@ -132,16 +132,7 @@ impl OwnerLease<'_> {
 }
 
 /// owner/fence 只读校验 Lua。KEYS=[lock_key, fence_key];ARGV=[holder, has_fence, round, nonce, p, counter]。
-const VERIFY_OWNER_LUA: &str = r#"
-if redis.call('hexists', KEYS[1], ARGV[1]) == 0 then return 'NOT_HOLDER' end
-if ARGV[2] == '1' then
-    if redis.call('HGET', KEYS[2], 'state') ~= 'Ready' then return 'FENCE_NOT_READY' end
-    if redis.call('HGET', KEYS[2], 'round') ~= ARGV[3] then return 'ROUND_MISMATCH' end
-    if redis.call('HGET', KEYS[2], 'nonce') ~= ARGV[4] then return 'NONCE_MISMATCH' end
-    if redis.call('HGET', KEYS[2], 'c:' .. ARGV[5]) ~= ARGV[6] then return 'STALE_STAMP' end
-end
-return 'OK'
-"#;
+const VERIFY_OWNER_LUA: &str = include_str!("lua/verify_owner.lua");
 
 /// 业务作用：在进入管理状态分支前核对当前 holder 和已启用的 fencing，拒绝确定失权的请求。
 ///
@@ -213,60 +204,7 @@ async fn guarded_disposition<A: redis::ToRedisArgs + Send>(
             "分区 {p} 处置批次与前序身份不一致"
         )));
     }
-    const GUARD_LUA: &str = r#"
--- KEYS 为 marker、锁、fence、隔离区、索引、目标 Stream；ARGV 前九项绑定持有权、批次、操作与状态。
--- 类型读取和全部拒绝条件先于操作正文，避免 Lua 不回滚时出现已写入却因旧证据继续失败的状态。
-for i = 1, 5 do
-    local kind = redis.call('TYPE', KEYS[i])['ok']
-    local expected = 'hash'
-    if i == 5 then
-        expected = 'string'
-    end
-    if kind ~= 'none' and kind ~= expected then
-        return {'PROTOCOL', 'KEY_TYPE'}
-    end
-end
-if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 0 then
-    return {'OWNERSHIP', 'NOT_HOLDER'}
-end
-if ARGV[2] == '1' then
-    if redis.call('HGET', KEYS[3], 'state') ~= 'Ready' then
-        return {'OWNERSHIP', 'FENCE_NOT_READY'}
-    end
-    if redis.call('HGET', KEYS[3], 'round') ~= ARGV[3] then
-        return {'OWNERSHIP', 'ROUND_MISMATCH'}
-    end
-    if redis.call('HGET', KEYS[3], 'nonce') ~= ARGV[4] then
-        return {'OWNERSHIP', 'NONCE_MISMATCH'}
-    end
-    if redis.call('HGET', KEYS[3], 'c:' .. ARGV[5]) ~= ARGV[6] then
-        return {'OWNERSHIP', 'STALE_STAMP'}
-    end
-end
-if redis.call('HGET', KEYS[1], 'park_id') ~= ARGV[7]
-    or redis.call('HGET', KEYS[1], 'state') ~= ARGV[9] then
-    return {'CONFLICT', 'BATCH_OR_STATE'}
-end
--- 认领计数不能从负值继续累加，否则可能先改变状态、再因无符号响应解析失败留下半完成意图。
-if ARGV[9] == 'Parked' or ARGV[9] == 'ResumeIndeterminate' then
-    local version = redis.call('HGET', KEYS[1], 'version')
-    if version and string.sub(version, 1, 1) == '-' then
-        return {'PROTOCOL', 'VERSION'}
-    end
-end
-local index = redis.call('GET', KEYS[5])
-if index and index ~= ARGV[7] then
-    return {'CONFLICT', 'INDEX'}
-end
--- 终态补清理与新转换认领由当前 owner 授权；已进入发布阶段后必须保持原操作，旧空身份保留续作兼容。
-if ARGV[9] ~= 'Resumed' and ARGV[9] ~= 'Dlqed' and ARGV[9] ~= 'Dropped'
-    and ARGV[9] ~= 'Parked' and ARGV[9] ~= 'ResumeIndeterminate' then
-    local operation = redis.call('HGET', KEYS[1], 'transition_operation_id')
-    if operation and operation ~= '' and operation ~= ARGV[8] then
-        return {'CONFLICT', 'OPERATION'}
-    end
-end
-"#;
+    const GUARD_LUA: &str = include_str!("lua/guard.lua");
     // 固定门禁与操作正文一次执行；普通只读校验返回后再发命令仍会重新出现失权窗口。
     let script = redis::Script::new(&format!("{GUARD_LUA}\n{body}"));
     let (tag, value): (String, redis::Value) = script
@@ -450,115 +388,7 @@ async fn load_quarantine_payloads_for(
 ///
 /// Redis Lua 运行时错误不回滚已执行写入；因此所有键类型、marker 状态及 PEL 必须在写入前校验。
 /// 先保留恢复载荷，再确认源消息，最后发布冻结事实；其它脚本异常仍可能留下部分持久状态。
-const PARK_LUA: &str = r#"
--- KEYS[1]=分区锁 KEYS[2]=源 Stream KEYS[3]=quarantine KEYS[4]=marker KEYS[5]=parked 索引 KEYS[6]=fence
--- ARGV[1]=holder ARGV[2]=group ARGV[3]=park_id ARGV[4]=墙钟ms ARGV[5]=条数 n
--- ARGV[6]=启用 fence ARGV[7]=round ARGV[8]=nonce ARGV[9]=分区 ARGV[10]=counter
--- ARGV[11..] 为 id,payload 对；所有权威和版本检查先于恢复数据写入与源消息确认。
-
--- ① 写前 TYPE 预检(none 容忍;非预期类型即拒,绝不进入写阶段)
-local function type_bad(key, want)
-    local t = redis.call('TYPE', key)['ok']
-    return t ~= 'none' and t ~= want
-end
-if type_bad(KEYS[1], 'hash')   then return 'PRECHECK_LOCK_TYPE' end
-if type_bad(KEYS[2], 'stream') then return 'PRECHECK_STREAM_TYPE' end
-if type_bad(KEYS[3], 'hash')   then return 'PRECHECK_QUARANTINE_TYPE' end
-if type_bad(KEYS[4], 'hash')   then return 'PRECHECK_MARKER_TYPE' end
-if type_bad(KEYS[5], 'string') then return 'PRECHECK_INDEX_TYPE' end
-if ARGV[6] == '1' and type_bad(KEYS[6], 'hash') then
-    return 'PRECHECK_FENCE_TYPE'
-end
-
--- ② holder 校验(类型已确认是 hash,hexists 安全)
-if redis.call('hexists', KEYS[1], ARGV[1]) == 0 then
-    return 'NOT_HOLDER'
-end
--- holder 仍在锁中不代表原分区任期仍有效；ACK 必须与来源捕获的 fence 一起校验。
-if ARGV[6] == '1' then
-    if redis.call('HGET', KEYS[6], 'state') ~= 'Ready' then
-        return 'FENCE_NOT_READY'
-    end
-    if redis.call('HGET', KEYS[6], 'round') ~= ARGV[7] then
-        return 'ROUND_MISMATCH'
-    end
-    if redis.call('HGET', KEYS[6], 'nonce') ~= ARGV[8] then
-        return 'NONCE_MISMATCH'
-    end
-    if redis.call('HGET', KEYS[6], 'c:' .. ARGV[9]) ~= ARGV[10] then
-        return 'STALE_STAMP'
-    end
-end
-
--- ③ marker 状态预检:幂等重入(同 park_id)直接成功;在途的异 park_id 处置拒绝覆盖
-local mstate = redis.call('HGET', KEYS[4], 'state')
-local mpark  = redis.call('HGET', KEYS[4], 'park_id')
-if mstate == 'Parked' and mpark == ARGV[3] then
-    return 1
-end
-if mstate ~= false and mstate ~= 'Resumed' and mstate ~= 'Dropped' and mstate ~= 'Dlqed' then
-    return 'PRECHECK_MARKER_STATE:' .. tostring(mstate)
-end
-if mstate == false and redis.call('EXISTS', KEYS[4]) ~= 0 then
-    return 'PRECHECK_MARKER_STATE_MISSING'
-end
-
--- 版本必须在 ACK 前证明可递增；十进制字符串运算避免 Lua 浮点舍入和非法值降为零。
-local next_ver = '1'
-if mstate then
-    local previous = redis.call('HGET', KEYS[4], 'version') or '0'
-    if not string.match(previous, '^%d+$')
-        or (#previous > 1 and string.sub(previous, 1, 1) == '0')
-        or #previous > 19
-        or (#previous == 19 and previous >= '9223372036854775807') then
-        return 'PRECHECK_VERSION'
-    end
-    local digits = {}
-    local carry = 1
-    for i = #previous, 1, -1 do
-        local digit = string.byte(previous, i) - 48 + carry
-        if digit == 10 then
-            digits[i] = '0'
-            carry = 1
-        else
-            digits[i] = string.char(48 + digit)
-            carry = 0
-        end
-    end
-    next_ver = table.concat(digits)
-    if carry == 1 then
-        next_ver = '1' .. next_ver
-    end
-end
-
--- ④ 目标 ID 仍在本组 PEL(读;不在 = 状态已变,拒绝)
-local n = tonumber(ARGV[5])
-for i = 0, n - 1 do
-    local id = ARGV[11 + i * 2]
-    local pend = redis.call('XPENDING', KEYS[2], ARGV[2], id, id, 1)
-    if #pend == 0 then
-        return 'NOT_IN_PEL:' .. id
-    end
-end
-
--- ⑤ 转存(先于 ACK:源被确认前 payload 必有副本;同 key 重入 = 幂等覆盖)
-for i = 0, n - 1 do
-    redis.call('HSET', KEYS[3], tostring(i), ARGV[12 + i * 2])
-    redis.call('HSET', KEYS[3], 'id:' .. tostring(i), ARGV[11 + i * 2])
-end
-redis.call('HSET', KEYS[3], 'n', ARGV[5])
--- ⑥ ACK 源(消息出 PEL;源 stream 此后可被 trim,payload 已安全)
-for i = 0, n - 1 do
-    redis.call('XACK', KEYS[2], ARGV[2], ARGV[11 + i * 2])
-end
--- 新批次不能继承终态的预约、操作字段或 TTL；版本已在写前按原值计算，跨批次继续递增。
-if mstate then
-    redis.call('DEL', KEYS[4])
-end
-redis.call('HSET', KEYS[4], 'state', 'Parked', 'park_id', ARGV[3], 'n', ARGV[5], 'parked_at', ARGV[4], 'version', next_ver)
-redis.call('SET', KEYS[5], ARGV[3])
-return 1
-"#;
+const PARK_LUA: &str = include_str!("lua/park.lua");
 
 /// 业务作用：原子复验原来源的持有权、任期、版本和 PEL，再保存恢复载荷并确认源消息、冻结分区。
 ///
@@ -704,14 +534,7 @@ const DISPOSITION_TERMINAL: &[&str] = &["Resumed", "Dlqed", "Dropped"];
 
 // marker 与 index 必须来自同一 Redis 执行时刻，避免把合法的原子 Park 转换拼成元数据缺失。
 // Redis 空值以 false 占位，使返回数组始终保留四个字段；同组布局保证两 key 位于同一 slot。
-const DISPOSITION_SNAPSHOT_LUA: &str = r#"
-return {
-    redis.call('HGET', KEYS[1], 'state'),
-    redis.call('HGET', KEYS[1], 'park_id'),
-    redis.call('HGET', KEYS[1], 'transition_operation_id'),
-    redis.call('GET', KEYS[2])
-}
-"#;
+const DISPOSITION_SNAPSHOT_LUA: &str = include_str!("lua/disposition_snapshot.lua");
 
 /// 业务作用：以原子快照归约接管时的 disposition，marker 为权威，index 仅校验。
 ///
@@ -1086,12 +909,7 @@ pub async fn resume(
     match state.as_str() {
         "Parked" => {
             // 新转换也必须绑定已捕获批次；状态同为 Parked 不能证明等待期间仍是原记录。
-            const CLAIM_LUA: &str = r#"
-redis.call('HINCRBY', KEYS[1], 'version', 1)
-redis.call('HSET', KEYS[1], 'state', 'ResumePublishing', 'owner_holder', ARGV[1], 'transition_operation_id', ARGV[8])
--- 从持久字符串返回精确计数，避免 Lua 数值转换丢失大整数精度或产生科学计数法。
-return {'OK', redis.call('HGET', KEYS[1], 'version')}
-"#;
+            const CLAIM_LUA: &str = include_str!("lua/claim_resume.lua");
             let _: u64 = redis::from_redis_value(guarded_disposition(
                 client, layout, p, lease, &park_id, "Parked", &stream, CLAIM_LUA,
                 &[] as &[&str],
@@ -1117,12 +935,7 @@ return {'OK', redis.call('HGET', KEYS[1], 'version')}
         ))),
         "Resumed" => {
             // 清理和读取完成 ID 共用终态批次门禁，不能在等待中删去新索引或读回另一批的结果。
-            const CLEANUP_LUA: &str = r#"
-local ids = redis.call('HGET', KEYS[1], 'new_ids') or ''
-redis.call('DEL', KEYS[4], KEYS[5])
-redis.call('EXPIRE', KEYS[1], 86400)
-return {'OK', ids}
-"#;
+            const CLEANUP_LUA: &str = include_str!("lua/cleanup.lua");
             let ids: String = redis::from_redis_value(guarded_disposition(
                 client, layout, p, lease, &park_id, "Resumed", &stream, CLEANUP_LUA,
                 &[] as &[&str],
@@ -1178,10 +991,7 @@ async fn publish_step(
             let payloads = load_quarantine_payloads(client, qkey, p, park_id).await?;
             let planned = plan_ids(last_generated(client, target_stream).await?, payloads.len())?;
             let planned_json = serde_json::to_string(&planned).unwrap();
-            const PERSIST_PLAN_LUA: &str = r#"
-redis.call('HSETNX', KEYS[1], 'planned', ARGV[10])
-return {'OK', redis.call('HGET', KEYS[1], 'planned')}
-"#;
+            const PERSIST_PLAN_LUA: &str = include_str!("lua/persist_plan.lua");
             redis::from_redis_value(
                 guarded_disposition(
                     client,
@@ -1271,12 +1081,7 @@ async fn publish_reserved(
             }
             Err(NasaRedisError::Config(sig)) if sig == "RETRYABLE" => {
                 // 缺失证据只决定使用哪个 ID，不能授权未来写入；XADD 与权威、批次和完整预约复验同脚本执行。
-                const PUBLISH_LUA: &str = r#"
-if redis.call('HGET', KEYS[1], 'planned') ~= ARGV[10] then
-    return {'CONFLICT', 'PLANNED'}
-end
-return {'OK', redis.call('XADD', KEYS[6], ARGV[11], ARGV[12], ARGV[13])}
-"#;
+                const PUBLISH_LUA: &str = include_str!("lua/publish.lua");
                 let r = guarded_disposition(
                     client,
                     layout,
@@ -1329,13 +1134,7 @@ return {'OK', redis.call('XADD', KEYS[6], ARGV[11], ARGV[12], ARGV[13])}
 
     if !uncertain.is_empty() {
         // 不确定性只属于被检查的同一预约；状态和索引一起提交，不能把旧结论写到新批次。
-        const UNCERTAIN_LUA: &str = r#"
-if redis.call('HGET', KEYS[1], 'planned') ~= ARGV[10] then
-    return {'CONFLICT', 'PLANNED'}
-end
-redis.call('HSET', KEYS[1], 'uncertain', ARGV[11], 'state', ARGV[12])
-return {'OK', 1}
-"#;
+        const UNCERTAIN_LUA: &str = include_str!("lua/uncertain.lua");
         guarded_disposition(
             client,
             layout,
@@ -1359,15 +1158,7 @@ return {'OK', 1}
     }
 
     // 完整发布证据与终态属于同一预约；先写完成事实再删除恢复数据，整个步骤不能被其它持有者穿插。
-    const FINISH_LUA: &str = r#"
-if redis.call('HGET', KEYS[1], 'planned') ~= ARGV[10] then
-    return {'CONFLICT', 'PLANNED'}
-end
-redis.call('HSET', KEYS[1], 'new_ids', ARGV[11], 'state', ARGV[12])
-redis.call('DEL', KEYS[4], KEYS[5])
-redis.call('EXPIRE', KEYS[1], 86400)
-return {'OK', 1}
-"#;
+    const FINISH_LUA: &str = include_str!("lua/finish.lua");
     guarded_disposition(
         client,
         layout,
@@ -1437,12 +1228,7 @@ pub async fn dlq_from_parked(
     match state.as_str() {
         "Parked" => {
             // 认领 DLQ 转换时同时绑定批次，避免给等待期间出现的新 Park 写入旧处置意图。
-            const CLAIM_LUA: &str = r#"
-redis.call('HINCRBY', KEYS[1], 'version', 1)
-redis.call('HSET', KEYS[1], 'state', 'DlqPublishing', 'owner_holder', ARGV[1], 'transition_operation_id', ARGV[8])
--- Redis 保存的十进制字符串保留完整整数，不能由 Lua 浮点返回值重建认领计数。
-return {'OK', redis.call('HGET', KEYS[1], 'version')}
-"#;
+            const CLAIM_LUA: &str = include_str!("lua/claim_dlq.lua");
             let _: u64 = redis::from_redis_value(
                 guarded_disposition(
                     client,
@@ -1493,12 +1279,7 @@ return {'OK', redis.call('HGET', KEYS[1], 'version')}
         ))),
         "Dlqed" => {
             // 终态不是永久删除授权；补清理必须与持有权、批次复验及结果读取处于同一原子步骤。
-            const CLEANUP_LUA: &str = r#"
-local ids = redis.call('HGET', KEYS[1], 'new_ids') or ''
-redis.call('DEL', KEYS[4], KEYS[5])
-redis.call('EXPIRE', KEYS[1], 86400)
-return {'OK', ids}
-"#;
+            const CLEANUP_LUA: &str = include_str!("lua/cleanup.lua");
             let ids: String = redis::from_redis_value(
                 guarded_disposition(
                     client,
@@ -1626,16 +1407,7 @@ pub async fn force_republish(
     let stream = layout.stream(p);
     // 预检后的批次和两份计划仍须与认领时一致，不能把旧的重复风险授权套用到新记录。
     if st == Some("ResumeIndeterminate") {
-        const CLAIM_FORCE_LUA: &str = r#"
-if redis.call('HGET', KEYS[1], 'planned') ~= ARGV[10]
-    or redis.call('HGET', KEYS[1], 'uncertain') ~= ARGV[11] then
-    return {'CONFLICT', 'FORCE_PLAN'}
-end
-redis.call('HINCRBY', KEYS[1], 'version', 1)
-redis.call('HSET', KEYS[1], 'state', 'ForcePublishing', 'owner_holder', ARGV[1], 'transition_operation_id', ARGV[8])
--- 返回持久整数原文，避免大计数已认领后才因科学计数法无法解析而中断。
-return {'OK', redis.call('HGET', KEYS[1], 'version')}
-"#;
+        const CLAIM_FORCE_LUA: &str = include_str!("lua/claim_force.lua");
         let _: u64 = redis::from_redis_value(
             guarded_disposition(
                 client,
@@ -1658,18 +1430,7 @@ return {'OK', redis.call('HGET', KEYS[1], 'version')}
     let mut audit: Vec<(usize, String, String)> = Vec::new(); // (index, 旧 planned, 新 target)
     let mut expected_targets: Vec<(String, Option<String>)> = Vec::new();
     // 同一 operation 的并发续作也可能更换目标，必须对旧字段做 CAS，禁止晚到的规划覆盖新目标。
-    const FORCE_PLAN_LUA: &str = r#"
-if redis.call('HGET', KEYS[1], 'planned') ~= ARGV[10]
-    or redis.call('HGET', KEYS[1], 'uncertain') ~= ARGV[11] then
-    return {'CONFLICT', 'FORCE_PLAN'}
-end
-local current = redis.call('HGET', KEYS[1], ARGV[12])
-if (ARGV[13] == '0' and current) or (ARGV[13] == '1' and current ~= ARGV[14]) then
-    return {'CONFLICT', 'FORCE_TARGET'}
-end
-redis.call('HSET', KEYS[1], ARGV[12], ARGV[15])
-return {'OK', 1}
-"#;
+    const FORCE_PLAN_LUA: &str = include_str!("lua/force_plan.lua");
     for (i, payload) in &payloads {
         let i = *i;
         let item_field = format!("force:{i}");
@@ -1804,24 +1565,7 @@ return {'OK', 1}
     }
 
     // 每个完成证据必须仍指向当前目标；全部读取与比较先于终态写入和恢复数据删除。
-    const FINISH_FORCE_LUA: &str = r#"
-if redis.call('HGET', KEYS[1], 'planned') ~= ARGV[10]
-    or redis.call('HGET', KEYS[1], 'uncertain') ~= ARGV[11] then
-    return {'CONFLICT', 'FORCE_PLAN'}
-end
-local targets = cjson.decode(ARGV[12])
-for _, target in ipairs(targets) do
-    local current = redis.call('HGET', KEYS[1], target[1])
-    if (target[2] == cjson.null and current)
-        or (target[2] ~= cjson.null and current ~= target[2]) then
-        return {'CONFLICT', 'FORCE_TARGET'}
-    end
-end
-redis.call('HSET', KEYS[1], 'forced', '1', 'force_audit', ARGV[13], 'new_ids', ARGV[14], 'state', 'Resumed')
-redis.call('DEL', KEYS[4], KEYS[5])
-redis.call('EXPIRE', KEYS[1], 86400)
-return {'OK', 1}
-"#;
+    const FINISH_FORCE_LUA: &str = include_str!("lua/finish_force.lua");
     guarded_disposition(
         client,
         layout,
@@ -1876,14 +1620,7 @@ async fn xadd_force_target(
     i: usize,
 ) -> Result<()> {
     // 目标曾持久化不等于现在仍归本操作所有；XADD 与目标、批次和当前权威检查同脚本执行。
-    const FORCE_XADD_LUA: &str = r#"
-if redis.call('HGET', KEYS[1], 'planned') ~= ARGV[10]
-    or redis.call('HGET', KEYS[1], 'uncertain') ~= ARGV[11]
-    or redis.call('HGET', KEYS[1], ARGV[12]) ~= ARGV[13] then
-    return {'CONFLICT', 'FORCE_TARGET'}
-end
-return {'OK', redis.call('XADD', KEYS[6], ARGV[13], ARGV[14], ARGV[15])}
-"#;
+    const FORCE_XADD_LUA: &str = include_str!("lua/force_xadd.lua");
     let r = guarded_disposition(
         client,
         layout,
@@ -1968,74 +1705,7 @@ pub async fn drop_parked(
         )));
     }
     // 两阶段均绑定已读取的批次；否则认领等待期间的新 Park 也可能被旧请求改变为 Dropping。
-    const DROP_FENCED_LUA: &str = r#"
--- KEYS 为 marker、锁、fence、隔离区、索引；ARGV 为 holder、fence 标记、轮次、nonce、分区、计数、批次、操作和阶段。
--- Lua 出错不回滚，先检查全部键类型和身份，避免删除后才因损坏字段中止。
-for i = 1, 5 do
-    local kind = redis.call('TYPE', KEYS[i])['ok']
-    local expected = 'hash'
-    if i == 5 then
-        expected = 'string'
-    end
-    if kind ~= 'none' and kind ~= expected then
-        return 'INVALID_TYPE'
-    end
-end
-if redis.call('HEXISTS', KEYS[2], ARGV[1]) == 0 then
-    return 'NOT_HOLDER'
-end
-if ARGV[2] == '1' then
-    if redis.call('HGET', KEYS[3], 'state') ~= 'Ready' then
-        return 'FENCE_NOT_READY'
-    end
-    if redis.call('HGET', KEYS[3], 'round') ~= ARGV[3] then
-        return 'ROUND_MISMATCH'
-    end
-    if redis.call('HGET', KEYS[3], 'nonce') ~= ARGV[4] then
-        return 'NONCE_MISMATCH'
-    end
-    if redis.call('HGET', KEYS[3], 'c:' .. ARGV[5]) ~= ARGV[6] then
-        return 'STALE_STAMP'
-    end
-end
--- 当前批次和索引必须与捕获身份一致；缺索引允许终态清理或中断续作，异批次索引绝不能删除。
-if redis.call('HGET', KEYS[1], 'park_id') ~= ARGV[7] then
-    return 'BATCH_CONFLICT'
-end
-local index = redis.call('GET', KEYS[5])
-if index and index ~= ARGV[7] then
-    return 'INDEX_CONFLICT'
-end
-local state = redis.call('HGET', KEYS[1], 'state')
-local operation = redis.call('HGET', KEYS[1], 'transition_operation_id')
-if state ~= 'Dropping' and state ~= 'Dropped' and not (state == 'Parked' and ARGV[9] == 'claim') then
-    return 'STATE_CONFLICT'
-end
--- 旧记录缺操作身份时保留续作兼容；已登记的在途操作必须匹配，终态允许当前 owner 补清残留。
-if state == 'Dropping' and operation and operation ~= '' and operation ~= ARGV[8] then
-    return 'OPERATION_CONFLICT'
-end
-if ARGV[9] == 'claim' then
-    if state == 'Parked' then
-        -- 负计数不能被认领隐式转成合法批次，先拒绝，保留恢复数据与原状态。
-        local version = redis.call('HGET', KEYS[1], 'version')
-        if version and string.sub(version, 1, 1) == '-' then
-            return 'INVALID_VERSION'
-        end
-        redis.call('HINCRBY', KEYS[1], 'version', 1)
-        redis.call('HSET', KEYS[1], 'state', 'Dropping', 'owner_holder', ARGV[1], 'transition_operation_id', ARGV[8])
-    end
-    return 'OK'
-end
-if ARGV[9] ~= 'finish' then
-    return 'INVALID_PHASE'
-end
--- 权威复验与终态、删除、TTL 同脚本执行；先写终态，避免字段写入失败发生在恢复数据删除之后。
-redis.call('HSET', KEYS[1], 'state', 'Dropped')
-redis.call('DEL', KEYS[4], KEYS[5])
-redis.call('EXPIRE', KEYS[1], 86400)
-return 'OK'
-"#;
+    const DROP_FENCED_LUA: &str = include_str!("lua/drop_fenced.lua");
     // 先持久化 Dropping 意图，随后再次原子复验；第一次成功回应不能延长 holder 或 fence 的有效期。
     for phase in ["claim", "finish"] {
         let tag: String = redis::Script::new(DROP_FENCED_LUA)
@@ -2138,38 +1808,7 @@ pub async fn force_takeover(
         )));
     }
     // 移交与当前权威复验必须同脚本执行；快照后的失权或身份变化均不能覆写新操作。
-    const TAKEOVER_LUA: &str = r#"
-if redis.call('HEXISTS', KEYS[2], ARGV[3]) == 0 then
-    return 'NOT_HOLDER'
-end
-if ARGV[4] == '1' then
-    if redis.call('HGET', KEYS[3], 'state') ~= 'Ready' then
-        return 'FENCE_NOT_READY'
-    end
-    if redis.call('HGET', KEYS[3], 'round') ~= ARGV[5] then
-        return 'ROUND_MISMATCH'
-    end
-    if redis.call('HGET', KEYS[3], 'nonce') ~= ARGV[6] then
-        return 'NONCE_MISMATCH'
-    end
-    if redis.call('HGET', KEYS[3], 'c:' .. ARGV[7]) ~= ARGV[8] then
-        return 'STALE_STAMP'
-    end
-end
--- 缺字段与旧空操作身份兼容，但已知身份被替换时必须重新取得接管依据。
-if redis.call('HGET', KEYS[1], 'state') ~= ARGV[1]
-    or redis.call('HGET', KEYS[1], 'park_id') ~= ARGV[9]
-    or (redis.call('HGET', KEYS[1], 'transition_operation_id') or '') ~= ARGV[10] then
-    return 'CONFLICT'
-end
-local index = redis.call('GET', KEYS[4])
-if index and index ~= ARGV[9] then
-    return 'CONFLICT'
-end
--- 所有可能失败的读取在移交之前完成，防止损坏索引导致身份已覆写却无法继续。
-redis.call('HSET', KEYS[1], 'transition_operation_id', ARGV[2])
-return 'OK'
-"#;
+    const TAKEOVER_LUA: &str = include_str!("lua/takeover.lua");
     let tag: String = redis::Script::new(TAKEOVER_LUA)
         .key(&marker)
         .key(lease.lock_key)

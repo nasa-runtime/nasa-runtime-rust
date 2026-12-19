@@ -2,11 +2,11 @@
 -- KEYS：每项三个键，依次为 Run/shard HASH、leases ZSET、waiting ZSET。
 -- ARGV[1] 项数；之后每项四个参数：索引成员、owner、attemptToken、leaseDurationMs。
 -- 返回：{redisNow, 每项的 code, deadline, cancelRequestedAt}；code 为 OK、STALE_OWNER 或 STATE_MISMATCH。
--- 安全不变量：状态、owner 与 attemptToken 全部匹配才续期；FANOUT_CREATING 延长创建截止点，不写执行租约索引。
+-- 安全不变量：逐项核对状态、owner、attemptToken、有效截止点及到期索引。FANOUT_CREATING 延长创建截止点，不写执行租约索引。
 
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
-local result = {tostring(now)}
+local result = {string.format('%.0f', now)}
 local count = tonumber(ARGV[1])
 for index = 1, count do
     local keyOffset = (index - 1) * 3
@@ -25,22 +25,28 @@ for index = 1, count do
     if (state == 'RUNNING' or state == 'FANOUT_CREATING')
             and redis.call('HGET', recordKey, 'owner') == owner
             and redis.call('HGET', recordKey, 'attemptToken') == token then
-        -- 只有当前代次可推进截止点，旧线程的批量续期不会延长新 owner 的权威。
-        code = 'OK'
-        deadline = now + duration
-        cancellation = redis.call('HGET', recordKey, 'cancelRequestedAt') or ''
-        if state == 'RUNNING' then
-            redis.call('HSET', recordKey, 'leaseUntil', deadline)
-            redis.call('ZADD', leaseKey, deadline, member)
-        else
-            redis.call('HSET', recordKey, 'createDeadlineAt', deadline)
-            redis.call('ZADD', waitingKey, deadline, member)
+        local field = state == 'RUNNING' and 'leaseUntil' or 'createDeadlineAt'
+        local due = state == 'RUNNING' and leaseKey or waitingKey
+        local current = tonumber(redis.call('HGET', recordKey, field))
+        -- 整批共享一次服务端时间。到期项已失权，不能借同批仍有效的租约恢复资格。
+        if not current or current <= now or current > 9007199254740991 or current ~= math.floor(current) then
+            code = 'STALE_OWNER'
+        elseif tonumber(redis.call('ZSCORE', due, member)) == current
+                and duration and duration >= 1 and duration == math.floor(duration)
+                and duration <= 9007199254740991 - now then
+            -- 只延长记录和到期索引一致的项，缺失或冲突时保留现场交给恢复流程。
+            code = 'OK'
+            deadline = now + duration
+            cancellation = redis.call('HGET', recordKey, 'cancelRequestedAt') or ''
+            local encoded = string.format('%.0f', deadline)
+            redis.call('HSET', recordKey, field, encoded)
+            redis.call('ZADD', due, encoded, member)
         end
     elseif state == 'RUNNING' or state == 'FANOUT_CREATING' then
         code = 'STALE_OWNER'
     end
     result[#result + 1] = code
-    result[#result + 1] = tostring(deadline)
+    result[#result + 1] = string.format('%.0f', deadline)
     result[#result + 1] = cancellation
 end
 return result
