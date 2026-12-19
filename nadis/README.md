@@ -257,6 +257,8 @@ let plan = nasa::redis::job::RedisJobPlan::new()
 每个定义的 `qualifier` 是强路由字段。`prepare_sources` 接受冻结的 `RedisJobSources`，每个 source 独立拥有客户端、namespace、键布局、连接角色、监督代次、健康、指标和停机边界；未知、禁用或 client 身份不一致的 source 在写定义前拒绝。独立运行时可用 `shutdown_source(qualifier, budget)` 只排空一个 source，其它 source 继续领取和续租；全量停机使用 `shutdown(budget)`。启动先建立 Fanout 订阅再逐项登记能力；任一登记失败都会关闭本地准入，并按全部已尝试 Worker 坐标尝试全量注销，包含“脚本已提交但回包丢失”的能力。若 Redis 持续不可达而无法取得注销确认，本地不再接纳或处理工作，服务端成员与能力记录只由 TTL 和 Registry GC 收敛。`JobControl` 提供 trigger、单任务 pause/resume、当前 source 的 `pause_namespace`/`resume_namespace`、cancel、delete 与 conflict resolve；命名空间暂停阻止新的普通 Run 触发、尚未领取的普通 Run 和可见性消息重建，不撤销已有 attempt，也不影响其它 source。普通定义不宣告 Fanout 能力，删除 `FANOUT_ONLY` 定义会在 tombstone 提交后同步撤销执行器能力，撤销失败可用相同定义修订号幂等补偿，避免新 Fanout 快照继续选择已失去 Handler 的节点。`JobQuery` 提供 definition、run、Fanout、健康和无 Redis I/O 的指标快照。
 
 跨端调用使用 `primary`、`archive` 等规范来源名。请将原文传给 `JobSourceId::new`，它只去掉两端的普通 ASCII 空格。
+原文最多 1,024 字节，规范名最多 128 字节。默认来源只写 `primary`。它的其它大小写拼写和以 `RedisProxy` 结尾的名称（忽略后缀大小写）不能作为独立来源。
+小写 `default` 仅供 `RedisJobSources::insert` 与 `register` 在资源绑定时映射到 `primary`，不能用于配置键、任务定义或运行期查找。
 空串或纯普通空格采用 `primary`。制表符、换行、NUL、DEL 和非 ASCII 字符在任何位置都会被拒绝。
 `JobKeyspace::new` 要求显式指定来源。直接填写 `JobConfig.sources` 时，键必须是规范名称，避免逐源关闭或覆盖配置落空。
 

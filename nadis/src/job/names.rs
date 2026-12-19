@@ -5,6 +5,19 @@ use crate::error::{NasaRedisError, Result};
 /// 名称最大字节数；首字符外的部分允许有界 ASCII 标识字符。
 const MAX_NAME_BYTES: usize = 128;
 
+/// 业务作用：在裁剪空格或采用默认来源前限制外部输入，避免超长原文在不同客户端得到不同结果。
+///
+/// 参数说明：
+/// - `value`：调用方传入的原始来源名称。
+///
+/// 返回：原文在共同字节预算内时允许继续解析，否则拒绝该来源。
+fn check_qualifier_length(value: &str) -> Result<()> {
+    if value.len() > 1024 {
+        return Err(err("qualifier", "原文不得超过 1024 字节"));
+    }
+    Ok(())
+}
+
 /// 业务作用：为允许省略来源的配置与任务定义选择默认来源，保持两处的身份规则一致。
 ///
 /// 参数说明：
@@ -12,6 +25,7 @@ const MAX_NAME_BYTES: usize = 128;
 ///
 /// 返回：空串或纯普通空格采用 `primary`，其余名称经来源校验后返回，非法拼写直接拒绝。
 pub(crate) fn qualifier_or_primary(value: &str) -> Result<String> {
+    check_qualifier_length(value)?;
     // 换行等控制字符不能作为省略来源的依据，否则错误配置会取得默认源权限。
     if value.trim_matches(' ').is_empty() {
         return Ok("primary".to_owned());
@@ -24,13 +38,23 @@ pub(crate) fn qualifier_or_primary(value: &str) -> Result<String> {
 /// 参数说明：
 /// - `value`：调用方提供的来源名称，允许外侧普通空格。
 ///
-/// 返回：合法时返回规范标识，控制字符、非 ASCII 字符、空名称或包含冒号时拒绝。
+/// 返回：合法时返回规范标识，超长、保留别名、控制字符、非 ASCII 字符、空名称或包含冒号时拒绝。
 pub(crate) fn require_qualifier(value: &str) -> Result<String> {
+    check_qualifier_length(value)?;
     // 普通名称会裁剪多种空白，必须先排除控制字符及非 ASCII 空白，避免来源身份被改写。
     if !value.bytes().all(|b| matches!(b, b' '..=b'~')) {
         return Err(err("qualifier", "只允许可打印的 ASCII 字符"));
     }
     let name = require_name(value, "qualifier")?;
+    // Java 的默认源和 Bean 后缀不区分大小写，default 仅供本地资源登记映射。
+    // 别名不能建立第二套键空间，也不能静默改绑已有任务。
+    let folded = name.to_ascii_lowercase();
+    if name == "default"
+        || (folded == "primary" && name != "primary")
+        || folded.ends_with("redisproxy")
+    {
+        return Err(err("qualifier", "保留别名不能作为独立来源"));
+    }
     // 冒号用于分隔来源和命名空间，来源不能占用这条边界。
     if name.contains(':') {
         return Err(err("qualifier", "不得包含 ':'"));

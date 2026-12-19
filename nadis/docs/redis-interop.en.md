@@ -159,6 +159,15 @@ An executor should also call `profile.ProbeCapabilities(ctx)`, bind its handlers
 
 A source ID is part of the job identity. Map `primary` and `archive` consistently in every process. They can point to the same Redis instance or to separate deployments. Identical job names and request IDs create separate runs in each source even in the same namespace. Keep the original source ID on every retry.
 
+Shared source IDs preserve case, hyphens, underscores and dots. Each pair, `east-1` and `east1`, or `orders` and `Orders`, denotes two distinct sources.
+The raw input is limited to 1,024 bytes. Only ordinary ASCII spaces may surround the ID. The canonical ID has 1 to 128 ASCII characters, starts with a letter or digit and may also contain `.`, `_` and `-`.
+
+Use `primary` for the default source. Case variants of `primary`, all names ending in `RedisProxy` regardless of suffix case, and lowercase `default` are reserved.
+The Java scheduler accepts local aliases such as `PRIMARY` and `redisProxy` for `primary`, or `ledgerRedisProxy` for `ledger`. Rust maps `default` to `primary` only at the `RedisJobSources::insert` and `register` resource boundary.
+Go and Rust reject reserved aliases as shared IDs. If existing jobs use a reserved name, stop new scheduling for that source, drain outstanding work and reconcile the stored data before switching all clients to a distinct ID. Renaming a source does not migrate Redis keys.
+
+Java gives exact registered IDs priority for per-source settings. With both `east-1` and `east1` registered, `nasa.redis.job.sources.east-1.enabled=false` disables only `east-1`. Ambiguous configuration aliases prevent the affected sources from starting. Use exact IDs to resolve the ambiguity.
+
 | Client | Binding and invocation |
 | --- | --- |
 | Java | Register both `RedisProxy` instances. Enable `@EnableRedisJob` and `nasa.redis.job.enabled=true`. Annotate separate methods with `@RedisJob(qualifier = "primary", name = "billing")` and `@RedisJob(qualifier = "archive", name = "billing")`. Call `RedisJobSchedulers.scheduler("archive").triggerJson("billing", requestId, payload)`. Set a namespace override with `nasa.redis.job.sources.archive.namespace`. |

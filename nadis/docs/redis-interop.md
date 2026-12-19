@@ -159,6 +159,15 @@ return out.RunID, nil
 
 把数据源标识当作任务身份的一部分。以 `primary` 和 `archive` 为例，三个进程都将同一个标识绑定到同一份数据。两个标识可以指向同一实例或不同实例。即使共用命名空间，同名任务使用相同的 `requestId` 也会在两边各自登记。重试时必须保留原数据源。切换到另一个源提交会创建独立任务。
 
+共享来源名保留大小写、连字符、下划线和点。`east-1` 与 `east1`、`orders` 与 `Orders` 分别是不同来源。
+原文最多 1,024 字节，仅可去掉外侧普通 ASCII 空格。规范名称为 1 至 128 个 ASCII 字符，首字符为字母或数字，其余还允许 `.`、`_`、`-`。
+
+默认来源统一写 `primary`。不要把它的大小写变体、以 `RedisProxy` 结尾的任何拼写（忽略后缀大小写）或小写 `default` 登记成独立来源。
+Java 调度器可在本地把 `PRIMARY`、`redisProxy` 解析成 `primary`，把 `ledgerRedisProxy` 解析成 `ledger`。Rust 仅在 `RedisJobSources::insert` 和 `register` 的资源绑定入口把 `default` 映射为 `primary`。
+Go 和 Rust 的共享标识校验拒绝保留别名。若已有任务使用保留名，请先停止该来源的新增调度、排空在途任务并核对旧数据，再让各端统一使用不冲突的名称。修改名称不会迁移既有 Redis 键。
+
+Java 逐源配置优先匹配已登记来源的完整拼写。例如 `nasa.redis.job.sources.east-1.enabled=false` 只关闭已登记的 `east-1`，同样已登记的 `east1` 仍可用。无法唯一归属的配置别名会阻止相关来源启动，改用精确来源名即可。
+
 | 端 | 绑定与调用 |
 | --- | --- |
 | Java | 为两个源登记 `RedisProxy`，启用 `@EnableRedisJob` 和 `nasa.redis.job.enabled=true`。分别用 `@RedisJob(qualifier = "primary", name = "billing")` 和 `@RedisJob(qualifier = "archive", name = "billing")` 标注处理方法。用 `RedisJobSchedulers.scheduler("archive").triggerJson("billing", requestId, payload)` 选择归档源。逐源命名空间用 `nasa.redis.job.sources.archive.namespace`。 |
