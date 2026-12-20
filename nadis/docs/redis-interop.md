@@ -172,6 +172,8 @@ Java 逐源配置按来源、按字段从高到低查找。嵌套的 Spring 组�
 
 当 `east.1` 和 `east_1` 都已登记时，环境变量 `NASA_REDIS_JOB_SOURCES_EAST_1_NAMESPACE` 无法区分它们。若高层已分别设置 `nasa.redis.job.sources[east.1].namespace` 和 `nasa.redis.job.sources[east_1].namespace`，两个来源均使用高层配置。若高层只覆盖前者，则只有后者因低层歧义而拒绝启动。命名空间不会覆盖启停指令，仍需单独处理 `NASA_REDIS_JOB_SOURCES_EAST_1_ENABLED`。建议移除歧义变量，在属性文件中分别配置。
 
+例如，给 `ledger` 单独设置执行容量 17，Java 可使用 `nasa.redis.job.sources.ledger.executor-capacity=17`，或环境变量 `NASA_REDIS_JOB_SOURCES_LEDGER_EXECUTOR_CAPACITY=17`。Go 在该来源的 `RuntimeConfig` 中设置 `ExecutorCapacity`，Rust 在 `JobConfig.sources` 中为该来源覆盖 `executor_capacity`。容量按来源和执行器登记。其他来源继续使用各自的配置，Handler 容量不得超过对应执行容量。
+
 | 端 | 绑定与调用 |
 | --- | --- |
 | Java | 为两个源登记 `RedisProxy`，启用 `@EnableRedisJob` 和 `nasa.redis.job.enabled=true`。分别用 `@RedisJob(qualifier = "primary", name = "billing")` 和 `@RedisJob(qualifier = "archive", name = "billing")` 标注处理方法。用 `RedisJobSchedulers.scheduler("archive").triggerJson("billing", requestId, payload)` 选择归档源。逐源命名空间用 `nasa.redis.job.sources.archive.namespace`。 |

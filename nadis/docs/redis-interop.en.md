@@ -172,6 +172,8 @@ Use identical IDs and namespaces in all three clients, preserving case, undersco
 
 With both `east.1` and `east_1` registered, `NASA_REDIS_JOB_SOURCES_EAST_1_NAMESPACE` is ambiguous. If a higher layer sets both `nasa.redis.job.sources[east.1].namespace` and `nasa.redis.job.sources[east_1].namespace`, each source uses its own setting. If only the first is covered, the ambiguous lower value blocks only the second. Namespace settings leave `NASA_REDIS_JOB_SOURCES_EAST_1_ENABLED` independent. Remove ambiguous variables and configure each source explicitly in a properties file.
 
+For example, to set the executor capacity of `ledger` to 17 in Java, use `nasa.redis.job.sources.ledger.executor-capacity=17` or `NASA_REDIS_JOB_SOURCES_LEDGER_EXECUTOR_CAPACITY=17`. In Go, set `ExecutorCapacity` in that source’s `RuntimeConfig`. In Rust, override `executor_capacity` for that source in `JobConfig.sources`. Each executor registers its capacity per source. Other sources keep their own settings. Handler capacity must stay within the corresponding executor capacity.
+
 | Client | Binding and invocation |
 | --- | --- |
 | Java | Register both `RedisProxy` instances. Enable `@EnableRedisJob` and `nasa.redis.job.enabled=true`. Annotate separate methods with `@RedisJob(qualifier = "primary", name = "billing")` and `@RedisJob(qualifier = "archive", name = "billing")`. Call `RedisJobSchedulers.scheduler("archive").triggerJson("billing", requestId, payload)`. Set a namespace override with `nasa.redis.job.sources.archive.namespace`. |
