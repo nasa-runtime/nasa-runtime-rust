@@ -166,16 +166,11 @@ return out.RunID, nil
 Java 调度器可在本地把 `PRIMARY`、`redisProxy` 解析成 `primary`，把 `ledgerRedisProxy` 解析成 `ledger`。Rust 仅在 `RedisJobSources::insert` 和 `register` 的资源绑定入口把 `default` 映射为 `primary`。
 Go 和 Rust 的共享标识校验拒绝保留别名。若已有任务使用保留名，请先停止该来源的新增调度、排空在途任务并核对旧数据，再让各端统一使用不冲突的名称。修改名称不会迁移既有 Redis 键。
 
-Java 逐源配置优先匹配已登记来源的完整拼写。例如 `nasa.redis.job.sources.east-1.enabled=false` 只关闭已登记的 `east-1`，同样已登记的 `east1` 仍可用。无法唯一归属的配置别名会阻止相关来源启动，改用精确来源名即可。
+Java 逐源配置按来源、按字段从高到低查找。嵌套的 Spring 组合属性源保留子源顺序。同一层优先采用登记原名。例如 `nasa.redis.job.sources.east-1.enabled=false` 只关闭 `east-1`，不影响另一个已登记的 `east1`。默认来源使用 `nasa.redis.job.sources.primary.enabled=false` 或环境变量 `NASA_REDIS_JOB_SOURCES_PRIMARY_ENABLED=false`，普通属性中的 `PRIMARY` 会被忽略。
 
-在 Go 和 Rust 中分别按原名登记 `east.1` 和 `east_1`。Java 同时登记这两个来源时，环境变量 `NASA_REDIS_JOB_SOURCES_EAST_1_ENABLED` 无法区分它们，两个来源都拒绝启动。
-请移除该变量，在配置文件中写 `nasa.redis.job.sources[east.1].enabled=false`，这样只关闭 `east.1`。
-命名空间同样受此限制。Spring 组合属性源按子源顺序逐字段查找。即使子源只能按名查询，若 `east.1` 与 `east_1` 都读到同一个 `NASA_REDIS_JOB_SOURCES_EAST_1_NAMESPACE` 值，Java 也会拒绝启动这两个来源。请移除该变量，在能列出原始键的属性文件中分别设置 `nasa.redis.job.sources[east.1].namespace` 和 `nasa.redis.job.sources[east_1].namespace`，并在 Go、Rust 中使用对应的原名和命名空间。
-关闭默认来源可用 `nasa.redis.job.sources.primary.enabled=false` 或环境变量 `NASA_REDIS_JOB_SOURCES_PRIMARY_ENABLED=false`。普通属性中的 `PRIMARY` 会被忽略。
-Java 按字段使用最高优先级配置层提供的值，包括只能按名称查询的 Spring 属性源。例如高层已指定 `nasa.redis.job.sources.ledger.enabled` 时，低层启停别名的取值冲突不影响 `ledger`。低层仍能提供高层未设置的 `namespace`。
+在三端使用相同的原名和命名空间，保留大小写、下划线和点号。例如 `nasa.redis.job.sources.north_1.namespace=finance` 对应 Go 和 Rust 的 `north_1` 与 `finance`。只提供按名查询的属性源也可以分别给 `orders` 和 `Orders` 指定不同的命名空间。对这组同形原名，若该层只给出一个值或返回相同值，Java 无法确认归属。此时请在能列出原始键的属性文件中分别指定两者。
 
-在三端登记来源时保留相同的大小写和下划线。Java 按名查询时先用登记原名。例如，`nasa.redis.job.sources.ArchiveEast.enabled=false` 禁止启动 `ArchiveEast`，`nasa.redis.job.sources.north_1.namespace=finance` 将 `north_1` 的任务写入 `finance`。Go 和 Rust 访问这些任务时也要使用 `north_1` 和 `finance`。若按名查询无法区分多个同形来源，请改用能列出原始键的属性源并分别配置。
-生效层的同一字段存在冲突时，请保留唯一值或在同层用精确来源名指定该字段。配置优先级不能消除来源身份的歧义。
+当 `east.1` 和 `east_1` 都已登记时，环境变量 `NASA_REDIS_JOB_SOURCES_EAST_1_NAMESPACE` 无法区分它们。若高层已分别设置 `nasa.redis.job.sources[east.1].namespace` 和 `nasa.redis.job.sources[east_1].namespace`，两个来源均使用高层配置。若高层只覆盖前者，则只有后者因低层歧义而拒绝启动。命名空间不会覆盖启停指令，仍需单独处理 `NASA_REDIS_JOB_SOURCES_EAST_1_ENABLED`。建议移除歧义变量，在属性文件中分别配置。
 
 | 端 | 绑定与调用 |
 | --- | --- |
