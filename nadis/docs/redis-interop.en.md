@@ -172,6 +172,8 @@ Register `east.1` and `east_1` separately in Go and Rust. With both sources regi
 Remove that variable and set `nasa.redis.job.sources[east.1].enabled=false` in a properties file to disable only `east.1`.
 To disable the default source, use `nasa.redis.job.sources.primary.enabled=false` or the environment variable `NASA_REDIS_JOB_SOURCES_PRIMARY_ENABLED=false`. Java ignores `PRIMARY` in ordinary property keys.
 Java takes each field from the highest-priority layer that supplies it, including Spring property sources that only support lookup by name. If a higher layer sets `nasa.redis.job.sources.ledger.enabled`, conflicting aliases for that field in a lower layer have no effect. A lower layer can still supply a missing `namespace`.
+
+Register IDs with the same case and underscores in all three clients. Java looks up the registered spelling first. For example, `nasa.redis.job.sources.ArchiveEast.enabled=false` prevents `ArchiveEast` from starting, and `nasa.redis.job.sources.north_1.namespace=finance` routes jobs for `north_1` to `finance`. Use `north_1` and `finance` in Go and Rust to access those jobs. If a lookup cannot distinguish registered IDs, use a property source that lists its original keys and configure each ID explicitly.
 For conflicting values in the effective layer, keep one value or use the exact source ID in that layer. Precedence cannot resolve ambiguous source identities.
 
 | Client | Binding and invocation |
