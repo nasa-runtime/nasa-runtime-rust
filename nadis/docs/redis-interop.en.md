@@ -168,6 +168,11 @@ Go and Rust reject reserved aliases as shared IDs. If existing jobs use a reserv
 
 Java gives exact registered IDs priority for per-source settings. With both `east-1` and `east1` registered, `nasa.redis.job.sources.east-1.enabled=false` disables only `east-1`. Ambiguous configuration aliases prevent the affected sources from starting. Use exact IDs to resolve the ambiguity.
 
+Register `east.1` and `east_1` separately in Go and Rust. With both sources registered in Java, the environment variable `NASA_REDIS_JOB_SOURCES_EAST_1_ENABLED` is ambiguous and blocks both schedulers.
+Remove that variable and set `nasa.redis.job.sources[east.1].enabled=false` in a properties file to disable only `east.1`.
+To disable the default source, use `nasa.redis.job.sources.primary.enabled=false` or the environment variable `NASA_REDIS_JOB_SOURCES_PRIMARY_ENABLED=false`. Java ignores `PRIMARY` in ordinary property keys.
+Conflicting values from aliases for the same field in one layer prevent that source from starting. Keep one value or set the field using the exact source ID in that layer.
+
 | Client | Binding and invocation |
 | --- | --- |
 | Java | Register both `RedisProxy` instances. Enable `@EnableRedisJob` and `nasa.redis.job.enabled=true`. Annotate separate methods with `@RedisJob(qualifier = "primary", name = "billing")` and `@RedisJob(qualifier = "archive", name = "billing")`. Call `RedisJobSchedulers.scheduler("archive").triggerJson("billing", requestId, payload)`. Set a namespace override with `nasa.redis.job.sources.archive.namespace`. |

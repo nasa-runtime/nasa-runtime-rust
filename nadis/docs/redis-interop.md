@@ -168,6 +168,11 @@ Go 和 Rust 的共享标识校验拒绝保留别名。若已有任务使用保�
 
 Java 逐源配置优先匹配已登记来源的完整拼写。例如 `nasa.redis.job.sources.east-1.enabled=false` 只关闭已登记的 `east-1`，同样已登记的 `east1` 仍可用。无法唯一归属的配置别名会阻止相关来源启动，改用精确来源名即可。
 
+在 Go 和 Rust 中分别按原名登记 `east.1` 和 `east_1`。Java 同时登记这两个来源时，环境变量 `NASA_REDIS_JOB_SOURCES_EAST_1_ENABLED` 无法区分它们，两个来源都拒绝启动。
+请移除该变量，在配置文件中写 `nasa.redis.job.sources[east.1].enabled=false`，这样只关闭 `east.1`。
+关闭默认来源可用 `nasa.redis.job.sources.primary.enabled=false` 或环境变量 `NASA_REDIS_JOB_SOURCES_PRIMARY_ENABLED=false`。普通属性中的 `PRIMARY` 会被忽略。
+同层多个兼容别名为同一字段给出不同值时，相关来源拒绝启动。请保留唯一值或在同层用精确来源名指定该字段。
+
 | 端 | 绑定与调用 |
 | --- | --- |
 | Java | 为两个源登记 `RedisProxy`，启用 `@EnableRedisJob` 和 `nasa.redis.job.enabled=true`。分别用 `@RedisJob(qualifier = "primary", name = "billing")` 和 `@RedisJob(qualifier = "archive", name = "billing")` 标注处理方法。用 `RedisJobSchedulers.scheduler("archive").triggerJson("billing", requestId, payload)` 选择归档源。逐源命名空间用 `nasa.redis.job.sources.archive.namespace`。 |
