@@ -88,6 +88,12 @@ Bootstrap → Starting → UserHook → Ready → Running → Stopping → Stopp
 启动阶段。阶段或清理失败保留首次终止原因，后续异常进入次要报告；同步阻塞与 `panic=abort`
 不受异步期限和展开隔离保护。
 
+## RedisJob 逐源排查
+
+1. 用 `app.redis_job_query(source)?` 获取原来源的查询句柄。检查 `health()` 和 `metrics()`，按 `qualifier` 观察 `redis_job_schedule_lag_ms`、`redis_job_visible_size`、`redis_job_lease_expired_total` 和 `redis_job_stale_finish_total`。不能用默认来源健康推断其他来源可用。
+2. 对于已提交但未完成的任务，用 `run(job_name, run_id).await?` 核对状态。检查 Worker 合同、执行器心跳、Stream 积压和租约截止点。发生接管时核对尝试令牌是否推进，并核实外部系统是否已处理同一业务键。
+3. 若只有部分分片停滞，先区分通知未收到、已回执等待容量和执行中租约过期。核对 `capacityRouteTotal` 与当前目标。切换协调器前检查取消和清理进度，见[三端 Fanout 边界](../nadis/docs/redis-interop.md#fanout-的互通范围)。
+
 ## Redis 派生计划、出站 Client 与隔离命令
 
 | 现象 | 判断与处理边界 |

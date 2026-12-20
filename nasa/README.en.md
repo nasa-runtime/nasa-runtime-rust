@@ -10,6 +10,8 @@ features are empty. Application combines configuration, resource preparation, in
 traffic admission and shutdown, while transactions, Inbox/Outbox, Saga and ordered processing
 support recoverable workflows.
 
+**Rust, Java and Go can schedule RedisJob work together.** One client can submit a Run and another can execute it or take over after lease expiry. Sources have separate Run records and execution budgets. All three clients can also share nonce receipts. See [configuration and calls](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.en.md).
+
 With `application,ws`, applications can keep their own TCP/WebSocket protocol and authorization while the runtime manages connection capacity, authentication deadlines and shutdown; see [Managed protocol hosting](#managed-protocol-hosting).
 
 With `application,mapper-sqlite`, the same Mapper and SQL attributes operate on SQLite files managed
@@ -45,6 +47,8 @@ the complete statement in `NOTICE`.
 Existing Kafka consumers must migrate public APIs and configuration defaults; see the [migration requirements](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/docs/migration.en.md#migrate-kafka-source-and-configuration).
 
 ## RedisJob and counters across Java, Rust and Go
+
+Enable `redis-job` in Rust. For managed jobs use `#[nasa::application("redis-job")]` and get `control` from `app.redis_job_control("primary")?` after Ready. A standalone process starts a `RedisJobPlan`, keeps the runtime handle and owns shutdown. Counters alone require only `redis`.
 
 Use the same Redis source `primary`, namespace `billing`, manual job `wallet-sweep` and JSON schema `wallet-sweep`. Retry request `settle-42` with its original payload to recover the same Run ID while the record exists.
 
@@ -143,7 +147,7 @@ series for stages with no observations.
 ```toml
 [dependencies]
 anyhow = "1"
-nasa = { version = "2.0.7", default-features = false, features = ["application", "web"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "web"] }
 ```
 
 | Capability | Features | Public entry |
@@ -184,7 +188,7 @@ changing YAML does not translate SQL or switch an already compiled Mapper to ano
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", default-features = false, features = ["application", "mapper", "mapper-sqlite"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "mapper", "mapper-sqlite"] }
 ```
 
 ```yaml
@@ -234,7 +238,7 @@ application configuration evaluation uses the loaders described in the next sect
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = ["yml"] }
+nasa = { version = "2.0.8", features = ["yml"] }
 ```
 
 ```rust

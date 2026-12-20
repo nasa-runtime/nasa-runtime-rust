@@ -3,7 +3,7 @@
 [中文](migration.md) | [English](migration.en.md)
 
 This guide explains how an existing Rust application adopts the dependency and runtime contracts
-of `nasa 2.0.7`. The steps depend on the capabilities in use. A version number alone cannot establish
+of `nasa 2.0.8`. The steps depend on the capabilities in use. A version number alone cannot establish
 API, schema, message or configuration compatibility. For a new application, start with the
 [quickstart](quickstart.en.md).
 
@@ -13,10 +13,10 @@ Prefer selecting capabilities through the facade:
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", default-features = false, features = ["application", "web"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "web"] }
 ```
 
-`version = "2.0.7"` is a Cargo compatibility range; the application's `Cargo.lock` fixes the resolved
+`version = "2.0.8"` is a Cargo compatibility range; the application's `Cargo.lock` fixes the resolved
 versions. Applications using `sqlx::FromRow` or `sqlx::migrate!` still declare the appropriate direct
 dependency; the facade does not implicitly make external crate names available to application code.
 
@@ -83,6 +83,12 @@ SQLite-only features avoid MySQL/PostgreSQL runtimes, but all SQLite users in on
 one compatible native library. Keep semantic migration filenames and explicit persistent IDs; do not
 rewrite applied SQL to bypass checksum mismatches. See the [SQLite guide](sqlite.md) and
 [page contract](../namapper-core/README.md#分页输入与更新) (Chinese).
+
+## Join RedisJob work already running in Java or Go
+
+- Match the Redis endpoint and database, exact source name, job namespace, protocol version, shard and Fanout bucket counts, dispatch group and notification mode. Use `primary` for the default source. Java bean aliases are local. Renaming a source leaves existing keys in place. On a layout conflict preserve the marker and stop new writes.
+- Match worker, contract revision, schema, codec and schedule. Keep existing Run IDs and deduplication records. When switching Fanout coordinator implementations, stop the old one first and check unfinished batches and cleanup progress.
+- For shared counters use `LegacyV1` and match the ledger marker and expiry layout. The Java marker for `primary` is `redisProxy`. See [the three-client guide](../nadis/docs/redis-interop.en.md).
 
 ## Migrate Kafka source and configuration
 

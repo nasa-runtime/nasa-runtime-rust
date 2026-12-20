@@ -8,7 +8,7 @@
 并通过事务、Inbox/Outbox、Saga 与有序消息处理支持可恢复的业务流程。应用按 feature 选择能力，
 使用已有的数据库和消息系统承载持久事实；各组件保留明确的资源、事务和失败边界。
 
-**Java、Rust 和 Go 可以共享 RedisJob 任务记录和 nonce 计数凭证。** [三端接入与调用示例](nadis/docs/redis-interop.md)介绍如何跨语言提交、重试和处理 Fanout。
+**Rust 可与 Java、Go 共同调度 RedisJob。** 同一任务可以由一端提交、另一端执行，执行器失联后由持有新租约的节点接管。按来源隔离任务记录与执行容量，三端也可共享 nonce 计数凭证。见[三端配置与调用](nadis/docs/redis-interop.md)。
 
 受管长连接把监听、连接容量、首次认证期限和任务排空交给 `naws`，应用可使用内置消息模型，
 也可接管原始 TCP/WebSocket 连接并定义自己的协议。动态 ProtocolBytes schema、共享接收预算和
@@ -63,6 +63,8 @@ secret/TLS 与本地文件监听。业务提交配置与 handler，框架在接�
 采用 Kafka 能力的现有应用需要完成公开 API 与默认配置迁移，详见[迁移要求](docs/migration.md#kafka-源码与配置迁移)。
 
 ## Java、Rust 和 Go 的 RedisJob 与计数互通
+
+Rust 开启 `redis-job`。受管应用用 `#[nasa::application("redis-job")]` 启动，Ready 后从 `app.redis_job_control("primary")?` 取得 `control`。独立进程用 `RedisJobPlan` 启动，保留运行句柄并负责停机。仅使用计数器时开启 `redis` 即可。
 
 三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
 
@@ -890,7 +892,7 @@ use nasa::ws::Server;                // WebSocket 服务端
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = ["hystrix", "cache", "ws-redis", "rest-client"] }
+nasa = { version = "2.0.8", features = ["hystrix", "cache", "ws-redis", "rest-client"] }
 ```
 
 内部实现包使用工作区 `Cargo.toml` 中的 package name，例如 `nabase`、`naimg`、`naws`。

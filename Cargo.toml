@@ -86,7 +86,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.7"
+version = "2.0.8"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -97,3 +97,5 @@ categories = ["asynchronous", "web-programming"]
 
 [patch.crates-io]
 nadis = { path = "nadis" }
+napp = { path = "napp" }
+nasa = { path = "nasa" }

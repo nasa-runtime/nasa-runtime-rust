@@ -14,6 +14,7 @@
 | 应用自定义 TCP/WebSocket 协议 | `ws`；`"ws"` | `ws.*`，UserHook 中 `configure_ws` + `protocol_handler` | 原始连接及 `ProtocolContext`；应用拥有协议与授权 |
 | 有限指标目录与资源采样 | `grafana`；自动附加 `observability` 组件 | `grafana.observability`，Ready 前登记来源与预留 | 固定标签快照和独立指标出口，不授予业务许可 |
 | Kafka 命名源与事件运行时 | `kafka`；`"kafka"` | 互斥的 `kafka` / `kafkas.<name>`；宏及 `configure_kafka` 登记 | `default_kafka()` / `kafka(name)`，事务与有限任务使用明确计划 |
+| RedisJob | `redis-job` 与 `"redis-job"`，自动纳入 Redis | `redis.properties.<source>`、`redis.job`、`redis.job.sources.<source>`，静态任务或 `configure_redis_jobs` | Ready 后通过 `redis_job_control(source)` 和 `redis_job_query(source)` 显式选源 |
 | RedisPartition | `redis`；`"redis"` | `redis.partition` 或每源对应段，`configure_redis_partition` 登记 handler | `redis_partition(source)` |
 | 独立 Redis 竞选 | `redis`；`"redis"` | `redis_leaders.<name>` | `redis_leader(name)` |
 | Redis Pub/Sub | `redis`；`"redis"` | `redis_subscriptions.<name>`，`configure_redis_subscription` | 启动期登记 handler |

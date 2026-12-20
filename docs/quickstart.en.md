@@ -27,7 +27,7 @@ rust-version = "1.94"
 
 [dependencies]
 anyhow = "1"
-nasa = { version = "2.0.7", default-features = false, features = ["application", "web"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "web"] }
 ```
 
 Replace `src/main.rs` with the following. Source comments retain Chinese to follow the repository's
@@ -116,13 +116,13 @@ startup order; changing their order in the attribute does not change dependency 
 For MySQL transactions and mapping, extend the facade dependency to:
 
 ```toml
-nasa = { version = "2.0.7", features = ["application", "web", "tx", "mapper"] }
+nasa = { version = "2.0.8", features = ["application", "web", "tx", "mapper"] }
 ```
 
 For PostgreSQL:
 
 ```toml
-nasa = { version = "2.0.7", features = ["application", "web", "tx-pgsql", "mapper-pgsql"] }
+nasa = { version = "2.0.8", features = ["application", "web", "tx-pgsql", "mapper-pgsql"] }
 ```
 
 Declare `"db"` alongside `"web"` in the application attribute. Add a named datasource to the YAML,
@@ -156,6 +156,14 @@ The [complete SQLite Batch example](sqlite.md#可运行的-batch-应用) include
 filename, YAML, static migration factory and runnable main (Chinese). Batch migration factories run
 before the workload; Service can register a plan during UserHook. SQLite does not supply persistence
 adapters for Saga, Inbox or Outbox. The application owns domain SQL; napp owns preparation and close.
+
+## Schedule RedisJob work with Java and Go
+
+1. Add `"redis-job"` to the `nasa` features and to the component list in `#[nasa::application(...)]`. This also enables Redis. Use `redis` alone for commands and idempotent counters.
+2. Configure the connection under `redis.properties.primary`, set `redis.job.namespace` to `billing` and give every replica a unique, restart-stable `redis.job.instance_identity`. Specify `qualifier = "primary"` in `#[nasa::redis_job]`. Match the job name, worker, schema, codec and schedule on every executor.
+3. After Ready, submit through `app.redis_job_control("primary")?`, save the Run ID and check the outcome with `app.redis_job_query("primary")?`. Retry a timeout with the same source, request ID and parameters.
+
+See the [facade](../nasa/README.en.md#redisjob-and-counters-across-java-rust-and-go) and [cross-language calls and takeover](../nadis/docs/redis-interop.en.md).
 
 ## Add messaging or a workflow
 

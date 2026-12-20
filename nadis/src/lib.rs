@@ -9,6 +9,15 @@
 //! 业务通常通过 `nasa::redis` 门面接入；本 crate 承载单点/集群 Redis 的类型化命令、
 //! 连接治理和分布式协作能力。
 //!
+//! # RedisJob 与跨语言计数
+//!
+//! `job` 特性提供无中心调度、续租、接管与定向 Fanout。Rust、Java、Go 使用相同的来源、
+//! 命名空间、分片布局和任务定义后可共同处理 Run。手工提交超时时，在去重窗口内用原
+//! `requestId` 与原参数重试。执行器失联可能导致再次交付，外部写入需自行去重并校验令牌。
+//!
+//! 三端共享 nonce 凭证时选择 `CompatibilityProfile::LegacyV1`，统一账本标识与过期布局。
+//! 计数无需开启 `job`。见[三端接入与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+//!
 //! # 普通消费与命令微批
 //!
 //! Stream、共享组 Proxy 与 AutoPipeline 各自持有可等待的关闭 owner，也可交给 Application

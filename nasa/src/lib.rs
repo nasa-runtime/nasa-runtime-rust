@@ -16,6 +16,14 @@
 //! [English guide](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/README.en.md)
 //! 提供快速开始、架构和接入说明。
 //!
+//! # 跨语言 RedisJob
+//!
+//! `redis-job` 同时开启 `application` 和 `redis`。使用 `#[nasa::redis_job]` 声明任务，
+//! 由 `#[nasa::application("redis-job")]` 托管启动与停机。Ready 后用
+//! `app.redis_job_control(source)` 提交，用 `app.redis_job_query(source)` 跟踪同一 Run。
+//! Java、Go 与 Rust 可按同一来源和布局共同调度、执行与接管。租约过期后可能再次交付，
+//! 外部副作用需要业务去重与令牌校验。见[三端接入、计数与 Fanout 边界](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+//!
 //! 命名 REST、幂等 store、事务审计、对象存储、Schema Registry、TLS HTTP、缓存与 Redis 派生任务
 //! 通过 Application 的显式配置和启动期计划装配。宿主持有准入、健康和关闭 owner；默认 feature
 //! 为空，未选择的能力不建连。可用入口随对应 feature 导出，持久提交与租约仍由各自后端裁决。
@@ -619,13 +627,13 @@ pub mod kafka {
     pub use kafka_impl::schema_metrics;
 }
 
-/// Redis 基础层提供 client/commands/pipeline(typed ticket)/lock(V1 wire lock 互操作)/partition
-/// (PollCoordinator)。子能力经 feature 透传:`redis-search`(RediSearch/
-/// RedisJSON 封装)、`redis-derive`(`#[derive(RedisDocument)]`,蕴含 search)。
+/// Redis 客户端、命令、管线、分布式锁、分区消费与 nonce 幂等计数。
+/// `redis-job` 导出 `nasa::redis::job`，支持 Rust、Java、Go 共享任务定义与 Run。
+/// `redis-search` 提供 RediSearch 与 RedisJSON，`redis-derive` 同时启用搜索和 `RedisDocument` 派生。
 ///
 /// ```ignore
 /// use nasa::redis::{RedisClient, RedisConfig, CompatibilityProfile};
-///   use nasa::redis::{DistributedLock, PipelineSession, PreparedPartition};
+/// use nasa::redis::{DistributedLock, PipelineSession, PreparedPartition};
 /// use nasa::redis::{SearchActuator, JsonArrayOps, RedisDocument}; // 需要对应搜索与派生特性。
 /// ```
 #[cfg(feature = "redis")]

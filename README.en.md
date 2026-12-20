@@ -10,7 +10,7 @@ Saga and ordered message processing support recoverable business workflows. Appl
 capabilities through Cargo features and use their databases and message systems to hold durable facts.
 Each component keeps explicit resource, transaction and failure boundaries.
 
-**Java, Rust and Go can share RedisJob runs and nonce receipts.** See [cross-language calls and configuration](nadis/docs/redis-interop.en.md) for manual triggers, retries and Fanout boundaries.
+**Rust, Java and Go can schedule RedisJob work together.** One client can submit a Run and another can execute it or take over after lease expiry. Sources have separate Run records and execution budgets. All three clients can also share nonce receipts. See [configuration and calls](nadis/docs/redis-interop.en.md).
 
 Managed long connections put listeners, admission capacity, initial authentication deadlines and task
 draining under `naws`. Applications can use its built-in message model or own the protocol on raw
@@ -55,6 +55,8 @@ async executor, database or message broker.
 Existing Kafka consumers must migrate public APIs and configuration defaults; see the [migration requirements](docs/migration.en.md#migrate-kafka-source-and-configuration).
 
 ## RedisJob and counters across Java, Rust and Go
+
+Enable `redis-job` in Rust. For managed jobs use `#[nasa::application("redis-job")]` and get `control` from `app.redis_job_control("primary")?` after Ready. A standalone process starts a `RedisJobPlan`, keeps the runtime handle and owns shutdown. Counters alone require only `redis`.
 
 Use the same Redis source `primary`, namespace `billing`, manual job `wallet-sweep` and JSON schema `wallet-sweep`. Retry request `settle-42` with its original payload to recover the same Run ID while the record exists.
 
@@ -245,7 +247,7 @@ Rust 1.94 or newer is required. A basic HTTP service needs:
 ```toml
 [dependencies]
 anyhow = "1"
-nasa = { version = "2.0.7", default-features = false, features = ["application", "web"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "web"] }
 ```
 
 The [quickstart](docs/quickstart.en.md) supplies the complete manifest, application source, YAML,

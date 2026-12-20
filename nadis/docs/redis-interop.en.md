@@ -10,6 +10,16 @@ A Java service can submit a settlement request, a Rust service can retry it, and
 | Change a balance or ranking | Counter family, key, field or member bytes, and `nonce` | The first result while its receipt is valid, even after independent changes |
 | Execute an ordinary job | Matching Worker, definition and payload contract, plus a valid lease and token | Delivery can recur after a process exits. Make external effects idempotent. |
 
+## Choose the runtime and owner
+
+| Client | Submit or inspect work | Run handlers |
+| --- | --- | --- |
+| Java | Add `io.github.nasa-runtime:nasa-redis:2.0.4`. Use an existing `RedisJobScheduler` or register on a short-lived scheduler as below. | In Spring, enable `@EnableRedis` and `@EnableRedisJob`, set `nasa.redis.job.enabled=true` and specify a `qualifier` on every job. Spring owns shutdown. |
+| Rust | Enable `redis-job` on `nasa` 2.0.8. Get the control and query handles from Application after Ready. | Use `#[nasa::application("redis-job")]` for managed jobs. A standalone owner can enable `job` on `nadis` 2.0.3, import `nadis::job` and keep the handle returned by `start` until shutdown. |
+| Go | Resolve the source in `nasa/nadis/job`, confirm its layout and register the definition before `ManualFire`. | Start a node with the matching handler. Stop admission and wait for work to finish before closing the client. |
+
+Execution requires a compatible live executor somewhere in the deployment. The three clients communicate through Redis. Each process uses its own runtime and only registers the worker capabilities it can execute.
+
 ## Trigger a manual RedisJob
 
 Each example submits the same request. Send it from one client and retry from either of the others. Allocate a fresh `requestId` for a separate settlement. Register definitions once at startup and reuse the prepared objects.
@@ -155,6 +165,18 @@ return out.RunID, nil
 
 An executor should also call `profile.ProbeCapabilities(ctx)`, bind its handlers, create the appropriate `RuntimeNode` and call `Run`. At shutdown call `StopAdmission`, then `Wait` before closing dependencies. The submission code alone does not start a consumer.
 
+## Follow a Run across clients
+
+Save the source, namespace, job name and returned Run ID together. For example, submit `settle-42` from Java, read it in Rust and let a compatible Go worker execute it. A retry with the original request ID can recover the Run ID after a lost reply while the deduplication record exists.
+
+| Client | Read the same Run on `primary` in `billing` |
+| --- | --- |
+| Java | On a live scheduler, call `scheduler.findRun("wallet-sweep", runId)` and check the `Optional`. |
+| Rust | Call `running.query("primary")?.run("wallet-sweep", &run_id).await?`. With Application, obtain the query handle from `app.redis_job_query("primary")?`. |
+| Go | Use `space.ScheduleShard("wallet-sweep")`, then `layout.ReadRun(ctx, shard, runID)` on the original layout. Check both errors and use a live context with at most 30 seconds remaining. |
+
+A missing record can indicate a different source, a different layout or expired history. Check the original business record before submitting again. Reading the owner or token grants no execution rights. When a worker stops renewing, recovery waits for lease expiry and a new claim. Fence downstream writes and deduplicate the business action across attempts.
+
 ## Multiple Redis sources
 
 A source ID is part of the job identity. Map `primary` and `archive` consistently in every process. They can point to the same Redis instance or to separate deployments. Identical job names and request IDs create separate runs in each source even in the same namespace. Keep the original source ID on every retry.
@@ -237,10 +259,12 @@ double score = proxy.zIncrByIdempotent("rank:{42}", "alice", -1e-25, "rank-42");
 
 ### Rust counters
 
+In `RedisConfig::new` the second argument is the client namespace. The source defaults to `primary`. Set `cfg.qualifier` explicitly before connecting for any named source and use its own layout marker.
+
 Enable `redis` and configure the ledger before connecting to the Redis `url`. Reuse this client across calls.
 
 ```rust
-use nasa::redis::{CompatibilityProfile, RedisClient, RedisConfig, idempotent};
+use nasa::redis::{idempotent, CompatibilityProfile, RedisClient, RedisConfig};
 
 let mut cfg = RedisConfig::new(url, "primary", CompatibilityProfile::LegacyV1);
 cfg.idempotent_counter = Some(idempotent::IdempotentCounterCfg {

@@ -1,16 +1,16 @@
 # nadis：Redis 命令、幂等管线、分布式协作和业务键有序分区消费基础层。
 # 本 crate 提供 client、commands、codec、keytag、显式 PipelineSession、分布式锁、
-# partition、search 与 leader 能力；业务项目应经 nasa 门面的 `redis` feature 引用。
+# partition、search、leader 与 RedisJob。经 nasa 使用任务调度时开启 `redis-job`。
 [package]
 name = "nadis"
-version = "2.0.2"
+version = "2.0.3"
 edition.workspace = true
 rust-version.workspace = true
-description = "Redis 基础层：业务键有序分区消费、Stream/Proxy 生命周期、有界微批、nonce 幂等计数与管线、锁与 RedisJob"
+description = "Redis 基础层，支持 Java、Go、Rust 互通的 RedisJob 多源调度、故障接管、Fanout 和 nonce 幂等计数，以及业务键有序分区消费、Stream/Proxy、有界微批、管线与锁"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords = ["redis", "stream", "partition", "async", "backpressure"]
+keywords = ["redis", "stream", "partition", "async", "redisjob"]
 categories = ["asynchronous", "concurrency", "database"]
 readme = "README.md"
 documentation = "https://docs.rs/nadis"

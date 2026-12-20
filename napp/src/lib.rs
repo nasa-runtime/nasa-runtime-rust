@@ -15,6 +15,16 @@
 //! Redis Stream、Proxy、AutoPipeline、出站 TCP 帧客户端和 hystrix 可由命名配置接入，
 //! 框架负责准备、业务激活、健康观测以及关闭后的真实退出等待。
 //!
+//! # RedisJob 多源托管
+//!
+//! 启用 `redis-job` 后，宿主按 `redis.properties.<source>` 绑定连接，按 `redis.job.sources`
+//! 覆盖各来源的命名空间和执行容量。每个副本使用独立、重启后稳定的 `instance_identity`。
+//! 静态任务与 UserHook 交付的计划一起冻结。Ready 后通过 `Application::redis_job_control`
+//! 和 `Application::redis_job_query` 选择原来源，查询 Run、健康与指标。停机由宿主负责。
+//!
+//! Java、Go 可与 Rust 共享任务，失联时按租约接管。未知或禁用来源会拒绝准备，
+//! 业务重试必须保留来源和请求标识。见[三端调用示例](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+//!
 //! # Kafka 多源与任务生命周期
 //!
 //! `kafka` / `kafkas` 将命名来源、consumer registry 与独立 producer lane 纳入同一宿主。

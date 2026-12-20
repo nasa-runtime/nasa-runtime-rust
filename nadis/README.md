@@ -1,6 +1,8 @@
 # nadis
 
-`nadis` 是 Redis 基础层，覆盖连接、常用命令、pipeline、nonce 幂等计数、分布式锁、leader、Pub/Sub、Stream、分区消费和可选 RedisJob、RediSearch/RedisJSON。它把旧系统兼容协议和纯 Rust 增强协议用 `CompatibilityProfile` 明确区分，避免业务无意混用持久化边界。
+`nadis` 是 Redis 基础层，覆盖连接、常用命令、pipeline、nonce 幂等计数、分布式锁、leader、Pub/Sub、Stream、分区消费和可选 RedisJob、RediSearch/RedisJSON。通过 `CompatibilityProfile` 选择命令使用的持久化协议。
+
+**Rust 可与 Java、Go 共同调度 RedisJob。** 同一任务可以由一端提交、另一端执行，执行器失联后由持有新租约的节点接管。按来源隔离任务记录与执行容量，三端也可共享 nonce 计数凭证。见[三端配置与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
 
 它解决两类容易被业务代码错误拼装的原子边界：计数写与 nonce 凭证在同一 Lua 内结算，分布式任务的调度、租约、fencing、Fanout 与完成状态也只通过封闭脚本迁移。业务只调用类型化 API，不接触账本命令或裸 Lua 返回值。
 
@@ -22,11 +24,11 @@ JSON target-type decoding reports only the error category and line/column locati
 values and custom `Deserialize` error text. Structural validation retains fixed rejection reasons.
 Business implementations of `JobParameter::decode` must also keep sensitive payloads out of errors.
 
-业务项目通过门面开启 `redis`：
+业务通过 `nasa` 门面启用任务调度，`redis-job` 同时开启 `redis` 和 `application`。只使用基础命令或幂等计数时可将特性改为 `redis`。
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.6", features = ["redis"] }
+nasa = { version = "2.0.8", features = ["redis-job"] }
 ```
 
 ## Java、Rust 和 Go 的 RedisJob 与计数互通
@@ -62,8 +64,10 @@ async fn connect() -> nasa::redis::Result<std::sync::Arc<RedisClient>> {
 
 `profile` 必须显式选择：
 
-- `LegacyV1`: 与旧版/历史 Redis 协议互通。
-- `RustV2`: 纯 Rust 集群增强协议，包含 Redis TIME、fencing 等新语义。
+- `LegacyV1` 支持与 Java、Go 共享 nonce 凭证，Go 对应 `NonceLegacyV1`。
+- `RustV2` 提供增强的锁和分区语义。该协议下的 nonce 计数可与 Go 的 `NonceRustV2` 配对，Java 计数器使用 `LegacyV1` 对应的布局。
+
+RedisJob 独立校验任务来源、命名空间、调度分片、Fanout 桶、消费组、通知模式和协议版本。仅选择相同的计数协议不足以让任务互通。
 
 不同 profile 不要共享同一持久化 namespace。
 
@@ -159,6 +163,8 @@ extra results, and error responses leave capability unknown and cannot establish
 ## RedisJob
 
 直接依赖 `nadis` 时开启 `job` feature；业务经 `nasa` 门面时开启 `redis-job`。`nadis::job` 提供无全局 leader 的分布式任务运行时。多节点可以同时扫描，到期触发、领取、续租、完成、恢复和 Fanout assignment 都由 Redis 时间、CAS、owner、attempt token 与 fencing 收敛。普通任务可以共享 Worker Stream 与独立容量池；Fanout 目标必须声明为 `FANOUT_ONLY`，避免普通 Dispatcher 与定向 shard 竞争同一 Handler。
+
+三端使用同一份任务定义时，处理器应把原始 `run_id` 与来源、命名空间、任务名一起保留。失联后以原 `requestId` 重试提交，按 `running.query("primary")?.run("wallet-sweep", &run_id).await?` 查终态。`JobContext::checkpoint` 只检查本地取消和执行权，外部系统还要拒绝旧令牌并对业务操作去重。
 
 逐数据源配置可以覆盖任务命名空间和容量，但不能覆盖 `application_name` 或 `instance_identity`。
 `JobConfig::resolve_source` 先检查根配置及原始覆盖，再校验合并结果，使同一进程的执行器身份保持一致。

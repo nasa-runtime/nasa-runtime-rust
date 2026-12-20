@@ -3,6 +3,9 @@
 [中文](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nasa/README.md) | [English](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nasa/README.en.md)
 
 `nasa` 是面向 Rust 服务端应用的受管生命周期与可靠业务执行门面，也是 `nasa-runtime-rust` 的唯一业务入口。
+
+**Rust 可与 Java、Go 共同调度 RedisJob。** 同一任务可以由一端提交、另一端执行，执行器失联后由持有新租约的节点接管。按来源隔离任务记录与执行容量，三端也可共享 nonce 计数凭证。见[三端配置与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+
 `application,ws` 同时提供受管自定义 TCP/WebSocket 协议入口；应用拥有协议与授权，框架承担连接容量、认证期限和退出等待，见[受管协议与共享正文](#受管协议与共享正文)。
 应用只依赖本 crate，通过 feature 选择能力，再从
 `nasa::<module>` 使用稳定入口；实现 crate 和宏 crate 由门面按需引入。
@@ -43,6 +46,8 @@ hystrix 命令目录随 Application 实例重建，业务收尾后排干，旧�
 采用 Kafka 能力的现有应用需要完成公开 API 与默认配置迁移，详见[迁移要求](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/docs/migration.md#kafka-源码与配置迁移)。
 
 ## Java、Rust 和 Go 的 RedisJob 与计数互通
+
+Rust 开启 `redis-job`。受管应用用 `#[nasa::application("redis-job")]` 启动，Ready 后从 `app.redis_job_control("primary")?` 取得 `control`。独立进程用 `RedisJobPlan` 启动，保留运行句柄并负责停机。仅使用计数器时开启 `redis` 即可。
 
 三端连接相同 Redis，使用来源 `primary`、命名空间 `billing`、手工任务 `wallet-sweep` 和同名 JSON schema。在去重记录有效期内，用原参数重试请求 `settle-42` 会得到同一个 Run ID。
 
@@ -204,7 +209,7 @@ exactly-once 调度。
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = [
+nasa = { version = "2.0.8", features = [
     "application",
     "tx",
     "mapper",
@@ -507,7 +512,7 @@ Service 的 initializer 先于业务停机任务释放，Batch 的静态 initial
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = ["application", "grpc"] }
+nasa = { version = "2.0.8", features = ["application", "grpc"] }
 
 [build-dependencies]
 nagrpc-build = "2.0.1"
@@ -555,7 +560,7 @@ Kubernetes 认证文件与 Prometheus 采集配置也使用该入口。应用配
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = ["yml"] }
+nasa = { version = "2.0.8", features = ["yml"] }
 ```
 
 ```rust
@@ -721,7 +726,7 @@ datasources 配置 → napp 全表校验 → 各 source 的 owner 与统一 cata
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", default-features = false, features = ["application", "mapper", "mapper-sqlite"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "mapper", "mapper-sqlite"] }
 ```
 
 ```yaml

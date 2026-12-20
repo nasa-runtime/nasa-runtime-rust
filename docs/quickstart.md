@@ -26,7 +26,7 @@ rust-version = "1.94"
 
 [dependencies]
 anyhow = "1"
-nasa = { version = "2.0.7", default-features = false, features = ["application", "web"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "web"] }
 ```
 
 将 `src/main.rs` 替换为：
@@ -100,7 +100,7 @@ curl --fail http://127.0.0.1:8080/hello
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = [
+nasa = { version = "2.0.8", features = [
     "application",
     "config-boot",
     "log",
@@ -119,7 +119,7 @@ PostgreSQL 服务把 `tx`、`mapper` 换成 `tx-pgsql`、`mapper-pgsql`；需要
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = [
+nasa = { version = "2.0.8", features = [
     "application", "config-boot", "log", "tx-pgsql", "mapper-pgsql", "web",
 ] }
 ```
@@ -168,6 +168,14 @@ async fn main(app: nasa::Application) -> anyhow::Result<()> {
 组件字符串可按任意顺序书写，宏会按规范顺序启动并严格反向停机。需要 Saga 时只声明
 `#[nasa::application("saga", "web")]`；Saga 会隐式加入 DB 与 Outbox，transport 仍由业务显式选择。
 
+## 与 Java、Go 共同调度 RedisJob
+
+1. 在 `nasa` 的 `features` 中加入 `"redis-job"`，在 `#[nasa::application(...)]` 的组件列表中加入 `"redis-job"`。它会同时启用 Redis。仅开启 `redis` 时可用命令和幂等计数。
+2. 为 `redis.properties.primary` 配置连接，设置 `redis.job.namespace: billing` 和实例间唯一、重启后稳定的 `redis.job.instance_identity`。在 `#[nasa::redis_job]` 中显式声明 `qualifier = "primary"`，与其他执行器对齐任务名、Worker、schema、编码和调度策略。
+3. 在 Ready 后的业务请求中用 `app.redis_job_control("primary")?` 触发任务，保存 Run ID。通过 `app.redis_job_query("primary")?` 检查终态。请求超时后使用同一来源、请求标识与参数重试。
+
+见[受管任务与多源配置](../napp/README.md#redisjob-受管模式)和[三端提交、查询及接管](../nadis/docs/redis-interop.md)。
+
 ## Saga 最小接线
 
 零装配路径可选择 managed HTTP、gRPC、Kafka 或 Redis Streams。MySQL 开启 saga-runtime，PostgreSQL
@@ -176,7 +184,7 @@ Application 依据角色作用域的 datasource_ref 选择 driver、创建角色
 
 ~~~toml
 [dependencies]
-nasa = { version = "2.0.7", features = ["application", "saga-runtime", "web"] }
+nasa = { version = "2.0.8", features = ["application", "saga-runtime", "web"] }
 ~~~
 
 纯 Orchestrator 的业务入口可以为空：

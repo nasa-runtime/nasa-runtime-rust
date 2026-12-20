@@ -10,6 +10,16 @@
 | 调整余额或排名 | 计数器种类、键、字段或成员的字节、`nonce` | 在凭证窗口内返回首次值，后续独立变动仍然保留 |
 | 执行普通任务 | 匹配的 Worker、定义与载荷合同，当前领取的租约和令牌 | 进程退出后可能再次交付，外部写入仍需业务幂等 |
 
+## 选择接入方式和停机责任
+
+| 端 | 提交与查询 | 启动执行器 |
+| --- | --- | --- |
+| Java | 引入 `io.github.nasa-runtime:nasa-redis:2.0.4`。复用已有 `RedisJobScheduler`，或按下例临时登记并提交。 | Spring 应用启用 `@EnableRedis`、`@EnableRedisJob` 和 `nasa.redis.job.enabled=true`，每个任务显式填写 `qualifier`，由容器负责停机。 |
+| Rust | 为 `nasa` 2.0.8 开启 `redis-job`，受管应用在 Ready 后取得控制与查询句柄。 | 受管应用使用 `#[nasa::application("redis-job")]`。独立宿主也可为 `nadis` 2.0.3 开启 `job`，从 `nadis::job` 导入类型，保留 `start` 返回的运行句柄并负责停机。 |
+| Go | 从 `nasa/nadis/job` 选择来源，确认布局并登记定义后调用 `ManualFire`。 | 启动绑定相应 Handler 的节点。退出时先停止接单，等待在途任务退出后再关闭客户端。 |
+
+三端通过 Redis 交换任务状态，各进程使用自己的运行时，只登记自身能执行的 Worker 能力。要让已提交的任务得到执行，部署中至少需要一个运行中的兼容执行器。
+
 ## RedisJob 手工触发
 
 三个示例表达同一个请求。可以先用任一端提交，再用另一端重试。要独立发起下一笔结算，请分配新的 `requestId`。同一应用只在启动阶段登记一次，后续复用已准备好的对象。
@@ -155,6 +165,18 @@ return out.RunID, nil
 
 执行节点还应调用 `profile.ProbeCapabilities(ctx)`，绑定 Handler，按角色创建 `RuntimeNode` 并调用 `Run`。退出时先 `StopAdmission`，再 `Wait` 等执行结束后关闭依赖。仅执行上面的提交代码不会启动消费循环。
 
+## 跨端查询一次执行
+
+保存来源、命名空间、任务名和返回的 Run ID。例如由 Java 提交 `settle-42`，Rust 查询进度，Go 的兼容执行器参与领取。若提交回包丢失，在去重记录有效期内用原请求标识和参数重试可取回 Run ID。
+
+| 端 | 在 `primary` 的 `billing` 中查询同一个 Run |
+| --- | --- |
+| Java | 在仍可用的调度器上调用 `scheduler.findRun("wallet-sweep", runId)`，检查返回的 `Optional`。 |
+| Rust | 调用 `running.query("primary")?.run("wallet-sweep", &run_id).await?`。受管应用从 `app.redis_job_query("primary")?` 取得查询句柄。 |
+| Go | 在原布局上先调用 `space.ScheduleShard("wallet-sweep")`，再调用 `layout.ReadRun(ctx, shard, runID)`，分别检查错误。`ctx` 必须仍然有效且剩余期限不超过 30 秒。 |
+
+记录缺失时先核对来源、布局、历史保留期和业务流水，避免再次提交同一笔业务。读到 owner 或令牌不会授予执行权。原执行器停止续租后，接管方需等租约到期并重新领取。下游应拒绝过期令牌，按稳定业务键对跨尝试的写入去重。
+
 ## 多个 Redis 数据源
 
 把数据源标识当作任务身份的一部分。以 `primary` 和 `archive` 为例，三个进程都将同一个标识绑定到同一份数据。两个标识可以指向同一实例或不同实例。即使共用命名空间，同名任务使用相同的 `requestId` 也会在两边各自登记。重试时必须保留原数据源。切换到另一个源提交会创建独立任务。
@@ -237,10 +259,12 @@ double score = proxy.zIncrByIdempotent("rank:{42}", "alice", -1e-25, "rank-42");
 
 ### Rust 计数
 
+`RedisConfig::new` 的第二个参数是客户端命名空间。来源默认是 `primary`，使用其他来源时，在建连前显式设置 `cfg.qualifier` 和对应的布局标识。
+
 启用 `redis`，在连接前配置账本。`url` 是 Redis 连接地址。多个操作共用该客户端。
 
 ```rust
-use nasa::redis::{CompatibilityProfile, RedisClient, RedisConfig, idempotent};
+use nasa::redis::{idempotent, CompatibilityProfile, RedisClient, RedisConfig};
 
 let mut cfg = RedisConfig::new(url, "primary", CompatibilityProfile::LegacyV1);
 cfg.idempotent_counter = Some(idempotent::IdempotentCounterCfg {

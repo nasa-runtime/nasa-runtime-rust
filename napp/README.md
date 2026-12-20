@@ -4,6 +4,9 @@
 按优先级执行业务停机任务、组件启停、任务监督、信号处理与退出码。声明 `"web"` 时还独占具备确定
 HTTP/1/h2c 选择、容量门禁和有预算排空的 listener。业务项目经 `nasa` 门面开启 `application` feature
 使用，不需要为异步业务收尾另建信号监听或 callback 集合。
+
+启用 [RedisJob 受管模式](#redisjob-受管模式) 后，Application 按来源准备调度、续租和故障接管。Rust 可与 Java、Go 共同消费同一任务，停机时由宿主关闭准入并等待在途执行退出。
+
 `"ws"` 组件可托管应用自定义 TCP/WebSocket 协议，统一连接容量、首次认证期限与任务排空，见[应用协议与连接生命周期](#应用协议与连接生命周期)。
 同一个 `"db"` 组件管理 MySQL、PostgreSQL 与 SQLite；每个 datasource 独立指定 driver。SQLite 业务继续通过 Mapper 宏执行 SQL，文件 owner、迁移门禁、健康与关闭责任统一纳管，见 [SQLite 与逐数据源 driver](#sqlite-与逐数据源-driver)。
 Kafka 命名来源把独立发布通道、有界有序消费、同集群事务和持久回放任务接入同一宿主，业务句柄固定源与权限，关闭保留真实在途责任；见 [Kafka 受管模式](#kafka-受管模式)。
@@ -199,7 +202,7 @@ generation，显式策略不会被公开路由豁免绕过；合法上游 trace 
 ## 最小入口
 
 ```toml
-nasa = { version = "2.0.7", features = [
+nasa = { version = "2.0.8", features = [
     "application", "log", "nacos-config", "telemetry", "tx", "redis", "cache",
     "partition", "kafka", "oauth", "web",
     "nacos-discovery", "scheduling",
@@ -362,7 +365,7 @@ outbox:
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", default-features = false, features = ["application", "mapper", "mapper-sqlite"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "mapper", "mapper-sqlite"] }
 ```
 
 ```yaml
@@ -466,7 +469,7 @@ UserHook 为每个需要门禁的数据源登记一份业务嵌入的 `Migrator`
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = ["application", "tx-pgsql"] }
+nasa = { version = "2.0.8", features = ["application", "tx-pgsql"] }
 sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres"] }
 ```
 
@@ -623,6 +626,9 @@ kafkas:
 
 ## RedisJob 受管模式
 
+业务依赖 `nasa = { version = "2.0.8", features = ["redis-job"] }`。与 Java、Go 混合部署时，把 `redis.properties.<source>` 指向约定的 Redis，使用相同的来源原名、任务命名空间、分片数、消费组和定义。每个实例使用可跨重启复用、与其他实例不同的 `redis.job.instance_identity`。
+[三端调用指南](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md) 给出了从手工提交到查询 Run 的完整参数。
+
 `"redis-job"` 隐式纳入 `"redis"`，但仍是独立的长生命周期组件。业务只声明定义与 Handler；Application
 在 Prepare 阶段按 `qualifier` 精确绑定受管 Redis source，完成布局、ACL、脚本、定义和指标容量门禁，
 全部 initializer 成功后才启动领取。能力登记只要有一项失败，就会关闭该 source 准入，并按全部已尝试
@@ -681,14 +687,21 @@ redis:
       profile: LegacyV1
   job:
     instance_identity: order-service-0
+    executor_capacity: 96
+    handler_capacity: 8
     sources:
       match:
         namespace: order-match-jobs
+        executor_capacity: 17
 ```
+
+上例中 `match` 的执行容量为 17，Handler 并发上限继承根值 8。若另有定义引用 `primary`，它的执行容量为 96。逐源 `namespace` 优先于根 `redis.job.namespace`，根值为空时使用对应 Redis 客户端的命名空间。并发上限必须为正且不大于该来源的执行容量。
 
 `redis.job` 根字段是所有被引用 source 的默认值，`sources.<qualifier>` 只是稀疏覆盖；没有覆盖块的已托管
 source 仍可被任务使用。定义引用未知 source 或 `enabled: false` 的覆盖时启动失败，不会回退到
-`primary`。完整协议、独立 `RedisJobPlan`、Fanout、Cron 和观测合同见
+`primary`。准备在任一来源失败时，本次计划不会启动后台任务，已提交到其他来源的布局和定义仍然保留。先核实失败来源，再按原身份重新准备。
+
+Ready 后用 `app.redis_job_query("match")?` 取得查询句柄。通过 `health()`、`metrics()` 判断该来源是否仍可接单，用 `run(job_name, run_id).await?` 检查单次执行。Fanout 允许跨端执行分片，同一来源与命名空间的取消、回收应由一种兼容的协调器实现推进。完整协议、独立 `RedisJobPlan`、Fanout、Cron 和观测合同见
 [nadis README](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/README.md#redisjob)。
 
 ## 跨副本分布式业务配额
@@ -1569,7 +1582,7 @@ UserHook 登记 generated service
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", features = ["application", "grpc"] }
+nasa = { version = "2.0.8", features = ["application", "grpc"] }
 
 [build-dependencies]
 nagrpc-build = "2.0.1"

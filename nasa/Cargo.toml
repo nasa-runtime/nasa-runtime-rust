@@ -4,10 +4,10 @@
 # (feature/依赖面/过程宏边界各自独立),本 crate 只做模块组织与重导出。
 [package]
 name = "nasa"
-version = "2.0.7"
+version = "2.0.8"
 edition.workspace = true
 rust-version.workspace = true
-description = "Rust server framework for managed lifecycles and protocol hosting, SQLite Mapper, multi-registry discovery, Kafka and durable Saga recovery"
+description = "Rust server framework for managed lifecycles and protocol hosting, SQLite Mapper, multi-registry discovery, Kafka, cross-language RedisJob scheduling and durable Saga recovery"
 readme = "README.md"
 license.workspace = true
 repository.workspace = true
@@ -278,7 +278,7 @@ full-pgsql = [
 [dependencies]
 discovery_runtime_impl = { package = "nadisc-runtime", version = "1.0.1", optional = true }
 # 依赖 key 使用 *_impl，避免与门面公共模块同名。
-application_impl = { package = "napp", version = "2.0.7", optional = true }
+application_impl = { package = "napp", version = "2.0.8", optional = true }
 application_macro = { package = "napp-macro", version = "2.0.4", optional = true }
 hystrix_impl = { package = "hystrix", version = "2.0.1", optional = true }
 hystrix_macro = { package = "hystrix-macro", version = "2.0.1", optional = true }
@@ -327,7 +327,7 @@ namapper_macro = { package = "namapper-macro", version = "2.0.1", optional = tru
 partition_impl = { package = "napart", version = "2.0.1", optional = true }
 ws_impl = { package = "naws", version = "2.0.1", optional = true, default-features = false }
 kafka_impl = { package = "nafka", version = "2.0.4", optional = true, default-features = false }
-redis_impl = { package = "nadis", version = "2.0.1", optional = true, default-features = false }
+redis_impl = { package = "nadis", version = "2.0.3", optional = true, default-features = false }
 crypto_impl = { package = "ncrypto", version = "2.0.1", optional = true }
 numeric_impl = { package = "nanum", version = "2.0.1", optional = true }
 log_impl = { package = "nalog", version = "2.0.1", optional = true }

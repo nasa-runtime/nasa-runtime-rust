@@ -2,7 +2,7 @@
 
 [中文](migration.md) | [English](migration.en.md)
 
-本文说明现有 Rust 应用如何采用当前 `nasa 2.0.7` 的依赖与运行合同。步骤取决于应用使用的能力，
+本文说明现有 Rust 应用如何采用当前 `nasa 2.0.8` 的依赖与运行合同。步骤取决于应用使用的能力，
 不能仅凭版本号推断 API、数据库结构、消息协议或配置兼容。最小新应用见 [快速开始](quickstart.md)。
 
 ## 固定依赖来源与能力
@@ -11,10 +11,10 @@
 
 ```toml
 [dependencies]
-nasa = { version = "2.0.7", default-features = false, features = ["application", "web"] }
+nasa = { version = "2.0.8", default-features = false, features = ["application", "web"] }
 ```
 
-`version = "2.0.7"` 是 Cargo 的兼容范围约束，应用的 `Cargo.lock` 固定实际解析结果。
+`version = "2.0.8"` 是 Cargo 的兼容范围约束，应用的 `Cargo.lock` 固定实际解析结果。
 直接使用 `sqlx::FromRow` 或 `sqlx::migrate!` 的业务仍需声明对应直接依赖；门面不替业务隐式提供外部 crate 名称。
 
 检查应用依赖图，确认同一组件没有 registry、Git 和本地路径混合身份：
@@ -60,6 +60,12 @@ SQLite 业务选择 `application,mapper-sqlite`，从 `nasa::mapper::sqlite` 导
 `DatabaseDriver` 包含 `MySql`、`PostgreSql`、`Sqlite`，下游穷尽匹配需覆盖全部变体。`PageRequest` 保持 JSON 与字段读取格式，但构造、反序列化和更新都校验非负 offset 与正 limit；结构体字面量和字段赋值不可用，改用构造器或 `set_offset_limit`。更新失败保留原值，外部请求需显式 `validate_with_max_page_size` 落实业务上限。
 
 SQLite-only 依赖组合不引入 MySQL/PostgreSQL runtime，但仍必须与程序内其它 SQLite 驱动使用兼容的唯一 native 库。SQL 迁移采用语义文件名与显式正整数 ID，不能通过改写已应用 SQL 消除 checksum 不一致。接入步骤见 [SQLite 指南](sqlite.md)，分页约束见 [共享 Mapper 合同](../namapper-core/README.md#分页输入与更新)。
+
+## 将 RedisJob 接入已有 Java 或 Go 任务
+
+- 核对实际 Redis 地址、数据库、来源原名、任务命名空间、协议版本、调度分片、Fanout 桶、消费组和通知模式。使用 `primary` 表示默认来源，Java Bean 名只在本端解析。改名不会迁移既有键，布局冲突时保留标记并停止新写入。
+- 对齐 Worker、合同修订号、schema、编码和调度参数。切换执行器前保留原 Run ID 和去重记录。若同时切换 Fanout 协调器，先停旧协调器，再核对未完批次和回收进度。
+- 共享计数时选 `LegacyV1`，对齐账本标识与过期布局。`primary` 对应的 Java 账本标识为 `redisProxy`。详见[三端接入](../nadis/docs/redis-interop.md)。
 
 ## Kafka 源码与配置迁移
 

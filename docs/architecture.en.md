@@ -172,6 +172,14 @@ and the Redis client; local scheduling isolation is not thread, connection or ba
 A standalone `napart` runner provides local execution without message persistence. See the Chinese
 [partition consumption reference](../nadis/docs/partition.md).
 
+## Multi-source RedisJob scheduling and cross-language takeover
+
+`nasa` exposes attributes and handles, `napp` freezes the plan and manages shutdown, and `nadis` implements Redis scheduling, leases and recovery. Java, Go and Rust can submit, execute and take over work. Each source selects a connection. The job namespace and shard layout determine where records live.
+
+Several nodes may scan the same due job. Redis uses server time and definition state to decide when to fire, persist the Run and dispatch it to a Stream. A claim grants a lease and an attempt token. After expiry another executor can claim a new token. A stale attempt cannot commit completion. Check ownership before writing and have downstream systems fence stale tokens and deduplicate actions already sent.
+
+Fanout freezes a snapshot of compatible executors. Notifications wake targets. Durable receipt, claim, execution and aggregation are separate steps. Mixed workers can process shards in a batch. Keep cancellation and cleanup under one compatible coordinator implementation per source and namespace. See [cross-language calls and failure boundaries](../nadis/docs/redis-interop.en.md).
+
 ## Kafka sources, confirmation and recovery
 
 `nasa::kafka` separates named sources, producer lanes, consumption owners and durable tasks.

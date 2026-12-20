@@ -1,9 +1,9 @@
 [package]
 name = "napp"
-version = "2.0.7"
+version = "2.0.8"
 edition.workspace = true
 rust-version.workspace = true
-description = "Application runtime for managed protocol hosting, strict configuration, SQLite, multi-registry discovery, multi-source Kafka and durable Saga recovery"
+description = "Application runtime for managed protocol hosting, strict configuration, SQLite, multi-registry discovery, multi-source Kafka, cross-language RedisJob scheduling and durable Saga recovery"
 readme = "README.md"
 license.workspace = true
 repository.workspace = true
@@ -161,7 +161,7 @@ namigrate-pgsql = { version = "2.0.1", optional = true }
 cacheable = { version = "2.0.1", optional = true }
 # 仅 cache 组件使用：实现 cacheable 的 async trait `CacheBackend`，适配受管 Redis 连接。
 async-trait = { version = "0.1", optional = true }
-nadis = { version = "2.0.1", optional = true }
+nadis = { version = "2.0.3", optional = true }
 prost = { version = "0.14", optional = true }
 nalog = { version = "2.0.1", optional = true }
 nafka = { version = "2.0.4", optional = true, default-features = false }
