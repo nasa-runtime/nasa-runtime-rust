@@ -171,7 +171,8 @@ Java 逐源配置优先匹配已登记来源的完整拼写。例如 `nasa.redis
 在 Go 和 Rust 中分别按原名登记 `east.1` 和 `east_1`。Java 同时登记这两个来源时，环境变量 `NASA_REDIS_JOB_SOURCES_EAST_1_ENABLED` 无法区分它们，两个来源都拒绝启动。
 请移除该变量，在配置文件中写 `nasa.redis.job.sources[east.1].enabled=false`，这样只关闭 `east.1`。
 关闭默认来源可用 `nasa.redis.job.sources.primary.enabled=false` 或环境变量 `NASA_REDIS_JOB_SOURCES_PRIMARY_ENABLED=false`。普通属性中的 `PRIMARY` 会被忽略。
-同层多个兼容别名为同一字段给出不同值时，相关来源拒绝启动。请保留唯一值或在同层用精确来源名指定该字段。
+Java 按字段使用最高优先级配置层提供的值，包括只能按名称查询的 Spring 属性源。例如高层已指定 `nasa.redis.job.sources.ledger.enabled` 时，低层启停别名的取值冲突不影响 `ledger`。低层仍能提供高层未设置的 `namespace`。
+生效层的同一字段存在冲突时，请保留唯一值或在同层用精确来源名指定该字段。配置优先级不能消除来源身份的歧义。
 
 | 端 | 绑定与调用 |
 | --- | --- |
