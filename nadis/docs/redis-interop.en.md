@@ -170,6 +170,7 @@ Java gives exact registered IDs priority for per-source settings. With both `eas
 
 Register `east.1` and `east_1` separately in Go and Rust. With both sources registered in Java, the environment variable `NASA_REDIS_JOB_SOURCES_EAST_1_ENABLED` is ambiguous and blocks both schedulers.
 Remove that variable and set `nasa.redis.job.sources[east.1].enabled=false` in a properties file to disable only `east.1`.
+The same rule applies to namespaces. Java resolves each field in Spring's child source order. Even when a child only supports lookup by name, Java rejects both sources if `east.1` and `east_1` share a value from `NASA_REDIS_JOB_SOURCES_EAST_1_NAMESPACE`. Remove the variable and set `nasa.redis.job.sources[east.1].namespace` and `nasa.redis.job.sources[east_1].namespace` separately in a properties file that exposes its keys. Use each ID and its corresponding namespace in Go and Rust.
 To disable the default source, use `nasa.redis.job.sources.primary.enabled=false` or the environment variable `NASA_REDIS_JOB_SOURCES_PRIMARY_ENABLED=false`. Java ignores `PRIMARY` in ordinary property keys.
 Java takes each field from the highest-priority layer that supplies it, including Spring property sources that only support lookup by name. If a higher layer sets `nasa.redis.job.sources.ledger.enabled`, conflicting aliases for that field in a lower layer have no effect. A lower layer can still supply a missing `namespace`.
 
