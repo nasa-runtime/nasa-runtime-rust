@@ -1950,6 +1950,7 @@ impl JobRepository {
     /// 参数说明：
     /// - `shard`：原任务所在分片。
     /// - `count`：该次尝试冻结的成员数。
+    ///
     /// 返回：对应规模的同槽队列键。
     fn timeout_outbox(&self, shard: u32, count: u32) -> Vec<u8> {
         let suffix = if count > 1024 {
@@ -1964,6 +1965,7 @@ impl JobRepository {
     /// 参数说明：
     /// - `fanout`：原尝试派生的 Fanout 标识。
     /// - `count`：普通记录声明且已核验的分片总数。
+    ///
     /// 返回：根、索引及该次尝试的全部物理键。
     fn timeout_bucket_keys(&self, fanout: &str, count: u32) -> Vec<Vec<u8>> {
         let mut bucket: Vec<Vec<u8>> = [
@@ -1986,6 +1988,7 @@ impl JobRepository {
     /// 业务作用：恢复本分片已经提交的普通超时，覆盖普通记录到期或上一节点在公布前退出的情况。
     /// 参数说明：
     /// - `shard`：此次受管等待维护的普通分片。
+    ///
     /// 返回：本页全部获桶确认才成功；失败时保留未确认的凭据。
     pub(crate) async fn replay_waiting_publications(&self, shard: u32) -> Result<()> {
         let keys = [
@@ -2018,6 +2021,7 @@ impl JobRepository {
     /// - `shard`：持有凭据的普通分片。
     /// - `observed`：普通槽本次读取或提交时刻。
     /// - `member`：绑定来源、分片和尝试的完整队列成员。
+    ///
     /// 返回：原桶已采用且凭据已确认时成功；未知或冲突时保留原成员。
     async fn publish_timeout_receipt(
         &self,

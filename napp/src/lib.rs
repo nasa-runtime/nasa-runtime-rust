@@ -23,7 +23,7 @@
 //! 和 `Application::redis_job_query` 选择原来源，查询 Run、健康与指标。停机由宿主负责。
 //!
 //! Java、Go 可与 Rust 共享任务，失联时按租约接管。未知或禁用来源会拒绝准备，
-//! 业务重试必须保留来源和请求标识。见[三端调用示例](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+//! 业务重试必须保留来源和请求标识。见[三端调用示例](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md)。
 //!
 //! # Kafka 多源与任务生命周期
 //!

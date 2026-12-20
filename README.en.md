@@ -68,6 +68,16 @@ Use the same Redis source `primary`, namespace `billing`, manual job `wallet-swe
 
 For shared counters, use the Java-compatible profile and the same layout marker (`redisProxy` for `primary`). A retry returns the original value. Keep Fanout cancellation and cleanup under one compatible coordinator implementation per source and namespace. See [setup, handlers, permissions and failure outcomes](nadis/docs/redis-interop.en.md).
 
+### Deployment and diagnosis
+
+| Deployment | Entry point | Runtime responsibility |
+| --- | --- | --- |
+| Managed Rust service | Enable `redis-job` on `nasa` and use `#[nasa::application("redis-job")]` | Application freezes and confirms each source plan before claiming work, then drains handlers on shutdown |
+| Standalone Rust process | Enable `job` on `nadis` and call `RedisJobPlan::prepare_sources` | The process owns source selection, queries and shutdown |
+| Mixed Java and Go deployment | `RedisJobSchedulers.scheduler(sourceId)` in Java, `nasa/nadis/job` in Go | Match the Redis source, namespace, layout and worker contract. Each instance owns its connections and executors |
+
+Keep the source, job name, request ID and Run ID together. After a lost response, retry the original request and read the outcome from its source. On lease expiry a new worker can claim the Run. Fence downstream writes and deduplicate them across attempts. Monitor lag, backlog, lease expiry and stale completion by source. See [Rust runtime diagnostics](docs/operations.md#redisjob-逐源排查).
+
 ## Managed protocols and resource boundaries
 
 `napp` owns application startup and shutdown, `naws` owns listeners and connection tasks,

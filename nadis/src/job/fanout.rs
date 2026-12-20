@@ -1502,6 +1502,7 @@ impl FanoutRepository {
     /// 参数说明：
     /// - `fanout_id`：已按原尝试定位的桶。
     /// - `absence_intent`：删除候选按原普通创建材料重算的摘要，普通看门传入空值。
+    ///
     /// 返回：根观察或无执行权的缺席结果，保护不完整时拒绝回填。
     pub(crate) async fn watch_root_for(
         &self,

@@ -2,7 +2,7 @@
 
 `nadis` 是 Redis 基础层，覆盖连接、常用命令、pipeline、nonce 幂等计数、分布式锁、leader、Pub/Sub、Stream、分区消费和可选 RedisJob、RediSearch/RedisJSON。通过 `CompatibilityProfile` 选择命令使用的持久化协议。
 
-**Rust 可与 Java、Go 共同调度 RedisJob。** 同一任务可以由一端提交、另一端执行，执行器失联后由持有新租约的节点接管。按来源隔离任务记录与执行容量，三端也可共享 nonce 计数凭证。见[三端配置与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+**Rust 可与 Java、Go 共同调度 RedisJob。** 同一任务可以由一端提交、另一端执行，执行器失联后由持有新租约的节点接管。按来源隔离任务记录与执行容量，三端也可共享 nonce 计数凭证。见[三端配置与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md)。
 
 它解决两类容易被业务代码错误拼装的原子边界：计数写与 nonce 凭证在同一 Lua 内结算，分布式任务的调度、租约、fencing、Fanout 与完成状态也只通过封闭脚本迁移。业务只调用类型化 API，不接触账本命令或裸 Lua 返回值。
 
@@ -45,7 +45,7 @@ nasa = { version = "2.0.8", features = ["redis-job"] }
 | Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
 | Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
 
-共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。 [English guide](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.en.md)
+共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md)。 [English guide](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.en.md)
 
 ## 连接 Redis
 
@@ -191,6 +191,29 @@ the durable root again before continuing. Cursor ranges, batch sizes and key pai
 before deletion. Unreconciled roots and roots still within retention are preserved. Due-index scans
 validate the exact four-group layout and per-group limits, and bound member allocation by the actual
 response length. Malformed responses return protocol errors.
+
+### 独立宿主接入
+
+独立进程直接依赖以下组件，并从 `nadis::job` 导入 `RedisJobPlan`、`JobDefinition` 和 `JobConfig`。
+
+```toml
+[dependencies]
+nadis = { version = "2.0.3", features = ["job"] }
+```
+
+为每个来源建立身份一致的客户端，用 `RedisJobSources` 绑定。在同一份计划中登记各来源的定义和 Handler，
+通过 `prepare_sources(...).await?` 确认布局，调用 `start().await?` 开始接单。任一来源准备失败时，先核对
+该来源的配置和权限。已经确认的布局和定义仍保留，重新准备时使用原名称。
+
+| 需要确认的事实 | 入口 |
+| --- | --- |
+| 手工请求的登记结果 | `JobControl::trigger`，用 `ManualFireOutcome::Fired` 或 `Adopted` 取得 Run ID |
+| 单次执行是否完成 | `JobQuery::run`，使用原任务名和 Run ID；`Ok(None)` 时核对来源、布局和保留期 |
+| Fanout 是否卡在投递或执行 | `JobQuery::fanout_root` 与 `JobQuery::fanout_shard`，分别核对根的聚合状态和物理分片的当前归属 |
+| 当前来源是否可接单 | `JobQuery::health` 与 `metrics`，结合租约和投递积压判断；本地快照不会替代 Redis 中的 Run 状态 |
+
+进程退出时对运行句柄调用 `shutdown(budget)`。要只排空一个来源，调用 `shutdown_source(qualifier, budget)`。
+由 Application 托管时使用 `app.redis_job_control` 和 `app.redis_job_query`，停机由宿主统一编排。
 
 ### 运行架构
 

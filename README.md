@@ -76,6 +76,18 @@ Rust 开启 `redis-job`。受管应用用 `#[nasa::application("redis-job")]` �
 
 共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](nadis/docs/redis-interop.md)。
 
+### 部署与排查
+
+| 使用方式 | 接入入口 | 运行责任 |
+| --- | --- | --- |
+| Rust 服务托管任务 | `nasa` 的 `redis-job`、`#[nasa::application("redis-job")]` | Application 先按来源冻结计划并检查布局，再启动领取。停机时逐源停止接单并等待在途处理器 |
+| Rust 独立进程 | `nadis` 的 `job`、`RedisJobPlan::prepare_sources` | 进程持有运行句柄，负责选源、查询与排空 |
+| Java、Go 混合部署 | Java 的 `RedisJobSchedulers.scheduler(sourceId)`、Go 的 `nasa/nadis/job` | 对齐同一 Redis 来源、命名空间、布局和 Worker 合同，各实例独立管理连接和执行器 |
+
+提交方保存来源、任务名、`requestId` 和 Run ID。若回包丢失，使用原请求恢复 Run ID，再从原来源查终态。
+执行器失联后，Redis 在租约到期后允许新节点重新领取。跨尝试的外部写入由业务去重并校验令牌。
+按来源跟踪调度延迟、积压、接管和旧令牌提交拒绝，具体操作见[逐源排查](docs/operations.md#redisjob-逐源排查)。
+
 ## 受管协议与资源边界
 
 `napp` 管理应用启动与关闭，`naws` 管理监听和连接任务，`naws-proto` 管理受限编解码，
@@ -1152,7 +1164,7 @@ HTTP/1/h2c listener。
 | [naws-proto-derive](naws-proto-derive/README.md) | `ws` | 协议结构体派生 | 网络配置由 `naws` 读取 |
 | [nafka](nafka/README.md) | `kafka` / `kafka-schema-registry` / `kafka-mysql-checkpoint` | 多数据源与独立producer lane、有界按键消费、组内多owner、安全确认、同集群消费/输出/位点事务、LSO 冻结回放、持久 checkpoint、单目标原文转发和有限DLT回投/原文隔离；可选单主 MySQL 跨语言共享进度，以及 Confluent envelope、批准 ID 映射与有界 schema client | Kafka 用 `kafka.*` / `kafkas.*`；事务通过 `transact` 固定部署身份与白名单；受管 Registry 用 `schema_registries.<name>`，独立 client 与 MySQL checkpoint 显式构造 |
 | [nafka-macro](nafka-macro/README.md) | `kafka` | `#[kafka_consumer]` 静态收集 | 由 Kafka 运行时读取 |
-| [ncrypto](ncrypto/README.md) | `crypto` | 现代令牌加密和受控兼容加解密 | `crypto.*`、环境变量承载密钥 |
+| [ncrypto](ncrypto/README.md) | `crypto` | AEAD、口令派生、Ed25519 签名与验签和受控兼容加解密 | PKCS#8 私钥、SPKI 公钥，密钥存储由业务管理 |
 | [nanum](nanum/README.md) | `numeric` | 定点金额、价格、最小变动单位对齐、舍入 | `numeric.*` |
 | [naimg](naimg/README.md) | `image` | 图片压缩、尺寸裁剪、格式转换 | `image.*` |
 | [nalog](nalog/README.md) | `log` | 控制台和文件日志、级别热切换 | `log.*` |

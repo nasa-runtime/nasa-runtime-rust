@@ -6,16 +6,20 @@ use crate::{CryptoError, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey, SECRET_KEY_LENGTH};
+use zeroize::Zeroizing;
 
 /// 业务作用：生成随机 Ed25519 签名密钥对并编码供存储或传输。
 ///
 /// 参数说明: 无。
 ///
-/// 返回：成功返回私钥 PKCS8 DER 的 Base64 和公钥 SPKI DER 的 Base64；DER 编码失败返回错误，不保留生成密钥。
+/// 返回：成功返回私钥 PKCS8 DER 的 Base64 和公钥 SPKI DER 的 Base64；随机源或 DER 编码失败时返回错误。
 pub fn generate_ed25519_key_pair() -> Result<(String, String)> {
-    let mut rng = rand::rngs::OsRng;
-    let signing = SigningKey::generate(&mut rng);
+    // 只接受操作系统随机源产生的种子；随机源不可用时停止生成，并在离开作用域时清零种子。
+    let mut seed = Zeroizing::new([0_u8; SECRET_KEY_LENGTH]);
+    getrandom::fill(&mut *seed)
+        .map_err(|e| CryptoError::encrypt(format!("Ed25519 随机源: {e}")))?;
+    let signing = SigningKey::from_bytes(&seed);
     let verifying = signing.verifying_key();
     let priv_der = signing
         .to_pkcs8_der()

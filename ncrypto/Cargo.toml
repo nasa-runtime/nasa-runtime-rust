@@ -7,15 +7,16 @@
 # salt、AES key 与 GCM IV 等随机值一律使用 OS CSPRNG。
 [package]
 name = "ncrypto"
-version = "2.0.1"
+version = "2.0.2"
 edition.workspace = true
 rust-version.workspace = true
 description = "NASA 密码学工具：Argon2id/AES-GCM、hash/HMAC/KDF、RSA/Ed25519 与受控兼容算法"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
-categories.workspace = true
+readme = "README.md"
+keywords = ["ed25519", "aes-gcm", "argon2id", "cryptography", "hmac"]
+categories = ["cryptography"]
 
 
 [lib]
@@ -46,11 +47,14 @@ aes-gcm = "0.10"
 cipher = { version = "0.4", features = ["block-padding", "alloc"] }
 # 非对称 RSA（含低层 BigUint 私钥 type-1 能力）与 Ed25519。
 rsa = { version = "0.9", features = ["sha2"] }
-ed25519-dalek = { version = "2", features = ["pkcs8", "rand_core"] }
+ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
+# 下游重新解析依赖时仍须使用受支持的 Ed25519 底层版本。
+curve25519-dalek = { version = "5.1.0", default-features = false }
 pkcs8 = "0.10"
 spki = "0.7"
 # 编码 / 随机
 base64 = "0.22"
 hex = "0.4"
 rand = "0.8"
+getrandom = "0.4"
 zeroize = "1"

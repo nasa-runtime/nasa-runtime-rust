@@ -627,7 +627,7 @@ kafkas:
 ## RedisJob 受管模式
 
 业务依赖 `nasa = { version = "2.0.8", features = ["redis-job"] }`。与 Java、Go 混合部署时，把 `redis.properties.<source>` 指向约定的 Redis，使用相同的来源原名、任务命名空间、分片数、消费组和定义。每个实例使用可跨重启复用、与其他实例不同的 `redis.job.instance_identity`。
-[三端调用指南](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md) 给出了从手工提交到查询 Run 的完整参数。
+[三端调用指南](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md) 给出了从手工提交到查询 Run 的完整参数。
 
 `"redis-job"` 隐式纳入 `"redis"`，但仍是独立的长生命周期组件。业务只声明定义与 Handler；Application
 在 Prepare 阶段按 `qualifier` 精确绑定受管 Redis source，完成布局、ACL、脚本、定义和指标容量门禁，
@@ -702,7 +702,18 @@ source 仍可被任务使用。定义引用未知 source 或 `enabled: false` �
 `primary`。准备在任一来源失败时，本次计划不会启动后台任务，已提交到其他来源的布局和定义仍然保留。先核实失败来源，再按原身份重新准备。
 
 Ready 后用 `app.redis_job_query("match")?` 取得查询句柄。通过 `health()`、`metrics()` 判断该来源是否仍可接单，用 `run(job_name, run_id).await?` 检查单次执行。Fanout 允许跨端执行分片，同一来源与命名空间的取消、回收应由一种兼容的协调器实现推进。完整协议、独立 `RedisJobPlan`、Fanout、Cron 和观测合同见
-[nadis README](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/README.md#redisjob)。
+[nadis README](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/README.md#redisjob)。
+
+### 逐源运行状态
+
+| 现象 | 业务动作 |
+| --- | --- |
+| Prepare 报来源未知、禁用或布局冲突 | 核对 `redis.properties`、定义的 `qualifier` 和 `redis.job.sources`。保留原布局，按原来源重新准备 |
+| 已登记的任务未完成 | 用原来源的 `JobQuery::run` 读状态，再核对 Worker 合同、到期时间和投递积压 |
+| 执行器停机或租约过期 | 由运行时在关闭准入后排空，或由持有新令牌的其他执行器接管。调用方继续按原业务键去重 |
+| 停机超过等待预算 | 诊断尚未退出的 Handler 和依赖连接。等待终结结论，避免另一套宿主提前接管资源 |
+
+健康快照用于观测本地准入，不能据此代替一次运行的终态。见[RedisJob 逐源运维](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/docs/operations.md#redisjob-逐源排查)。
 
 ## 跨副本分布式业务配额
 

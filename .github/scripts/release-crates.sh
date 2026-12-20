@@ -34,7 +34,7 @@ release_items() {
         "nasecret@2.0.1"
         "natelemetry@2.0.1"
         "naws-proto-derive@2.0.1"
-        "ncrypto@2.0.1"
+        "ncrypto@2.0.2"
         "rest-client-macro@2.0.4"
       )
       ;;
@@ -182,10 +182,10 @@ PLAN
 patch_candidates() {
   local item
   local items
-  items="$(release_items update-core-services) $(release_items update-application-runtime) $(release_items update-facade)" || return 1
+  items="$(release_items update-foundation) $(release_items update-core-services) $(release_items update-application-runtime) $(release_items update-facade)" || return 1
   for item in $items; do
     case "${item%@*}" in
-      nadis|napp|nasa)
+      ncrypto|nadis|napp|nasa)
         printf '%s\n' "$item"
         ;;
     esac

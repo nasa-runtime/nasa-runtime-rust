@@ -96,6 +96,7 @@ keywords = ["runtime", "backend", "microservices", "async"]
 categories = ["asynchronous", "web-programming"]
 
 [patch.crates-io]
+ncrypto = { path = "ncrypto" }
 nadis = { path = "nadis" }
 napp = { path = "napp" }
 nasa = { path = "nasa" }

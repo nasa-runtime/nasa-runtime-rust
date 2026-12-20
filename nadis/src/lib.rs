@@ -16,7 +16,7 @@
 //! `requestId` 与原参数重试。执行器失联可能导致再次交付，外部写入需自行去重并校验令牌。
 //!
 //! 三端共享 nonce 凭证时选择 `CompatibilityProfile::LegacyV1`，统一账本标识与过期布局。
-//! 计数无需开启 `job`。见[三端接入与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+//! 计数无需开启 `job`。见[三端接入与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md)。
 //!
 //! # 普通消费与命令微批
 //!

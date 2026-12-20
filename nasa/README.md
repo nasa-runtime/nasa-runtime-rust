@@ -4,7 +4,7 @@
 
 `nasa` 是面向 Rust 服务端应用的受管生命周期与可靠业务执行门面，也是 `nasa-runtime-rust` 的唯一业务入口。
 
-**Rust 可与 Java、Go 共同调度 RedisJob。** 同一任务可以由一端提交、另一端执行，执行器失联后由持有新租约的节点接管。按来源隔离任务记录与执行容量，三端也可共享 nonce 计数凭证。见[三端配置与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+**Rust 可与 Java、Go 共同调度 RedisJob。** 同一任务可以由一端提交、另一端执行，执行器失联后由持有新租约的节点接管。按来源隔离任务记录与执行容量，三端也可共享 nonce 计数凭证。见[三端配置与调用](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md)。
 
 `application,ws` 同时提供受管自定义 TCP/WebSocket 协议入口；应用拥有协议与授权，框架承担连接容量、认证期限和退出等待，见[受管协议与共享正文](#受管协议与共享正文)。
 应用只依赖本 crate，通过 feature 选择能力，再从
@@ -57,7 +57,7 @@ Rust 开启 `redis-job`。受管应用用 `#[nasa::application("redis-job")]` �
 | Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
 | Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
 
-共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+共享计数器时选择 Java 兼容协议，统一布局标识，默认来源 `primary` 对应 `redisProxy`。重复请求返回首次值。同一来源和命名空间内的 Fanout 取消与回收应交给一种兼容的协调器实现。详见[三端初始化、处理器、权限和失败语义](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md)。
 
 ## 受管协议与共享正文
 
@@ -383,8 +383,27 @@ Application Ready 后，业务控制面通过 `app.redis_job_control(qualifier)`
 `app.redis_job_query(qualifier)` 显式选 source；未知或已停止准入的 source 返回结构化错误，不会回退到
 `primary`。取得的门面不拥有 shutdown 权限，停机仍由 Application 唯一编排。多 source 配置、独立
 `RedisJobPlan` 与完整运行边界见
-[napp README](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp/README.md#redisjob-受管模式) 和
-[nadis README](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/README.md#redisjob)。
+[napp README](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/napp/README.md#redisjob-受管模式) 和
+[nadis README](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/README.md#redisjob)。
+
+### 选择业务句柄
+
+受管服务在 Ready 后从 `app.redis_job_control("primary")?` 提交手工请求，保留 `Fired` 或 `Adopted`
+返回的 Run ID。查询时使用原来源和原任务名。
+
+```rust
+async fn lookup_run(
+    app: &nasa::Application,
+    run_id: &str,
+) -> anyhow::Result<Option<nasa::redis::job::JobRun>> {
+    let query = app.redis_job_query("primary")?;
+    Ok(query.run("ledger-close", run_id).await?)
+}
+```
+
+执行过程中可以使用 `query.health()` 观察来源准入，用 `query.metrics()` 观察积压与恢复，并通过
+`query.fanout_root(fanout_id).await?` 读取根聚合状态。业务写入前复验 `JobContext::checkpoint()`，
+下游按业务键去重并拒绝旧令牌。接入 Java、Go 时对齐来源、布局、任务修订、Worker 与参数合同。
 
 ## 跨副本业务配额门面
 

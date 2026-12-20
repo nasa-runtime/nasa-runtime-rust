@@ -22,7 +22,7 @@
 //! 由 `#[nasa::application("redis-job")]` 托管启动与停机。Ready 后用
 //! `app.redis_job_control(source)` 提交，用 `app.redis_job_query(source)` 跟踪同一 Run。
 //! Java、Go 与 Rust 可按同一来源和布局共同调度、执行与接管。租约过期后可能再次交付，
-//! 外部副作用需要业务去重与令牌校验。见[三端接入、计数与 Fanout 边界](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+//! 外部副作用需要业务去重与令牌校验。见[三端接入、计数与 Fanout 边界](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md)。
 //!
 //! 命名 REST、幂等 store、事务审计、对象存储、Schema Registry、TLS HTTP、缓存与 Redis 派生任务
 //! 通过 Application 的显式配置和启动期计划装配。宿主持有准入、健康和关闭 owner；默认 feature

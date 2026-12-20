@@ -2,11 +2,14 @@
 
 `ncrypto` 提供哈希、HMAC/KDF、AES、RSA、Ed25519、Base64URL、随机值和现代口令加密工具。它同时保留若干旧系统兼容算法。
 
-直接依赖：
+**Ed25519 签名与验签沿用 PKCS#8 私钥、SPKI 公钥和标准 Base64 签名。** 业务可以使用同一套密钥与文本编码处理
+已有签名，包括宿主使用的 Saga 签名目录。需要加密或校验口令时，分别使用 AEAD 与口令处理入口。
+
+直接依赖的 Cargo 配置如下。
 
 ```toml
 [dependencies]
-ncrypto = "2.0.1"
+ncrypto = "2.0.2"
 ```
 
 ## 安全边界
@@ -18,7 +21,7 @@ Ed25519、现代 AEAD、哈希和 KDF 不受影响。确有迁移合同的调用
 
 ```toml
 [dependencies]
-ncrypto = { version = "2.0.1", features = ["legacy-rsa-private"] }
+ncrypto = { version = "2.0.2", features = ["legacy-rsa-private"] }
 ```
 
 该 feature 只开放低层兼容运算，不会替调用方建立协议级风险门。Web 端点等上层集成仍应增加独立的配置准入、启动审计和运行时授权。
@@ -89,6 +92,13 @@ let plain =
 ```
 
 ## RSA / Ed25519
+
+Ed25519 签名使用原始 UTF-8 字节。已有 PKCS#8 DER 私钥和 SPKI DER 公钥继续按标准 Base64 传入。
+验签需要签名时使用的同一份文本，目录序列化、空白和换行变化都会改变输入。验签返回 `false` 时应拒绝
+发布或采用该文档。密钥生成依赖操作系统随机源，生成失败时调用方会收到错误。
+
+生成的私钥应交给业务管理的密钥存储。签名证明内容与持有私钥的一方一致，调用方仍需选择可信公钥、
+核对文档权限及撤销状态。运维记录应包含操作类型和业务标识，并省略私钥和原始正文。
 
 ```rust
 let (private_key, public_key) = ncrypto::generate_rsa_key_pair(2048)?;

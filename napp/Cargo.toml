@@ -141,7 +141,7 @@ naauthz = { version = "2.0.1" }
 natelemetry = { version = "2.0.1" }
 napart = { version = "2.0.1", optional = true }
 nagrpc = { version = "2.0.5", optional = true }
-ncrypto = { version = "2.0.1", optional = true }
+ncrypto = { version = "2.0.2", optional = true }
 hex = { version = "0.4", optional = true }
 # authentication 中间件依赖:JWT 验签 + JWKS 生命周期(仅 web 特性拉入,避免非 web 构建引入 ncrypto)。
 nauth-oauth = { version = "2.0.1", optional = true }

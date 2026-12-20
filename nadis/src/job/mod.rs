@@ -18,7 +18,7 @@
 //!
 //! 用 `JobQuery::health` 和 `JobQuery::metrics` 逐源观察运行状态。
 //! 退出时调用 `RunningJobRuntime::shutdown`，等待在途任务退出后再释放连接。
-//! 见[三端配置和调用示例](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.md)。
+//! 见[三端配置和调用示例](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.md)。
 
 mod api;
 mod binding;

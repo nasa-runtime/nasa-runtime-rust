@@ -94,6 +94,10 @@ Bootstrap → Starting → UserHook → Ready → Running → Stopping → Stopp
 2. 对于已提交但未完成的任务，用 `run(job_name, run_id).await?` 核对状态。检查 Worker 合同、执行器心跳、Stream 积压和租约截止点。发生接管时核对尝试令牌是否推进，并核实外部系统是否已处理同一业务键。
 3. 若只有部分分片停滞，先区分通知未收到、已回执等待容量和执行中租约过期。核对 `capacityRouteTotal` 与当前目标。切换协调器前检查取消和清理进度，见[三端 Fanout 边界](../nadis/docs/redis-interop.md#fanout-的互通范围)。
 
+查询返回 `Ok(None)` 时核对来源原名、任务名、命名空间和历史保留期。若提交结果仍不明确，保留原
+`requestId` 和参数重试。不要在其他来源补发。Fanout 排查先读取 `fanout_root(fanout_id)`，再用
+`fanout_shard(fanout_id, seq)` 确认具体分片的当前归属和回执。读取 owner 或 token 不授予执行权。
+
 ## Redis 派生计划、出站 Client 与隔离命令
 
 | 现象 | 判断与处理边界 |

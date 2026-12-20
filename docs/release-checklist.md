@@ -79,6 +79,8 @@
 - [ ] Batch 只开放支持的微批与出站发送，不接受长期消费或回调计划；微批参数字节边界、Proxy PEL
       清理证据、Client 断连健康与 hystrix 旧命令拒绝语义均有明确说明。
 - [ ] RedisJob 的 `redis-job` 门面、Application 托管和 `nadis/job` 独立入口与[三端接入指南](../nadis/docs/redis-interop.md)一致。核对发布包中来源名、布局、请求去重、租约失权、Fanout 协调器和 nonce 保留期的说明。
+- [ ] 核对 Ed25519 的 PKCS#8 私钥、SPKI 公钥、Base64 签名、原始 UTF-8 签名输入与验签失败语义，
+      并确认依赖解析满足 `ncrypto` 声明的版本下限。Saga 签名目录沿用原始文本与可信公钥策略。
 - [ ] Redis 分区消费的 source/group/stream 模式、源间独立性、固定域份额、全源业务键顺序、ACK
       不确定与停机失败语义在根 README、nadis、napart、门面、rustdoc 和 manifest 元数据中一致。
 - [ ] 分区消费的域数与总槽数按完整拓扑有界；每域整批预算充足，未持锁来源仍计入份额，解码权重

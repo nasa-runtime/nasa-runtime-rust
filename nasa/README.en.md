@@ -10,7 +10,7 @@ features are empty. Application combines configuration, resource preparation, in
 traffic admission and shutdown, while transactions, Inbox/Outbox, Saga and ordered processing
 support recoverable workflows.
 
-**Rust, Java and Go can schedule RedisJob work together.** One client can submit a Run and another can execute it or take over after lease expiry. Sources have separate Run records and execution budgets. All three clients can also share nonce receipts. See [configuration and calls](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.en.md).
+**Rust, Java and Go can schedule RedisJob work together.** One client can submit a Run and another can execute it or take over after lease expiry. Sources have separate Run records and execution budgets. All three clients can also share nonce receipts. See [configuration and calls](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.en.md).
 
 With `application,ws`, applications can keep their own TCP/WebSocket protocol and authorization while the runtime manages connection capacity, authentication deadlines and shutdown; see [Managed protocol hosting](#managed-protocol-hosting).
 
@@ -58,7 +58,19 @@ Use the same Redis source `primary`, namespace `billing`, manual job `wallet-swe
 | Rust | `control.trigger(&definition, "settle-42", &payload).await?` | `client.h_decr_by_idempotent(key, field, 0, nonce).await?` |
 | Go | `profile.ManualFire(ctx, definition, "settle-42", payload)` | `counter.HDecrBy(ctx, key, field, nonce, 0)` |
 
-For shared counters, use the Java-compatible profile and the same layout marker (`redisProxy` for `primary`). A retry returns the original value. Keep Fanout cancellation and cleanup under one compatible coordinator implementation per source and namespace. See [setup, handlers, permissions and failure outcomes](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/nadis/docs/redis-interop.en.md).
+For shared counters, use the Java-compatible profile and the same layout marker (`redisProxy` for `primary`). A retry returns the original value. Keep Fanout cancellation and cleanup under one compatible coordinator implementation per source and namespace. See [setup, handlers, permissions and failure outcomes](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/nadis/docs/redis-interop.en.md).
+
+### Managed controls and queries
+
+Enable `redis-job` on `nasa` and declare `#[nasa::application("redis-job")]`. Register static handlers with
+`#[nasa::redis_job]`, or supply a `RedisJobPlan` through `app.configure_redis_jobs(plan)` during UserHook.
+When the application reaches Ready, obtain `app.redis_job_control(source)` and `app.redis_job_query(source)`.
+Always retain the source and job name with the Run ID.
+
+Use `JobQuery::run` to check completion, `JobQuery::health` to inspect local admission, and `JobQuery::metrics` to
+observe backlog and lease recovery. A handler checks `JobContext::checkpoint()` before writing. The downstream
+system fences stale tokens and deduplicates by business key. Application drains the handlers and closes the Redis
+services during shutdown. See the [managed configuration and failure boundaries](https://github.com/nasa-runtime/nasa-runtime-rust/blob/release/napp/README.md#redisjob-受管模式).
 
 ## Managed protocol hosting
 

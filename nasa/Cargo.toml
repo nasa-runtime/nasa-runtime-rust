@@ -328,7 +328,7 @@ partition_impl = { package = "napart", version = "2.0.1", optional = true }
 ws_impl = { package = "naws", version = "2.0.1", optional = true, default-features = false }
 kafka_impl = { package = "nafka", version = "2.0.4", optional = true, default-features = false }
 redis_impl = { package = "nadis", version = "2.0.3", optional = true, default-features = false }
-crypto_impl = { package = "ncrypto", version = "2.0.1", optional = true }
+crypto_impl = { package = "ncrypto", version = "2.0.2", optional = true }
 numeric_impl = { package = "nanum", version = "2.0.1", optional = true }
 log_impl = { package = "nalog", version = "2.0.1", optional = true }
 base_impl = { package = "nabase", version = "2.0.1", optional = true }
