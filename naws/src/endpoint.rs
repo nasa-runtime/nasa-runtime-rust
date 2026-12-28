@@ -120,14 +120,32 @@ impl Drop for EndpointBuilder {
     }
 }
 
-/// 事件名转换和校验期间，候选回调尚未交给端点。
-struct PendingEvent(Option<EventHandler>);
+/// 调用用户提供的名称转换或执行校验时，保护尚未交给构造器的扩展。
+pub(crate) struct PendingExtension<T>(Option<T>);
 
-impl Drop for PendingEvent {
+impl<T> PendingExtension<T> {
+    pub(crate) fn new(extension: T) -> Self {
+        Self(Some(extension))
+    }
+
+    /// 校验成功后一次性移交，守卫不再负责释放。
+    pub(crate) fn into_inner(mut self) -> T {
+        self.0.take().expect("pending extension")
+    }
+}
+
+impl<T> Drop for PendingExtension<T> {
     fn drop(&mut self) {
-        if let Some(handler) = self.0.take() {
-            release_unpublished_extension(handler);
+        if let Some(extension) = self.0.take() {
+            release_unpublished_extension(extension);
         }
+    }
+}
+
+/// 构造器先接管新扩展，再隔离释放旧值，避免旧值的析构异常中断后续定制。
+pub(crate) fn replace_unpublished_extension<T>(slot: &mut Option<T>, next: T) {
+    if let Some(previous) = slot.replace(next) {
+        release_unpublished_extension(previous);
     }
 }
 
@@ -146,9 +164,7 @@ impl EndpointBuilder {
     where
         F: Fn(SessionHandle) + Send + Sync + 'static,
     {
-        if let Some(previous) = self.draft().on_connect.replace(Arc::new(f)) {
-            release_unpublished_extension(previous);
-        }
+        replace_unpublished_extension(&mut self.draft().on_connect, Arc::new(f));
         self
     }
 
@@ -162,9 +178,7 @@ impl EndpointBuilder {
     where
         F: Fn(SessionHandle) + Send + Sync + 'static,
     {
-        if let Some(previous) = self.draft().on_disconnect.replace(Arc::new(f)) {
-            release_unpublished_extension(previous);
-        }
+        replace_unpublished_extension(&mut self.draft().on_disconnect, Arc::new(f));
         self
     }
 
@@ -213,7 +227,7 @@ impl EndpointBuilder {
     /// 不裁剪名称或校验业务权限，空白名称不会因本检查被拒绝。
     fn put_event(&mut self, event: impl Into<String>, handler: EventHandler) {
         // Into<String> 也可能执行用户代码。先接管候选值，校验成功后再移交给事件表。
-        let mut pending = PendingEvent(Some(handler));
+        let pending = PendingExtension::new(handler);
         let event = event.into();
         let endpoint = self.draft();
         assert!(
@@ -226,9 +240,7 @@ impl EndpointBuilder {
             "duplicate event handler '{event}' on endpoint {}",
             endpoint.path
         );
-        endpoint
-            .events
-            .insert(event, pending.0.take().expect("pending event handler"));
+        endpoint.events.insert(event, pending.into_inner());
     }
 
     /// 业务作用：冻结路径、事件表和生命周期回调，生成供注册表持有的端点定义。

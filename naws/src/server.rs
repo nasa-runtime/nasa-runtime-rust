@@ -30,7 +30,9 @@ use crate::auth::{
 };
 use crate::bridge::{default_bridge, PayloadBridge};
 use crate::cluster::{Cluster, ClusterDataPublisher, Incarnation, Notifier, DEFAULT_NODE_TTL};
-use crate::endpoint::{Endpoint, EndpointRegistry, EventHandler};
+use crate::endpoint::{
+    replace_unpublished_extension, Endpoint, EndpointRegistry, EventHandler, PendingExtension,
+};
 use crate::sender::Sender;
 use crate::session::{
     BackpressurePolicy, Outbox, OutboxReceiver, Protocol, Session, SessionHandle, SessionRegistry,
@@ -615,9 +617,9 @@ impl ServerBuilder {
         F: Fn(TcpStream, ProtocolContext) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.protocol_handler = Some(Arc::new(move |stream, context| {
-            Box::pin(handler(stream, context))
-        }));
+        let next: ProtocolHandler =
+            Arc::new(move |stream, context| Box::pin(handler(stream, context)));
+        replace_unpublished_extension(&mut self.protocol_handler, next);
         self
     }
     /// 业务作用：让原生 TCP 与 WebSocket 共用一个受管业务监听器。
@@ -832,7 +834,8 @@ impl ServerBuilder {
         F: Fn(naws_proto::AuthRequest, AuthContext) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = AuthResult> + Send + 'static,
     {
-        self.authorize = Some(Arc::new(move |req, ctx| Box::pin(f(req, ctx))));
+        let next: AuthorizeProvider = Arc::new(move |req, ctx| Box::pin(f(req, ctx)));
+        replace_unpublished_extension(&mut self.authorize, next);
         self
     }
 
@@ -843,7 +846,7 @@ impl ServerBuilder {
     ///
     /// 返回：保存策略的 builder；仅带有效投递目标的消息进入该裁决，不带路由的事件仍可触发已注册 handler。
     pub fn policy(mut self, p: InboundPolicy) -> Self {
-        self.policy = Some(p);
+        replace_unpublished_extension(&mut self.policy, p);
         self
     }
 
@@ -854,7 +857,7 @@ impl ServerBuilder {
     ///
     /// 返回：保存同步桥接器的 builder；不改变原生 NASA 编码或执行权限校验，桥接结果的合法性由实现负责。
     pub fn payload_bridge(mut self, b: Arc<dyn PayloadBridge>) -> Self {
-        self.bridge = Some(b);
+        replace_unpublished_extension(&mut self.bridge, b);
         self
     }
 
@@ -877,8 +880,10 @@ impl ServerBuilder {
     ///
     /// 返回：替换节点与通知器配置的 builder，不启动收发；build 还要求非空节点 ID 与显式注入的持久单调实例代次。
     pub fn cluster(mut self, node_id: impl Into<String>, notifier: Arc<dyn Notifier>) -> Self {
+        // 节点名转换可执行用户代码。转换完成前旧通知器仍由构造器持有，候选值单独受保护。
+        let pending = PendingExtension::new(notifier);
         self.cluster_node = Some(node_id.into());
-        self.notifier = Some(notifier);
+        replace_unpublished_extension(&mut self.notifier, pending.into_inner());
         self
     }
 
@@ -890,7 +895,7 @@ impl ServerBuilder {
     ///
     /// 返回：保存数据发布器的 builder，不启动或取得就绪；未配置集群 notifier 时 build 拒绝，发布器生命周期由宿主管理。
     pub fn cluster_data_publisher(mut self, publisher: Arc<dyn ClusterDataPublisher>) -> Self {
-        self.cluster_data_publisher = Some(publisher);
+        replace_unpublished_extension(&mut self.cluster_data_publisher, publisher);
         self
     }
 
