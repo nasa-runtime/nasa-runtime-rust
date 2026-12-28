@@ -10,6 +10,7 @@ use bytes::Bytes;
 use naws_proto::{Message, MessageRef, Mode, WireCodec};
 
 use crate::bridge::{json_quote, PayloadBridge};
+use crate::extension::ExtensionGuard;
 use crate::session::{Protocol, SendOutcome, Session, SessionRegistry};
 use crate::wire::{encode_event_frame_ref, encode_frame, frame_type};
 
@@ -67,7 +68,7 @@ pub struct Sender {
     /// 本地投递后执行的可选集群发布入口，其结果不计入本地报告。
     cluster_publish: Mutex<Option<ClusterPublish>>,
     /// NASA 负载到 Socket.IO JSON 参数的转换接口。
-    bridge: Arc<dyn PayloadBridge>,
+    bridge: ExtensionGuard<Arc<dyn PayloadBridge>>,
     /// endpoint 代际解析器(未注入 = 不校验;手工裸装配时为 None)。
     endpoint_gen: Mutex<Option<EndpointGenResolver>>,
     /// 借用式编码路径的分配前单帧上限。
@@ -120,7 +121,7 @@ impl Sender {
         Arc::new(Sender {
             registry,
             cluster_publish: Mutex::new(None),
-            bridge,
+            bridge: ExtensionGuard::new(bridge),
             endpoint_gen: Mutex::new(None),
             max_frame: max_frame.max(1),
         })

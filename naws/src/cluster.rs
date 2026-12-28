@@ -20,7 +20,7 @@ use tokio_util::task::TaskTracker;
 
 use naws_proto::{ClusterEvent, Message, Mode, WireCodec};
 
-use crate::extension::ExtensionGuard;
+use crate::extension::{catch_extension_panic, ExtensionGuard};
 
 /// 集群公开的非 fallible timer API 统一使用的安全上限。
 const MAX_CLUSTER_RUNTIME_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -385,9 +385,18 @@ impl Cluster {
     ///
     /// 返回：设置关闭标志并发出取消，不等待任务退出；独立 data publisher 的生命周期仍由其宿主管理。
     pub fn shutdown(&self) {
+        self.request_shutdown();
+    }
+
+    /// 先切断集群接收和周期任务。通知器展开时仍让宿主继续取消本地任务。
+    pub(crate) fn request_shutdown(&self) -> bool {
         self.shutdown.store(true, Ordering::Release);
         self.cancel.cancel(); // presence 任务立即退出(不必等满一个 tick)
-        self.notifier.shutdown(); // 停 notifier 收发(RedisNotifier 等)
+        if catch_extension_panic(|| self.notifier.shutdown()).is_err() {
+            tracing::error!("WebSocket cluster notifier panicked during shutdown");
+            return false;
+        }
+        true
     }
 
     /// 业务作用：graceful:cancel 后在**绝对截止点 `end`** 之前 join 集群自有任务(presence)+ notifier
@@ -397,14 +406,24 @@ impl Cluster {
     /// 参数说明：
     /// - `end`: 优雅关闭的绝对截止时间,所有 join 阶段共同受它约束。
     ///
-    /// 返回：本集群 tracker 与 notifier 暴露的 tracker 均完成等待时为 true；超时为 false，不强制中止剩余任务或等待独立 data publisher。
+    /// 返回：停机通知成功且两个 tracker 均排空时为 true。超时或通知器展开返回 false，不强制中止剩余任务或等待独立 data publisher。
     pub async fn shutdown_join(&self, end: Instant) -> bool {
-        self.shutdown();
+        let notified = self.request_shutdown();
+        let drained = self.wait_shutdown(end).await;
+        notified && drained
+    }
+
+    /// 等待已经发出停机请求的集群。宿主可在通知和等待之间排空本地连接。
+    pub(crate) async fn wait_shutdown(&self, end: Instant) -> bool {
         self.tasks.close();
         let mut ok = tokio::time::timeout_at(end, self.tasks.wait())
             .await
             .is_ok();
-        if let Some(tracker) = self.notifier.task_tracker() {
+        let Ok(tracker) = catch_extension_panic(|| self.notifier.task_tracker()) else {
+            tracing::error!("WebSocket cluster notifier panicked while providing its task tracker");
+            return false;
+        };
+        if let Some(tracker) = tracker {
             tracker.close();
             ok &= tokio::time::timeout_at(end, tracker.wait()).await.is_ok();
         }

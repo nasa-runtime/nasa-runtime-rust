@@ -30,14 +30,14 @@ use crate::auth::{
 };
 use crate::bridge::{default_bridge, PayloadBridge};
 use crate::cluster::{Cluster, ClusterDataPublisher, Incarnation, Notifier, DEFAULT_NODE_TTL};
-use crate::endpoint::{Endpoint, EndpointRegistry, EventHandler};
+use crate::endpoint::{BoxFut, Endpoint, EndpointRegistry, EventHandler};
 use crate::extension::{
     catch_extension_panic, release_extension, replace_unpublished_extension, ExtensionGuard,
 };
 use crate::sender::Sender;
 use crate::session::{
-    BackpressurePolicy, Outbox, OutboxReceiver, Protocol, Session, SessionHandle, SessionRegistry,
-    Transport,
+    BackpressurePolicy, HandlerReservation, Outbox, OutboxReceiver, Protocol, Session,
+    SessionHandle, SessionRegistry, Transport,
 };
 use crate::wire::{encode_frame, frame_type, pong, wire_mode, Frame, FrameCodec};
 
@@ -296,20 +296,21 @@ pub(crate) struct Shared {
     pub config: ServerConfig,
     /// 主入口是否按首字节区分原生 TCP 与 WebSocket。
     multiplex: bool,
-    /// 可选应用协议所有者，接管整条连接后不使用内置 Message 分派。
-    protocol_handler: Option<ProtocolHandler>,
     /// 本地会话及用户、订阅、端点投递索引。
     pub registry: Arc<SessionRegistry>,
     /// 动态端点目录及旧代会话撤销回调。
     pub endpoints: Arc<EndpointRegistry>,
-    /// 绑定本地目录与可选集群发布入口的发送器。
-    pub sender: Arc<Sender>,
+    // 最后一份共享引用可能由未绑定服务、运行句柄或连接任务归还。各扩展独立隔离析构。
     /// 内置协议认证器，成功 UID 仍须通过非空白校验。
-    pub authorize: AuthorizeProvider,
+    pub authorize: ExtensionGuard<AuthorizeProvider>,
+    /// 可选应用协议所有者，接管整条连接后不使用内置 Message 分派。
+    protocol_handler: Option<ExtensionGuard<ProtocolHandler>>,
     /// 客户端携带路由目标时执行的转发裁决。
-    pub policy: InboundPolicy,
+    pub policy: ExtensionGuard<InboundPolicy>,
     /// 可选跨节点编排与目录状态，不包含应用协议自己的中继实现。
     pub cluster: Option<Arc<Cluster>>,
+    /// 绑定本地目录与可选集群发布入口的发送器。
+    pub sender: Arc<Sender>,
     /// Async handler 在飞并发上限。
     pub handler_sem: Arc<tokio::sync::Semaphore>,
     /// 活跃连接计数(graceful shutdown 用)。
@@ -318,7 +319,7 @@ pub(crate) struct Shared {
     pub unauthenticated: Arc<ConnTracker>,
     /// socket.io payload 桥接。仅 socketio 路径读取;非 socketio 构建下不读(允许 dead)。
     #[cfg_attr(not(feature = "socketio"), allow(dead_code))]
-    pub bridge: Arc<dyn PayloadBridge>,
+    pub bridge: ExtensionGuard<Arc<dyn PayloadBridge>>,
     /// 服务取消信号；接入与分派流程观察它，writer 通过 outbox 关闭退出，应用协议须主动响应。
     pub cancel: CancellationToken,
     /// 所有服务端后台任务的跟踪器:graceful shutdown 时 close+wait 真正 join。
@@ -1088,54 +1089,33 @@ impl ServerBuilder {
             self.config.max_inflight_handlers,
         ));
         Ok(Server {
-            shared: Some(Arc::new(Shared {
+            shared: Arc::new(Shared {
                 config: std::mem::take(&mut self.config),
                 multiplex: self.multiplex,
-                protocol_handler: self.protocol_handler.take(),
+                protocol_handler: self.protocol_handler.take().map(ExtensionGuard::new),
                 registry,
                 endpoints: self.endpoints.take().expect("builder owns endpoints"),
                 sender,
-                authorize: self.authorize.take().expect("validated authorizer"),
-                policy: self.policy.take().expect("builder owns policy"),
+                authorize: ExtensionGuard::new(
+                    self.authorize.take().expect("validated authorizer"),
+                ),
+                policy: ExtensionGuard::new(self.policy.take().expect("builder owns policy")),
                 cluster,
                 handler_sem,
                 active: Arc::new(ConnTracker::default()),
                 unauthenticated: Arc::new(ConnTracker::default()),
-                bridge: self.bridge.take().expect("builder owns bridge"),
+                bridge: ExtensionGuard::new(self.bridge.take().expect("builder owns bridge")),
                 cancel: CancellationToken::new(),
                 tasks: TaskTracker::new(),
-            })),
+            }),
         })
     }
 }
 
 /// 保存运行服务的共享资源；用于提供发送器、会话表和端点表。
 pub struct Server {
-    /// 已装配的服务状态；绑定完成前由构建结果负责失败清理。
-    shared: Option<Arc<Shared>>,
-}
-
-impl Drop for Server {
-    /// 业务作用：在监听准备失败或被取消时独立释放尚未移交的业务扩展。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：独占状态时逐项归还捕获值并记录次要异常；监听已接管时保留其所有权。
-    fn drop(&mut self) {
-        // 只有运行 owner 未接管时才能取出整份状态，避免撤销监听任务及外部持有的端点。
-        let Some(shared) = self.shared.take().and_then(Arc::into_inner) else {
-            return;
-        };
-        // 只归还服务的目录引用，回调由最后一份端点快照逐项释放。
-        release_extension(shared.endpoints);
-        release_extension(shared.authorize);
-        release_extension(shared.protocol_handler);
-        release_extension(shared.policy);
-        // 这里只归还服务持有的引用。集群的每个扩展在最后一份 Cluster 引用释放时独立清理。
-        release_extension(shared.cluster);
-        release_extension(shared.sender);
-        release_extension(shared.bridge);
-    }
+    /// 与运行句柄及连接任务共享，最后一份引用归还时释放扩展。
+    shared: Arc<Shared>,
 }
 
 /// 保存已绑定服务的运行句柄；用于关闭监听器和后台任务。
@@ -1159,10 +1139,7 @@ impl Drop for RunningServer {
     ///
     /// 返回：发出集群关闭及服务取消信号，不等待任务退出，端口实际释放取决于监听任务结束。
     fn drop(&mut self) {
-        if let Some(c) = &self.shared.cluster {
-            c.shutdown();
-        }
-        self.shared.cancel.cancel();
+        self.shutdown();
     }
 }
 
@@ -1192,10 +1169,18 @@ impl RunningServer {
     ///
     /// 返回：已请求关闭但不等待退出；内置协议可尝试发送关闭帧，不保证客户端收到，应用协议须自行响应取消。
     pub fn shutdown(&self) {
-        if let Some(c) = &self.shared.cluster {
-            c.shutdown(); // 停 presence + notifier(Redis)任务,否则永久存活
-        }
+        self.request_shutdown();
+    }
+
+    /// 先关闭集群输入，再无条件通知本地任务。保留本次通知结果供优雅关闭汇总。
+    fn request_shutdown(&self) -> bool {
+        let notified = self
+            .shared
+            .cluster
+            .as_ref()
+            .is_none_or(|c| c.request_shutdown());
         self.shared.cancel.cancel();
+        notified
     }
 
     /// 业务作用：先请求停止集群输入与本地任务，再在同一截止点内等待受管任务实际退出。
@@ -1203,26 +1188,22 @@ impl RunningServer {
     /// 参数说明：
     /// - `deadline`: 本次关闭的总时间预算,server 与 cluster 后台任务共同使用。
     ///
-    /// 返回：所有被跟踪的等待均完成为 true，超时为 false；预算最多 365 天，不强制 abort 阻塞任务，也不确认已排队消息送达。
+    /// 返回：停机通知和所有被跟踪的等待均成功为 true，超时或通知器展开为 false；预算最多 365 天，不强制 abort 阻塞任务，也不确认已排队消息送达。
     #[must_use = "返回是否在 deadline 内排空,应检查"]
     pub async fn shutdown_graceful(&self, deadline: Duration) -> bool {
         // 单一绝对截止点:server 任务与集群任务**共用**同一预算,而非各给一份完整 deadline,
         // 故 shutdown_graceful 真正在 deadline 内返回,不会累加成数倍。
         // API 返回 bool 而非 Result；极端调用值收敛到 builder 同款上限，避免 deadline 加法 panic。
         let end = Instant::now() + deadline.min(MAX_SERVER_RUNTIME_DURATION);
-        // 先关闭 cluster ingress，防止 Kafka/Redis reader 在 socket outbox 排空期间继续注入新 frame。
-        if let Some(c) = &self.shared.cluster {
-            c.shutdown();
-        }
-        self.shared.cancel.cancel();
+        let mut ok = self.request_shutdown();
         // tracker.close 标记可结束等待，不禁止 spawn；取消信号负责让任务生产者停止创建工作。
         self.shared.tasks.close();
-        let mut ok = tokio::time::timeout_at(end, self.shared.tasks.wait())
+        ok &= tokio::time::timeout_at(end, self.shared.tasks.wait())
             .await
             .is_ok();
         // 集群后台任务(presence + Redis reader/publisher)共用同一截止点 join。
         if let Some(c) = &self.shared.cluster {
-            ok &= c.shutdown_join(end).await;
+            ok &= c.wait_shutdown(end).await;
         }
         ok
     }
@@ -1280,7 +1261,7 @@ impl Server {
     ///
     /// 返回：当前状态的共享所有权引用，释放流程启动前始终存在。
     fn shared(&self) -> &Arc<Shared> {
-        self.shared.as_ref().expect("server assembly is owned")
+        &self.shared
     }
 
     /// 业务作用：创建保持独立 TCP/WS 监听默认行为的服务构建器。
@@ -1574,10 +1555,10 @@ async fn accept_loop(
                     // 连接任务也进 TaskTracker → graceful shutdown 能 join。
                     shared.tasks.spawn(async move {
                         let _connection = connection;
-                        if let Some(handler) = shared2.protocol_handler.clone() {
+                        if let Some(handler) = shared2.protocol_handler.as_deref() {
                             handle_protocol(
                                 stream,
-                                shared2,
+                                &shared2,
                                 handler,
                                 peer,
                                 is_ws,
@@ -1614,8 +1595,8 @@ async fn accept_loop(
 /// 返回：协议结束或认证截止后释放连接责任；所有登记子任务仍属于服务排空范围。
 async fn handle_protocol(
     stream: TcpStream,
-    shared: Arc<Shared>,
-    handler: ProtocolHandler,
+    shared: &Shared,
+    handler: &ProtocolHandler,
     peer: std::net::SocketAddr,
     websocket_only: bool,
     unauthenticated: Option<UnauthGuard>,
@@ -2729,6 +2710,23 @@ async fn handle_event(frame: Frame, session: &Arc<Session>, shared: &Arc<Shared>
     true
 }
 
+/// 登记前将 future 和名额绑定在一起。按字段声明顺序先析构业务状态，再归还名额，
+/// 即使运行时在首次 poll 前取消任务也不依赖 async 块的捕获顺序。
+struct HandlerTask {
+    future: ExtensionGuard<BoxFut>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _connection: HandlerReservation,
+}
+
+impl HandlerTask {
+    async fn run(mut self, cancel: CancellationToken) {
+        tokio::select! {
+            _ = self.future.as_mut() => {},
+            _ = cancel.cancelled() => {},
+        }
+    }
+}
+
 /// 业务作用：分发业务处理器任务；用于按并发策略执行事件回调。
 ///
 /// 参数说明：
@@ -2790,16 +2788,12 @@ fn dispatch_handlers(
                             tracing::error!("async handler factory panicked, isolated");
                             continue;
                         };
-                        let cancel = shared.cancel.clone();
-                        shared.tasks.spawn(async move {
-                            let _permit = permit; // 全局许可:持有到 handler 结束
-                            let _per_conn = per_conn; // 本连接名额:同上,任务结束/panic 都释放(Drop)
-                            tokio::select! {
-                                _ = fut => {},
-                                _ = cancel.cancelled() => {},
-                                // shutdown:取消未完成 handler
-                            }
-                        });
+                        let task = HandlerTask {
+                            future: ExtensionGuard::new(fut),
+                            _permit: permit,
+                            _connection: per_conn,
+                        };
+                        shared.tasks.spawn(task.run(shared.cancel.clone()));
                     }
                     Err(_) => {
                         // 全局池满:per_conn 在此作用域结束自动释放(Drop),不泄漏本连接名额。

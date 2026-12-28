@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bridge::PayloadBridge;
 use crate::endpoint::Endpoint;
+use crate::extension::ExtensionGuard;
 use crate::wire::{encode_frame, frame_type, wire_mode};
 
 /// 生命周期阶段:保证 `on_connect` / `on_disconnect` 对同一会话**严格串行**
@@ -380,7 +381,7 @@ pub struct Session {
     /// 指回 Registry(Weak 避免 Arc 环);用于 join/leave 同步 by_group 索引。
     registry: Weak<SessionRegistry>,
     /// payload 桥接:`send_event` 据**会话协议**编码出站(NASA 帧 / socket.io 文本)。
-    bridge: Arc<dyn PayloadBridge>,
+    bridge: ExtensionGuard<Arc<dyn PayloadBridge>>,
     /// 单帧出站上限(= ServerConfig.max_frame):所有业务发送入口在入队前统一拦截,
     /// 否则超过接收端 max_frame 的大帧会让整批客户端协议断开。
     max_frame: usize,
@@ -430,7 +431,7 @@ impl Session {
             groups: Mutex::new(HashSet::new()),
             outbox,
             registry: Arc::downgrade(registry),
-            bridge,
+            bridge: ExtensionGuard::new(bridge),
             max_frame: max_frame.max(1),
             oversize_dropped: AtomicU64::new(0),
             inflight_handlers: AtomicUsize::new(0),

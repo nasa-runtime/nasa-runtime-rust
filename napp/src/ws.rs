@@ -429,7 +429,7 @@ impl ShutdownAction for WsShutdown {
     ///
     /// - `context`：提供全局剩余停机预算的清理上下文。
     ///
-    /// 返回：调用时即通知健康任务退出；返回的异步动作接管监听并在子预算内排干。无剩余监听或排干成功时完成，超时返回 Stopping 错误；监听一经取走，后续调用不会再次等待同一实例。
+    /// 返回：调用时即通知健康任务退出；返回的异步动作接管监听并在子预算内排干。无剩余监听或排干成功时完成，停机通知异常或超时返回 Stopping 错误；监听一经取走，后续调用不会再次等待同一实例。
     fn shutdown<'a>(&'a mut self, context: &'a ShutdownContext) -> ApplicationFuture<'a> {
         // SIGTERM、启动回滚和主动关闭都经过同一 owner，健康循环不能依赖某一种停机来源。
         self.cancel.cancel();
@@ -444,7 +444,7 @@ impl ShutdownAction for WsShutdown {
             }
             Err(ws_error(
                 ApplicationPhase::Stopping,
-                "ws connections were still running when the drain budget expired",
+                "ws shutdown could not be confirmed: cluster notification failed or drain did not complete",
             ))
         })
     }

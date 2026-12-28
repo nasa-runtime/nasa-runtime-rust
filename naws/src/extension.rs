@@ -23,6 +23,12 @@ impl<T> std::ops::Deref for ExtensionGuard<T> {
     }
 }
 
+impl<T> std::ops::DerefMut for ExtensionGuard<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("guard owns extension")
+    }
+}
+
 impl<T> Drop for ExtensionGuard<T> {
     fn drop(&mut self) {
         if let Some(extension) = self.0.take() {
