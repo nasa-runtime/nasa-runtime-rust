@@ -587,9 +587,7 @@ impl Drop for ServerBuilder {
     ///
     /// 返回：不影响外部共享目录。成功构建时所有扩展都已移入服务，槽位为空。
     fn drop(&mut self) {
-        if let Some(endpoints) = self.endpoints.take().and_then(Arc::into_inner) {
-            endpoints.release_unpublished();
-        }
+        release_extension(self.endpoints.take());
         release_extension(self.authorize.take());
         release_extension(self.protocol_handler.take());
         release_extension(self.policy.take());
@@ -1126,9 +1124,8 @@ impl Drop for Server {
         let Some(shared) = self.shared.take().and_then(Arc::into_inner) else {
             return;
         };
-        if let Some(endpoints) = Arc::into_inner(shared.endpoints) {
-            endpoints.release_unpublished();
-        }
+        // 只归还服务的目录引用，回调由最后一份端点快照逐项释放。
+        release_extension(shared.endpoints);
         release_extension(shared.authorize);
         release_extension(shared.protocol_handler);
         release_extension(shared.policy);

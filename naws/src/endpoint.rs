@@ -50,12 +50,12 @@ impl Endpoint {
     /// 返回：事件表为空、没有生命周期回调的端点构造器；路径合法性在注册或替换时检查。
     pub fn builder(path: impl Into<String>) -> EndpointBuilder {
         EndpointBuilder {
-            endpoint: Some(Endpoint {
+            endpoint: Endpoint {
                 path: path.into(),
                 events: HashMap::new(),
                 on_connect: None,
                 on_disconnect: None,
-            }),
+            },
         }
     }
 
@@ -95,12 +95,15 @@ impl Endpoint {
     pub fn on_disconnect(&self) -> Option<&LifecycleHandler> {
         self.on_disconnect.as_ref()
     }
+}
 
-    /// 逐项归还未发布端点的回调。调用前须释放登记表锁，允许捕获值析构时重入。
-    fn release_unpublished(self) {
-        release_extension(self.on_connect);
-        release_extension(self.on_disconnect);
-        for handler in self.events.into_values() {
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // 目录、会话和调用方都可能持有最后一份快照。由端点自己逐项释放，
+        // 使构建中止和共享快照归还时都能隔离每个回调的析构异常。
+        release_extension(self.on_connect.take());
+        release_extension(self.on_disconnect.take());
+        for (_, handler) in self.events.drain() {
             release_extension(handler);
         }
     }
@@ -108,24 +111,11 @@ impl Endpoint {
 
 /// 保存端点构造参数；用于注册路径、事件和生命周期回调。
 pub struct EndpointBuilder {
-    /// 持有已通过校验的回调，只有 build 成功移交时才取走。
-    endpoint: Option<Endpoint>,
-}
-
-impl Drop for EndpointBuilder {
-    fn drop(&mut self) {
-        // 按值配置中途展开时，先前登记的回调也可能是业务对象的最后一个持有者。
-        if let Some(endpoint) = self.endpoint.take() {
-            endpoint.release_unpublished();
-        }
-    }
+    /// 构建中止时由端点清理，成功时整体移交。
+    endpoint: Endpoint,
 }
 
 impl EndpointBuilder {
-    fn draft(&mut self) -> &mut Endpoint {
-        self.endpoint.as_mut().expect("builder owns endpoint")
-    }
-
     /// 业务作用：为端点设置同步建连回调，供认证流程完成后的业务初始化使用。
     ///
     /// 参数说明：
@@ -136,7 +126,7 @@ impl EndpointBuilder {
     where
         F: Fn(SessionHandle) + Send + Sync + 'static,
     {
-        replace_unpublished_extension(&mut self.draft().on_connect, Arc::new(f));
+        replace_unpublished_extension(&mut self.endpoint.on_connect, Arc::new(f));
         self
     }
 
@@ -150,7 +140,7 @@ impl EndpointBuilder {
     where
         F: Fn(SessionHandle) + Send + Sync + 'static,
     {
-        replace_unpublished_extension(&mut self.draft().on_disconnect, Arc::new(f));
+        replace_unpublished_extension(&mut self.endpoint.on_disconnect, Arc::new(f));
         self
     }
 
@@ -201,7 +191,7 @@ impl EndpointBuilder {
         // Into<String> 也可能执行用户代码。先接管候选值，校验成功后再移交给事件表。
         let pending = ExtensionGuard::new(handler);
         let event = event.into();
-        let endpoint = self.draft();
+        let endpoint = &mut self.endpoint;
         assert!(
             !event.is_empty(),
             "event name must not be empty (endpoint {})",
@@ -220,8 +210,8 @@ impl EndpointBuilder {
     /// 参数说明: 无。
     ///
     /// 返回：不可变端点快照；不校验路径、不注册路由、不建立监听器或执行业务回调。
-    pub fn build(mut self) -> Endpoint {
-        self.endpoint.take().expect("builder owns endpoint")
+    pub fn build(self) -> Endpoint {
+        self.endpoint
     }
 }
 
@@ -238,22 +228,20 @@ pub const MAX_ENDPOINT_LEN: usize = 256;
 /// 参数说明：
 /// - `ep`：尚未移交给登记表的端点，路径为 NASA endpoint path 或 socket.io namespace。
 ///
-/// 返回：路径非空且 UTF-8 字节数不超过上限时交还端点，否则逐项释放回调并返回原校验错误。
+/// 返回：路径非空且 UTF-8 字节数不超过上限时通过，否则返回校验错误。
 /// 不规范化路径，不校验斜线、空白或其它命名空间语法，调用方仍须保证协议中的路径有效。
-fn validate_endpoint(ep: Endpoint) -> Result<Endpoint, String> {
+fn validate_endpoint(ep: &Endpoint) -> Result<(), String> {
     let path = ep.path();
-    let error = if path.is_empty() {
-        "endpoint path must not be empty".to_string()
+    if path.is_empty() {
+        Err("endpoint path must not be empty".to_string())
     } else if path.len() > MAX_ENDPOINT_LEN {
-        format!(
+        Err(format!(
             "endpoint path too long ({} > {MAX_ENDPOINT_LEN} bytes): {path}",
             path.len()
-        )
+        ))
     } else {
-        return Ok(ep);
-    };
-    ep.release_unpublished();
-    Err(error)
+        Ok(())
+    }
 }
 
 /// registry 槽位:endpoint + **代际号**(热替换 + 版本号)。
@@ -293,20 +281,6 @@ impl EndpointRegistry {
     /// 返回：无端点、代际计数从零开始且尚未安装变更回调的注册表；不会自动监听或接入连接。
     pub fn new() -> Arc<EndpointRegistry> {
         Arc::new(EndpointRegistry::default())
-    }
-
-    /// 业务作用：释放未发布端点目录中的回调，单个回调析构失败时仍释放其它端点。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：逐项释放本目录独占的回调，外部仍持有的端点快照继续有效。
-    pub(crate) fn release_unpublished(self) {
-        // 消费目录后不再持有分片锁，回调析构可自由访问外部资源。
-        for (_, slot) in self.endpoints {
-            if let Some(endpoint) = Arc::into_inner(slot.endpoint) {
-                endpoint.release_unpublished();
-            }
-        }
     }
 
     /// 业务作用：为注册或替换分配本注册表内的代际，区分同一路径的不同端点定义。
@@ -355,14 +329,12 @@ impl EndpointRegistry {
     /// 新注册不触发变更回调，端点表出现条目不表示某条连接已完成认证。
     pub fn register(&self, ep: Endpoint) -> Result<(), String> {
         use dashmap::mapref::entry::Entry;
-        let ep = validate_endpoint(ep)?;
+        validate_endpoint(&ep)?;
         match self.endpoints.entry(ep.path().to_owned()) {
             Entry::Occupied(entry) => {
                 // 候选端点仍归本次调用所有。先解除分片写锁，业务析构才可查询同一路径。
                 drop(entry);
-                let error = format!("endpoint already registered: {}", ep.path());
-                ep.release_unpublished();
-                Err(error)
+                Err(format!("endpoint already registered: {}", ep.path()))
             }
             Entry::Vacant(v) => {
                 // 持有该路径的写入权后才分配并发布新定义，重复注册不能绕过原子判重。
@@ -386,7 +358,7 @@ impl EndpointRegistry {
     /// 先发布新槽位再调用变更回调；未安装回调时不主动清理已有会话，回调 panic 也不撤回新槽位。
     pub fn replace(&self, ep: Endpoint) -> Result<Option<Arc<Endpoint>>, String> {
         // 拒绝无效路径必须发生在任何表变更之前，保留旧入口的可用定义。
-        let ep = validate_endpoint(ep)?;
+        validate_endpoint(&ep)?;
         let path = ep.path().to_string();
         let old = self
             .endpoints
