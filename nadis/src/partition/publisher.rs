@@ -64,6 +64,16 @@ pub(super) struct PublisherCoordinator {
     changed: Notify,
 }
 
+/// 分区消息的路由和正文以同一份信封提交，保证校验通过的路由就是最终写入的路由。
+#[derive(Serialize)]
+pub(super) struct WireEnvelope<'a, T> {
+    pub(super) topic: &'a str,
+    pub(super) event: &'a str,
+    pub(super) data: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) passthrough: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
 struct BoundedWriter {
     bytes: Vec<u8>,
     limit: usize,
@@ -123,10 +133,8 @@ impl PublisherCoordinator {
     /// 参数说明：
     /// - `client`: 持有目标 Redis 连接的共享客户端，发送任务保留到取得本地结果。
     /// - `stream`: 已经按目标组与业务键选定的完整物理 Stream 键。
-    /// - `topic`: 写入信封的非空主题，供消费计划选择处理器。
-    /// - `event`: 主题内的非空事件名。
-    /// - `data`: 需要在单条正文上限内编码的业务对象。
-    /// - `passthrough`: 显式透传的上下文字段；None 时不写入该字段。
+    /// - `envelope`：携带主题、事件、待编码业务正文及可选透传上下文的消息信封。
+    /// - `admit`：受管入口在票据登记时复验的准入条件，缺省时只检查协调器状态和预算。
     ///
     /// 返回：取得合法非零 XADD 记录 ID 时成功；路由、运行时、准入或序列化错误确定发生在发送前。
     /// 发送监督接手后的错误返回 PublishOutcomeUnknown；调用方取消等待不会撤销已受理的发送。
@@ -134,13 +142,10 @@ impl PublisherCoordinator {
         self: &Arc<Self>,
         client: Arc<RedisClient>,
         stream: String,
-        topic: &str,
-        event: &str,
-        data: &T,
-        passthrough: Option<serde_json::Map<String, serde_json::Value>>,
+        envelope: WireEnvelope<'_, T>,
         admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<String> {
-        super::activation::validate_route(topic, event)?;
+        super::activation::validate_route(envelope.topic, envelope.event)?;
         // 票据登记前必须取得可派发的运行时，避免持有注册表锁时因缺少执行上下文而触发析构重入。
         let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
             NasaRedisError::NotExecuted("partition publish requires a Tokio runtime".into())
@@ -177,29 +182,12 @@ impl PublisherCoordinator {
             state.snapshot.inflight += 1;
             id
         };
-        #[derive(Serialize)]
-        struct WireEnvelope<'a, T> {
-            topic: &'a str,
-            event: &'a str,
-            data: &'a T,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            passthrough: Option<serde_json::Map<String, serde_json::Value>>,
-        }
-        let serialized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let serialized = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut writer = BoundedWriter {
                 bytes: Vec::with_capacity(self.limits.max_record_bytes),
                 limit: self.limits.max_record_bytes,
             };
-            serde_json::to_writer(
-                &mut writer,
-                &WireEnvelope {
-                    topic,
-                    event,
-                    data,
-                    passthrough,
-                },
-            )
-            .map(|_| writer.bytes)
+            serde_json::to_writer(&mut writer, &envelope).map(|_| writer.bytes)
         }));
         let mut body = match serialized {
             Ok(Ok(body)) => body,

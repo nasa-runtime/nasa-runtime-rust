@@ -3992,16 +3992,8 @@ fn gen_query_method(
     } else {
         quote!()
     };
-    let cache_get_or_load = cache_get_or_load_tokens(
-        root,
-        cache_ty,
-        plan.cache_errors,
-        &conn,
-        &query,
-        plan.typed_cache_codec.as_ref(),
-        plan.managed,
-        &source_check,
-    );
+    let cache_get_or_load =
+        cache_get_or_load_tokens(root, cache_ty, plan, &conn, &query, &source_check);
     let cache_codec_init = if let Some(path) = &plan.typed_cache_codec {
         quote! {
             let __mapper_typed_cache_codec = #path();
@@ -5168,27 +5160,27 @@ fn dynamic_cache_arg_one_token(
 /// 参数说明：
 /// - `root`：宏展开代码应引用的目标 Mapper 运行时路径 token。
 /// - `cache_ty`：缓存解码后需要恢复的查询成功返回类型。
-/// - `cache_errors`：缓存失败时采用严格返回还是绕过策略。
+/// - `plan`：当前查询的受管模式、缓存失败策略和强类型编解码器配置。
 /// - `conn`：数据库加载时获取受控连接的表达式。
 /// - `query`：待追加绑定的 sqlx 查询表达式 token。
-/// - `typed_cache_codec`：可选的强类型 codec 工厂路径，存在时选择强类型编解码分支。
+/// - `source_check`：缓存加载完成后和解码回写后复验数据源与事务约束的代码。
 ///
-/// 返回：返回运行时代码：有缓存与键时委托 get_or_load，成功提前返回值；Strict 对加载或解码失败报错，Bypass 可复用已取数据库值或落回后续查询。旧格式回写失败只告警，不覆盖已解码结果。
+/// 返回：生成有缓存与键时执行的 get_or_load 代码。Strict 对加载或解码失败报错，Bypass 可复用数据库值或继续查询。旧格式回写失败只告警，不覆盖已解码结果。
 fn cache_get_or_load_tokens(
     root: &TokenStream2,
     cache_ty: &Type,
-    cache_errors: CacheErrors,
+    plan: &MethodPlan,
     conn: &TokenStream2,
     query: &TokenStream2,
-    typed_cache_codec: Option<&Path>,
-    managed: bool,
     source_check: &TokenStream2,
 ) -> TokenStream2 {
+    let cache_errors = plan.cache_errors;
+    let typed_cache_codec = plan.typed_cache_codec.as_ref();
     let query_database = quote! {{
         let mut __mapper_conn = #conn;
         #query.await?
     }};
-    let (database_error_var, load_database, recover_error) = if managed {
+    let (database_error_var, load_database, recover_error) = if plan.managed {
         (
             quote!(let mut __mapper_database_error = None;),
             quote! {

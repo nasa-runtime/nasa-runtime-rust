@@ -425,7 +425,7 @@ impl Client {
     /// - `event`: 客户端需要监听的业务事件名,匹配服务端下发的 `Message.events`。
     /// - `f`: 读循环同步执行的回调，不应阻塞；panic 会被隔离并记录。
     ///
-    /// 返回：替换同名事件的本地回调；不向服务端发送订阅，不改变已被读循环取出的回调副本。
+    /// 返回：替换同名事件的本地回调，不向服务端发送订阅。读循环持有的旧副本可继续执行，最后释放时隔离析构异常。
     pub fn on_event<F>(&self, event: impl Into<String>, f: F)
     where
         F: Fn(Message) + Send + Sync + 'static,
@@ -433,7 +433,10 @@ impl Client {
         // 名称转换也能执行用户代码。守卫随回调共享，派发副本最后释放时仍隔离析构。
         let callback = ExtensionGuard::new(f);
         let event = event.into();
-        let next: EventCallback = Arc::new(move |message| callback(message));
+        let next: EventCallback = Arc::new(move |message| {
+            let handler: &F = &callback;
+            handler(message);
+        });
         let previous = self.inner.handlers.lock().unwrap().insert(event, next);
         // 先发布新回调并解除登记锁，旧回调的捕获值析构时可以重入登记。
         drop(previous);
@@ -455,13 +458,17 @@ impl Client {
     /// 参数说明：
     /// - `f`: 已认证连接退出并清理会话后同步执行的回调，不应阻塞重连流程。
     ///
-    /// 返回：替换原回调；首连失败不触发该通知，回调 panic 被隔离，取消执行器不保证回调执行。
+    /// 返回：替换原回调，隔离调用与析构异常。首连失败不触发该通知，取消执行器不保证回调执行。
     pub fn on_disconnect<F>(&self, f: F)
     where
         F: Fn() + Send + Sync + 'static,
     {
         let callback = ExtensionGuard::new(f);
-        let next: DisconnectCallback = Arc::new(move || callback());
+        // 闭包只借用守卫中的回调，最后一个派发副本释放时仍由守卫隔离析构异常。
+        let next: DisconnectCallback = Arc::new(move || {
+            let handler: &F = &callback;
+            handler();
+        });
         let previous = self.inner.on_disconnect.lock().unwrap().replace(next);
         drop(previous);
     }

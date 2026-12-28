@@ -12441,6 +12441,34 @@ async fn build_managed_participant_plan(
     Ok(plan)
 }
 
+/// 业务作用：在 Saga Ready 阶段把受管消费者交给同一轮 Kafka 的定制队列。
+///
+/// 参数说明：
+/// - `application`：持有当前启动轮次的 Kafka 运行时。
+/// - `client_ref`：已校验传输配置和死信策略的 Kafka 客户端名。
+/// - `consumer`：只在目标客户端构造消费注册表时安装的命令或结果消费者。
+///
+/// 返回：队列接管后成功，客户端缺失或队列已封口时拒绝登记，并在队列锁外释放未接管的消费者。
+#[cfg(any(feature = "saga-kafka", feature = "saga-kafka-pgsql"))]
+fn register_managed_kafka_consumer(
+    application: &Application,
+    client_ref: &str,
+    consumer: impl nafka::SingleConsumer,
+) -> ApplicationResult<()> {
+    // 此时 UserHook 已关闭。只有 Kafka 队列受理后才能移交释放权，拒绝或回滚时仍需隔离捕获值析构。
+    let configure: crate::application::KafkaCustomization =
+        Box::new(move |builder| builder.register(consumer));
+    let mut pending = Some(crate::future::StartupCleanup::new(
+        configure,
+        ComponentId::Kafka,
+        ApplicationPhase::Ready,
+        "releasing an unexecuted Saga Kafka consumer customization",
+    ));
+    application
+        .kafka_runtime()
+        .push_customization(client_ref, &mut pending)
+}
+
 /// 业务作用：在 Kafka Ready 封口前登记参与方 command consumer，使业务无需接触 registry builder。
 ///
 /// 参数说明：
@@ -12550,10 +12578,7 @@ fn register_managed_kafka_command_consumer(
         state: application.saga_runtime(),
         delivery_policy: nasaga_runtime::CommandDeliveryPolicy::default(),
     };
-    application.kafka_runtime().push_customization(
-        client_ref,
-        Box::new(move |builder| builder.register(consumer)),
-    )
+    register_managed_kafka_consumer(application, client_ref, consumer)
 }
 
 /// 业务作用：在 Kafka Ready 封口前登记 Orchestrator result consumer，并用 owner topic 作为身份权威。
@@ -12643,10 +12668,7 @@ fn register_managed_kafka_result_consumer(
         state: application.saga_runtime(),
         delivery_policy: nasaga_runtime::ResultDeliveryPolicy::default(),
     };
-    application.kafka_runtime().push_customization(
-        client_ref,
-        Box::new(move |builder| builder.register(consumer)),
-    )
+    register_managed_kafka_consumer(application, client_ref, consumer)
 }
 
 /// 业务作用：把配置中的逻辑服务到 mTLS leaf 指纹映射冻结为反向认证表。

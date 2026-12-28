@@ -11,6 +11,7 @@ use crate::{
 use super::{error, DiInputs, DiKeySpec, DiNode, DiPlan};
 use natx_core::DatabaseDriver as Driver;
 
+/// 一个 Mapper 方法要求的数据源。驱动、名称和方法共同用于来源校验与错误定位。
 pub struct DiSource {
     driver: Driver,
     name: &'static str,
@@ -18,6 +19,13 @@ pub struct DiSource {
 }
 
 impl DiSource {
+    /// 业务作用：记录 Mapper 方法依赖的 MySQL 来源。
+    ///
+    /// 参数说明：
+    /// - `name`：绑定的逻辑数据源名。
+    /// - `method`：声明该来源的 Mapper 方法名，供绑定失败时定位。
+    ///
+    /// 返回：生成静态声明，装配时须按名称匹配由数据库组件发布的 MySQL 连接池。
     pub const fn mysql(name: &'static str, method: &'static str) -> Self {
         Self {
             name,
@@ -26,6 +34,13 @@ impl DiSource {
         }
     }
 
+    /// 业务作用：记录 Mapper 方法依赖的 PostgreSQL 来源。
+    ///
+    /// 参数说明：
+    /// - `name`：绑定的逻辑数据源名。
+    /// - `method`：声明该来源的 Mapper 方法名，供绑定失败时定位。
+    ///
+    /// 返回：生成静态声明，装配时须按名称匹配由数据库组件发布的 PostgreSQL 连接池。
     pub const fn pgsql(name: &'static str, method: &'static str) -> Self {
         Self {
             name,
@@ -34,6 +49,13 @@ impl DiSource {
         }
     }
 
+    /// 业务作用：记录 Mapper 方法依赖的 SQLite 来源。
+    ///
+    /// 参数说明：
+    /// - `name`：绑定的逻辑数据源名。
+    /// - `method`：声明该来源的 Mapper 方法名，供绑定失败时定位。
+    ///
+    /// 返回：生成静态声明，装配时须按名称匹配由数据库组件发布的 SQLite 文件数据源。
     pub const fn sqlite(name: &'static str, method: &'static str) -> Self {
         Self {
             name,
@@ -348,20 +370,42 @@ impl PreparedMapper {
 
 impl DiInputs<'_> {
     #[cfg(feature = "db")]
+    /// 业务作用：为当前 Mapper 工厂取得已准备的 MySQL 数据源句柄。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：按名称去重并排序后克隆所需句柄。无该驱动声明时列表为空，未绑定 Mapper 或缺少已声明来源时失败。
     pub fn mysql_sources(&self) -> ApplicationResult<Vec<natx::MapperSource>> {
         self.mapper_sources(Driver::MySql, &self.mapper.mysql)
     }
 
     #[cfg(feature = "db-pgsql")]
+    /// 业务作用：为当前 Mapper 工厂取得已准备的 PostgreSQL 数据源句柄。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：按名称去重并排序后克隆所需句柄。无该驱动声明时列表为空，未绑定 Mapper 或缺少已声明来源时失败。
     pub fn pg_sources(&self) -> ApplicationResult<Vec<natx_pgsql::MapperSource>> {
         self.mapper_sources(Driver::PostgreSql, &self.mapper.pgsql)
     }
 
     #[cfg(feature = "db-sqlite")]
+    /// 业务作用：为当前 Mapper 工厂取得已准备的 SQLite 数据源句柄。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：按名称去重并排序后克隆所需句柄。无该驱动声明时列表为空，未绑定 Mapper 或缺少已声明来源时失败。
     pub fn sqlite_sources(&self) -> ApplicationResult<Vec<natx_sqlite::SqliteDataSource>> {
         self.mapper_sources(Driver::Sqlite, &self.mapper.sqlite)
     }
 
+    /// 业务作用：限定当前 Mapper 可用的来源，避免取得其它提供者声明的连接。
+    ///
+    /// 参数说明：
+    /// - `driver`：筛选当前工厂需要的数据库驱动。
+    /// - `sources`：本轮已按名称准备的对应驱动句柄。
+    ///
+    /// 返回：按声明名称返回去重的句柄列表，来源不完整或无 Mapper 描述时返回初始化错误。
     fn mapper_sources<T: Clone>(
         &self,
         driver: Driver,
@@ -390,6 +434,12 @@ impl DiInputs<'_> {
             .collect()
     }
 
+    /// 业务作用：将无法绑定的后端定位到当前提供者，避免暴露连接材料。
+    ///
+    /// 参数说明：
+    /// - `backend`：报错的数据库驱动或缓存能力名称。
+    ///
+    /// 返回：带有后端名和提供者标识的初始化阶段错误。
     pub fn binding_error(&self, backend: &str) -> crate::ApplicationError {
         error(
             ApplicationPhase::Initialization,
@@ -400,6 +450,11 @@ impl DiInputs<'_> {
         )
     }
 
+    /// 业务作用：为声明缓存的 Mapper 获取本轮预检确认的二级缓存，保持工厂与发布前复验使用同一实例。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：启用缓存支持且声明缓存时返回类型匹配的句柄，否则返回 None。缺少 Mapper 描述、所需实例或类型不匹配时失败。
     pub fn mapper_l2<T: Clone + Send + Sync + 'static>(&self) -> ApplicationResult<Option<T>> {
         let spec = self
             .node

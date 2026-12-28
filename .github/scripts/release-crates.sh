@@ -176,20 +176,28 @@ update-facade 9
 PLAN
 }
 
-# 业务作用：限定增量发布期间允许重新使用本地源码的组件及目标版本。
-# 参数说明：无。
-# 返回：仅输出当前明确安排的补丁组件，版本仍取自统一发布计划。
+# 业务作用：限定增量装配时允许使用本地源码的组件，确保门面、宏和运行时使用配套实现。
+# 参数说明: 无。
+# 返回：按发布顺序输出明确允许的组件与计划版本，批次无法解析时失败。
 patch_candidates() {
+  local batch
   local item
   local items
-  items="$(release_items update-foundation) $(release_items update-core-services) $(release_items update-application-runtime) $(release_items update-facade)" || return 1
-  for item in $items; do
-    case "${item%@*}" in
-      ncrypto|nadis|napp|nasa)
-        printf '%s\n' "$item"
-        ;;
-    esac
-  done
+  while IFS=' ' read -r batch _; do
+    items="$(release_items "$batch")" || return 1
+    for item in $items; do
+      # 名单独立于根清单，新增 path 覆盖不能自行获得准入。版本只取自对应批次。
+      case "${item%@*}" in
+        nadisc|ncrypto|rest-client-macro|\
+        nadis-derive|nadisc-consul|namapper-macro|nanacos|napp-macro|\
+        nadis|nafka|rest-discovery|\
+        nadisc-runtime|natx|natx-pgsql|naws|\
+        nagrpc|namapper|namapper-pgsql|napp|nasa)
+          printf '%s\n' "$item"
+          ;;
+      esac
+    done
+  done < <(release_stages)
 }
 
 if [[ "$1" == "--patch-candidates" ]]; then

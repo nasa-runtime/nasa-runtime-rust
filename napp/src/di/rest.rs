@@ -10,6 +10,7 @@ use crate::{
 
 use super::{error, DiInputs, DiKeySpec, DiNode};
 
+/// REST 方法的连接需求，记录逻辑服务和连接限定名。外部 URL 方法只声明默认连接。
 pub struct DiRestMethod {
     pub(crate) name: &'static str,
     pub(crate) service: Option<&'static str>,
@@ -396,6 +397,11 @@ impl PreparedRest {
 }
 
 impl DiInputs<'_> {
+    /// 业务作用：按当前提供者的节点身份获取预先校验的 REST 客户端集合。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：返回本节点共用的连接集合，未完成准备时拒绝构造，避免在工厂内临时切换连接。
     pub fn rest_clients(&self) -> ApplicationResult<Arc<RestClientSet>> {
         self.rest
             .nodes

@@ -187,12 +187,19 @@ impl Eligibility {
     /// 参数说明：
     /// - `ready`：表示该注册对应的本地 listener 和业务依赖是否可接流。
     ///
-    /// 返回：后续发布立即受约束；手动 true 最多有效三十秒，需要宿主持续更新。
+    /// 返回：直接控制的手动许可最长三十秒。通道只读端会忽略写入，需要获知拒绝原因时使用 try_set。
     pub fn set(&self, ready: bool) {
         let _ = self.try_set(ready);
     }
 
+    /// 业务作用：更新本地发布许可并显式报告只读资格源的写入拒绝。
+    ///
+    /// 参数说明：
+    /// - `ready`：允许本地接流时为 true，停止接流时为 false。
+    ///
+    /// 返回：直接控制的资格更新后通知注册监督，手动许可最长三十秒，同步检查仍须通过。由通道控制的只读信号返回 InvalidConfig，原资格保持不变。
     pub fn try_set(&self, ready: bool) -> Result<()> {
+        // 只有通道控制端能授予许可，持有只读信号不能绕过控制端的撤权或失效。
         if self.source.is_some() {
             return Err(DiscoveryError::new(
                 ErrorCode::InvalidConfig,

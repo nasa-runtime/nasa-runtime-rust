@@ -261,14 +261,12 @@ impl ApplicationComponent for RedisComponent {
                 monitored.push((client, contributor));
             }
             self.metric_clients = metric_clients;
-            // 关闭来源不创建健康循环；后续派生装配仍运行，必需引用缺失不能被跳过。
-            if !monitored.is_empty() {
-                if context.stages_critical_tasks() {
-                    context.stage_critical_task(
-                        "redis-health-monitor",
-                        Box::pin(run_redis_monitor(application, monitored)),
-                    )?;
-                }
+            // 无启用来源或 Batch 模式不创建健康循环，派生装配仍须验证必需引用。
+            if !monitored.is_empty() && context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "redis-health-monitor",
+                    Box::pin(run_redis_monitor(application, monitored)),
+                )?;
             }
             install_snowflakes(context).await?;
             #[cfg(any(

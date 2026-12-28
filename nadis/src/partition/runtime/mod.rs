@@ -507,6 +507,17 @@ impl GroupRuntime {
             .await
     }
 
+    /// 业务作用：将分区路由、消息信封与宿主准入条件一起交给发布协调器，避免提前放行已关闭的入口。
+    ///
+    /// 参数说明：
+    /// - `topic`：分配到当前分区组的业务主题。
+    /// - `event`：主题内供消费计划选择处理器的事件名。
+    /// - `p`：按当前组分区数计算出的物理分区编号。
+    /// - `data`：获得发布票据后才允许序列化的业务正文。
+    /// - `passthrough`：显式携带的上下文，缺省时信封省略该字段。
+    /// - `admit`：登记时复验的宿主条件，普通发布无需额外条件。
+    ///
+    /// 返回：确认写入时返回记录 ID，拒绝准入时不发送，发送后未能确认时结果未知。
     pub(super) async fn publish_admitted<T: Serialize>(
         &self,
         topic: &str,
@@ -520,10 +531,12 @@ impl GroupRuntime {
             .publish(
                 self.client.clone(),
                 self.layout.stream(p),
-                topic,
-                event,
-                data,
-                passthrough,
+                super::publisher::WireEnvelope {
+                    topic,
+                    event,
+                    data,
+                    passthrough,
+                },
                 admit,
             )
             .await

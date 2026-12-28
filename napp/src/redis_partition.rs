@@ -22,7 +22,7 @@ struct Plan {
     critical: bool,
 }
 
-/// Publishes to a named Redis partition source prepared by this application.
+/// 按来源名注入的 Redis 分区发布句柄。弱引用不会延长应用和分区运行时的生命周期。
 #[derive(Clone)]
 pub struct ManagedRedisPartitionPublisher {
     application: WeakApplication,
@@ -30,6 +30,15 @@ pub struct ManagedRedisPartitionPublisher {
 }
 
 impl ManagedRedisPartitionPublisher {
+    /// 业务作用：经本轮应用已就绪的 Redis 分区来源按键发布一条消息。
+    ///
+    /// 参数说明：
+    /// - `topic`：用于选择分区组的业务主题。
+    /// - `event`：主题内用于选择处理器的事件名。
+    /// - `key`：用于计算组内分区的业务键。
+    /// - `data`：准入与容量预留通过后才序列化的正文。
+    ///
+    /// 返回：确认 XADD 后返回 Stream 记录 ID，不代表消费完成。应用未就绪、来源失效或票据登记被拒时不发送，发送后无法确认时结果未知。
     pub async fn publish<T: serde::Serialize>(
         &self,
         topic: &str,
@@ -46,6 +55,7 @@ impl ManagedRedisPartitionPublisher {
             .ok_or_else(unavailable)?
             .state_cell();
         let admit = || state.load() == ApplicationState::Ready;
+        // 首次检查拒绝尚未就绪或正在停机的应用，登记票据时须再次复验，防止等待期间失去准入。
         if !admit() {
             return Err(unavailable());
         }

@@ -97,6 +97,7 @@ categories = ["asynchronous", "web-programming"]
 
 [patch.crates-io]
 nagrpc = { path = "nagrpc" }
+naws = { path = "naws" }
 nadis = { path = "nadis" }
 nadis-derive = { path = "nadis-derive" }
 napp = { path = "napp" }

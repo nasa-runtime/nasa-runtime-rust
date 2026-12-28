@@ -411,7 +411,7 @@ struct RouteControl {
 pub(crate) struct KafkaRuntimeState {
     /// Start 完整成功后一次性发布的有序 client 能力表。
     clients: OnceLock<BTreeMap<String, Arc<KafkaClientCapability>>>,
-    /// UserHook 可追加、Ready 一次性取走并封口的 consumer 定制队列。
+    /// UserHook 和受管 Saga 可依次追加，Kafka Ready 一次性取走并封口。
     customizations: Mutex<Option<BTreeMap<String, ConsumerConfiguration>>>,
     routes: Mutex<RouteControl>,
 }
@@ -470,7 +470,7 @@ impl KafkaRuntimeState {
             .cloned()
     }
 
-    /// 业务作用：在 UserHook 为目标 client 追加一次 consumer builder 定制。
+    /// 业务作用：为目标客户端接管一次消费者定制，供 UserHook 与受管 Saga 在 Kafka Ready 封口前登记。
     ///
     /// 参数说明：
     ///

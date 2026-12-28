@@ -606,15 +606,26 @@ impl<T: Clone> Receipt<T> {
 pub struct CloseTicket(Receipt<CloseReport>);
 
 impl CloseTicket {
+    /// 业务作用：等待同一次关闭的最终报告，等待者共享原始截止时间与清理结果。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：取得报告时返回注册状态、后端错误及期限标记。取得报告不保证全部注销成功，无法取得最终结果时返回关闭错误。
     pub async fn wait(self) -> Result<CloseReport> {
         self.0.wait(finish_close).await
     }
 }
 
+/// 撤销注册的等待凭据。丢弃或克隆凭据均不会重新发起撤销，也不会延长本轮期限。
 #[derive(Clone)]
 pub struct QuiesceTicket(Receipt<Vec<RegistrationStatus>>);
 
 impl QuiesceTicket {
+    /// 业务作用：等待撤销阶段收口，供宿主在释放后端连接前核对各注册目标。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：返回本轮冻结的注册状态列表，仍须逐项核对残留。无法取得撤销结果时返回关闭错误。
     pub async fn wait(self) -> Result<Vec<RegistrationStatus>> {
         self.0.wait(|core, _| finish_withdrawal(core)).await
     }

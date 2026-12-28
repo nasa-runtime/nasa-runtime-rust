@@ -765,13 +765,12 @@ impl ApplicationComponent for DbComponent {
             self.catalog = Some(Arc::clone(&catalog));
 
             let monitor_inputs = build_monitor_inputs(&application, self)?;
-            if !monitor_inputs.is_empty() {
-                if context.stages_critical_tasks() {
-                    context.stage_critical_task(
-                        "db-health-monitor",
-                        Box::pin(run_db_monitor(application, monitor_inputs)),
-                    )?;
-                }
+            // Batch 不运行常驻健康循环，避免暂存的监测任务在工作负载退出后继续持有连接池。
+            if !monitor_inputs.is_empty() && context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "db-health-monitor",
+                    Box::pin(run_db_monitor(application, monitor_inputs)),
+                )?;
             }
             Ok(())
         })

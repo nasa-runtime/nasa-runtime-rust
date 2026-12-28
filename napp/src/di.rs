@@ -1,4 +1,4 @@
-//! Startup dependency graph shared by the component and client macros.
+//! 组件、Mapper 与 REST 宏共用的启动依赖图，统一约束构造顺序、来源身份与整批发布。
 
 use std::{
     any::{type_name, TypeId},
@@ -16,6 +16,7 @@ use crate::{
     ConfigView,
 };
 
+/// 链接进同一应用的组件描述集合。启动时按配置筛选并构建依赖图，切片顺序不决定构造顺序。
 #[linkme::distributed_slice]
 pub static __NAPP_DI_V1_COMPONENTS: [DiDescriptor];
 pub use __NAPP_DI_V1_COMPONENTS as COLLECTED_COMPONENTS;
@@ -37,6 +38,7 @@ pub(crate) use mapper::PreparedMapper;
 type Build = for<'a> fn(DiInputs<'a>) -> ApplicationFuture<'a, DiOutput>;
 type Condition = fn(&ConfigView) -> ApplicationResult<bool>;
 
+/// 资源键的静态描述。装配时同时匹配具体类型与规范化后的名称，无名键与具名键相互独立。
 #[derive(Clone, Copy)]
 pub struct DiKeySpec {
     type_id: fn() -> TypeId,
@@ -45,6 +47,12 @@ pub struct DiKeySpec {
 }
 
 impl DiKeySpec {
+    /// 业务作用：为宏生成的提供者或字段记录实际资源类型与名称。
+    ///
+    /// 参数说明：
+    /// - `name`：资源的限定名，省略时只匹配无名键。
+    ///
+    /// 返回：生成延迟解析的键描述，名称在启动规划时统一校验。
     pub const fn of<T: Send + Sync + 'static>(name: Option<&'static str>) -> Self {
         Self {
             type_id: TypeId::of::<T>,
@@ -53,6 +61,11 @@ impl DiKeySpec {
         }
     }
 
+    /// 业务作用：将静态键描述解析为本轮资源表的查找键。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：名称有效时生成类型与名称组合，名称不合规时报告启动规划错误。
     fn key(self) -> ApplicationResult<ResourceKey> {
         let qualifier = self
             .name
@@ -66,6 +79,7 @@ impl DiKeySpec {
     }
 }
 
+/// 构造参数的依赖声明，记录字段名、资源键、必需性和可选的来源组件限制。
 pub struct DiField {
     name: &'static str,
     key: DiKeySpec,
@@ -74,11 +88,24 @@ pub struct DiField {
 }
 
 impl DiField {
+    /// 业务作用：要求字段来自指定宿主组件，防止同键业务对象替代受管资源。
+    ///
+    /// 参数说明：
+    /// - `component`：必须由应用声明并持有该资源的组件。
+    ///
+    /// 返回：附带来源限制的字段。组件未声明或同键由依赖图提供时，启动规划直接失败。
     pub const fn __from_component(mut self, component: ComponentId) -> Self {
         self.component = Some(component);
         self
     }
 
+    /// 业务作用：声明构造前必须绑定的字段，缺失时阻止本轮组件构造。
+    ///
+    /// 参数说明：
+    /// - `field`：组件内的字段名，用于定位依赖和报告错误。
+    /// - `name`：资源限定名，未指定时要求无名键。
+    ///
+    /// 返回：记录类型 T 的必需依赖，实际句柄由构造器按字段名读取。
     pub const fn required<T: Clone + Send + Sync + 'static>(
         field: &'static str,
         name: Option<&'static str>,
@@ -91,6 +118,13 @@ impl DiField {
         }
     }
 
+    /// 业务作用：声明允许来源缺失的依赖，存在时仍对提供者建立顺序约束。
+    ///
+    /// 参数说明：
+    /// - `field`：组件内用于读取该依赖的字段名。
+    /// - `name`：待匹配的资源限定名，未指定时使用无名键。
+    ///
+    /// 返回：按可选值的内部类型 T 记录依赖，只有预检确认键缺失时才允许空值。
     pub const fn optional<T: Clone + Send + Sync + 'static>(
         field: &'static str,
         name: Option<&'static str>,
@@ -104,6 +138,7 @@ impl DiField {
     }
 }
 
+/// 单个组件的静态装配计划。提供者可发布主键和接口别名，构造器只在本轮依赖就绪后执行。
 pub struct DiDescriptor {
     id: &'static str,
     location: &'static str,
@@ -119,6 +154,17 @@ pub struct DiDescriptor {
 }
 
 impl DiDescriptor {
+    /// 业务作用：记录一个候选提供者，使启动规划能够先验证组件图，再执行构造。
+    ///
+    /// 参数说明：
+    /// - `id`：用于识别提供者、稳定排序与错误定位的标识。
+    /// - `location`：宏展开时记录的声明位置。
+    /// - `primary`：构造成功后发布的主资源键。
+    /// - `fields`：当前组件需要绑定的字段集合。
+    /// - `condition`：对启动配置求值的启用条件，缺省时启用。
+    /// - `build`：输入准备完成后调用的异步构造函数。
+    ///
+    /// 返回：仅生成静态描述，不调用工厂，也不发布资源。
     pub const fn __new(
         id: &'static str,
         location: &'static str,
@@ -142,11 +188,24 @@ impl DiDescriptor {
         }
     }
 
+    /// 业务作用：为同一个构造结果声明第二个资源键。
+    ///
+    /// 参数说明：
+    /// - `key`：与主键共同参与冲突检查的别名键。
+    ///
+    /// 返回：附加别名的描述。构造时须按主键、别名的顺序提供对应类型的输出。
     pub const fn __with_alias(mut self, key: DiKeySpec) -> Self {
         self.alias = Some(key);
         self
     }
 
+    /// 业务作用：声明 REST 提供者需要预先解析的连接和方法，避免首个业务请求才发现配置缺失。
+    ///
+    /// 参数说明：
+    /// - `named`：显式选择的 REST 客户端配置名，省略时由方法声明确定连接。
+    /// - `methods`：各方法对默认连接、具名连接及服务别名的要求。
+    ///
+    /// 返回：附带 REST 需求的描述，实际连接集合在组件构造前准备。
     #[cfg(feature = "rest")]
     pub const fn __with_rest(
         mut self,
@@ -160,6 +219,13 @@ impl DiDescriptor {
         self
     }
 
+    /// 业务作用：把 Mapper 的数据源和缓存要求纳入本轮依赖预检。
+    ///
+    /// 参数说明：
+    /// - `sources`：每个方法对应的驱动和数据源声明。
+    /// - `cached`：是否需要已就绪的二级缓存。
+    ///
+    /// 返回：生成附带 Mapper 需求的描述，启动阶段按驱动核对来源。
     #[cfg(any(feature = "db", feature = "db-pgsql", feature = "db-sqlite"))]
     pub const fn __with_mapper(mut self, sources: &'static [DiSource], cached: bool) -> Self {
         self.mapper = Some(mapper::MapperSpec {
@@ -169,18 +235,36 @@ impl DiDescriptor {
         self
     }
 
+    /// 业务作用：在装配与失败诊断中标识提供者。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：返回静态声明标识，不包含本轮构造值。
     pub(crate) fn id(&self) -> &'static str {
         self.id
     }
 }
 
+/// 单个构造器的暂存输出。所有节点的输出均通过校验后，宿主才整批发布资源。
 pub struct DiOutput(Vec<DiValue>);
 
 impl DiOutput {
+    /// 业务作用：接收构造器生成的主资源，交由宿主按键校验。
+    ///
+    /// 参数说明：
+    /// - `value`：与主键类型相符的已构造实例或使用句柄。
+    ///
+    /// 返回：包含主输出的暂存结果，此时资源表尚不可见。
     pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
         Self(vec![DiValue::new(value)])
     }
 
+    /// 业务作用：为同一次构造追加接口别名输出，使接口与具体类型可以共享实例。
+    ///
+    /// 参数说明：
+    /// - `value`：按声明别名类型转换后的句柄。
+    ///
+    /// 返回：追加别名值的暂存结果，输出数量或类型与声明不符时拒绝入批。
     pub fn __with_alias<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.0.push(DiValue::new(value));
         self
@@ -188,6 +272,11 @@ impl DiOutput {
 }
 
 impl Drop for DiOutput {
+    /// 业务作用：释放尚未被装配批次接管的输出。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：逆序释放别名与主值，已移交的条目不再由本对象释放。
     fn drop(&mut self) {
         while let Some(value) = self.0.pop() {
             drop(value);
@@ -651,6 +740,7 @@ impl DiStage {
     }
 }
 
+/// 当前组件工厂可读取的依赖视图，限定在已规划的字段、暂存输出和预检通过的外部资源内。
 pub struct DiInputs<'a> {
     pub(crate) node: &'a DiNode,
     pub(crate) stage: &'a DiStage,
@@ -663,6 +753,12 @@ pub struct DiInputs<'a> {
 }
 
 impl DiInputs<'_> {
+    /// 业务作用：取得必需字段的可克隆句柄，供当前组件构造使用。
+    ///
+    /// 参数说明：
+    /// - `field`：声明为必需依赖的字段名。
+    ///
+    /// 返回：绑定和类型一致时返回本轮句柄。字段未声明、类型不匹配、资源缺失或身份变化时失败。
     pub async fn required<T: Clone + Send + Sync + 'static>(
         &self,
         field: &str,
@@ -672,6 +768,12 @@ impl DiInputs<'_> {
             .ok_or_else(|| self.invalid_field(field))
     }
 
+    /// 业务作用：读取允许缺失的字段，区分预检时缺失与装配期间失效。
+    ///
+    /// 参数说明：
+    /// - `field`：声明为可选依赖的字段名。
+    ///
+    /// 返回：来源有效时返回句柄，预检时缺失则返回 None。字段声明不符、来源被替换或撤销时返回错误。
     pub async fn optional<T: Clone + Send + Sync + 'static>(
         &self,
         field: &str,
@@ -732,6 +834,12 @@ impl DiInputs<'_> {
         }
     }
 
+    /// 业务作用：为当前提供者生成字段绑定失败的诊断。
+    ///
+    /// 参数说明：
+    /// - `field`：无法与预检绑定一致读取的字段名。
+    ///
+    /// 返回：返回携带组件标识和字段名的初始化错误，不包含资源值。
     fn invalid_field(&self, field: &str) -> ApplicationError {
         error(
             ApplicationPhase::Initialization,

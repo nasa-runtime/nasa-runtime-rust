@@ -3486,7 +3486,7 @@ dependencies = [
  "natx-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "nauth-oauth 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naweb 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naws 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "naws",
  "ncrypto 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "prost",
  "rand 0.8.6",
@@ -3581,7 +3581,7 @@ dependencies = [
  "nauth-oauth 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naweb 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naweb-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naws 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "naws",
  "ncrypto 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "rest-client-macro",
  "rest-discovery",
@@ -4234,29 +4234,6 @@ dependencies = [
 [[package]]
 name = "naws"
 version = "2.0.1"
-dependencies = [
- "base64",
- "bytes",
- "dashmap",
- "futures",
- "nafka",
- "naws-proto 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "redis",
- "serde_json",
- "smallvec",
- "thiserror 1.0.69",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "naws"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87581845ec6ebe0f848f781563fbf12a12460eab5c9b00449be8ced4ecf6da2d"
 dependencies = [
  "base64",
  "bytes",

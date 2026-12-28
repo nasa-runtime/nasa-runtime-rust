@@ -1951,11 +1951,10 @@ async fn detect_web_protocol(
 /// - `listener`：Ready 阶段已绑定并发布地址的 TCP listener。
 /// - `router`：已经封口且包含治理中间件的 Axum 路由图。
 /// - `config`：本次进程冻结的连接与 HTTP/2 transport 配置。
-/// - `stop`：停止接收新连接并通知存量连接 graceful shutdown 的令牌。
-/// - `drain_budget`：摘流后等待连接结束的可选组件子预算。
+/// - `tasks`：统一管理连接和协议任务的停机信号、排空截止时间及依赖持有权。
 /// - `runtime`：Web 能力句柄和指标端点共用的原子观测状态。
 ///
-/// 返回：收到停机信号并按预算完成或放弃排空后成功；单连接协议错误不会结束整个 listener。
+/// 返回：收到停机信号并确认排空时成功，等待超时返回停机错误。单连接协议错误不会结束整个 listener。
 async fn run_web_listener(
     listener: TcpListener,
     router: Router,
@@ -1981,20 +1980,19 @@ async fn run_web_listener(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, peer_addr)) => {
+                    Ok(connection) => {
                         WebRuntimeState::accept_connection(&runtime);
                         let permit = match Arc::clone(&permits).try_acquire_owned() {
                             Ok(permit) => permit,
                             Err(_) => {
                                 // 容量耗尽时在协议解析前拒绝，避免额外连接继续占用内存和任务槽。
                                 WebRuntimeState::reject_connection(&runtime);
-                                drop(stream);
+                                drop(connection);
                                 continue;
                             }
                         };
                         tasks.spawn_connection(&mut connections, drive_web_connection(
-                            stream,
-                            peer_addr,
+                            connection,
                             router.clone(),
                             config.clone(),
                             stop.clone(),
@@ -2049,18 +2047,17 @@ async fn run_web_listener(
 ///
 /// 参数说明：
 ///
-/// - `stream`：accept 循环接纳的新 TCP 连接。
-/// - `peer_addr`：真实直连对端地址，供可信代理与客户端 IP 解析使用。
+/// - `connection`：同一次 accept 取得的 TCP 流和直连对端地址，供协议判定与可信代理解析使用。
 /// - `router`：本次 listener 冻结的路由服务图。
 /// - `config`：连接与 HTTP/2 transport 配置。
 /// - `stop`：listener 级停机令牌。
 /// - `_permit`：连接容量所有权，函数结束时自动归还。
 /// - `runtime`：连接与请求观测使用的共享原子状态。
+/// - `executor`：将 HTTP/2 子任务登记到当前 listener 的排空范围。
 ///
 /// 返回：无；连接错误被记录并隔离，不传播为整个 Web listener 的退出。
 async fn drive_web_connection(
-    stream: TcpStream,
-    peer_addr: SocketAddr,
+    connection: (TcpStream, SocketAddr),
     router: Router,
     config: Http2Config,
     stop: CancellationToken,
@@ -2068,6 +2065,7 @@ async fn drive_web_connection(
     runtime: Arc<WebRuntimeState>,
     executor: Executor,
 ) {
+    let (stream, peer_addr) = connection;
     let _active = WebRuntimeState::track_connection(&runtime);
     let selected = if config.enabled {
         detect_web_protocol(
@@ -2154,6 +2152,7 @@ async fn drive_http1_connection(
 /// - `router`：本次 listener 冻结的路由服务图。
 /// - `config`：已校验并冻结的 HTTP/2 transport 配置。
 /// - `stop`：listener 级停机令牌。
+/// - `executor`：由当前 listener 跟踪 HTTP/2 stream 任务，确保在途请求持有本轮依赖。
 ///
 /// 返回：连接正常结束或完成 GOAWAY 排空时成功，协议或 I/O 失败时返回 hyper 错误。
 async fn drive_http2_connection(
