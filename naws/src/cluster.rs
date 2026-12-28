@@ -18,8 +18,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
+use tokio::runtime::Handle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::TaskTracker;
 
 use naws_proto::{ClusterEvent, Message, Mode, WireCodec};
@@ -130,12 +132,14 @@ pub trait ClusterDataPublisher: Send + Sync {
 
 /// 跨节点 transport 抽象(单一 transport,不混用)。换 Redis/Kafka/Peer-TCP 只换它。
 pub trait Notifier: Send + Sync {
-    /// 业务作用：启动收发;返回 ready future,await 它直到就绪。
+    /// 业务作用：启动收发，向集群提供可等待的就绪结果。
     ///
     /// 参数说明：
     /// - `on_message`: transport 收到跨节点 payload 后调用的回调。
     ///
-    /// 返回：表达本实现启动就绪或失败的 future；具体就绪范围由 transport 定义，不证明以后持续可用。
+    /// 返回：表达本实现启动就绪或失败的 future。就绪范围由传输实现定义，不证明以后持续可用。
+    /// 集群会等本次调用和正在执行的就绪轮询返回后再通知停机。不得在同步步骤中阻塞等待停机通知。
+    /// 需确认退出的后台任务应由 `task_tracker` 跟踪，停机后不得再从独立入口启动任务。
     fn start(&self, on_message: OnMessage) -> ReadyFuture;
 
     /// 业务作用：发布一条 payload(ClusterEvent 编码后的字节),返回入队结果。
@@ -202,6 +206,25 @@ pub struct ClusterStats {
 /// 多次优雅关闭共享同一次通知器任务目录查询。
 type NotifierTrackerLookup = Shared<BoxFuture<'static, Result<Option<TaskTracker>, ()>>>;
 
+/// 只串行化启动准入与通知权移交，扩展回调和异步等待均在锁外进行。
+#[derive(Default)]
+struct NotifierLifecycle {
+    /// 正在调用 start 或轮询就绪的次数。等待唤醒期间不占用通知权。
+    starting: usize,
+    /// 首次请求关闭后，只有尚未开始执行就被运行时取消的通知可以重新提交。
+    shutdown_requested: bool,
+    /// 启动步骤仍在执行时，保留通知的排空凭证和发起关闭的运行时。
+    deferred: Option<ShutdownNotification>,
+}
+
+/// 关闭请求可以来自另一个仍在运行的宿主，不能依赖启动线程的阻塞任务池。
+struct ShutdownNotification {
+    /// 从接受关闭请求到执行结束连续持有，防止等待者过早查询传输任务目录。
+    task: TaskTrackerToken,
+    /// 同步请求不依赖 Tokio。优雅停机使用发起等待的宿主调度阻塞任务。
+    runtime: Option<Handle>,
+}
+
 /// 跨节点集群编排核心。
 ///
 /// `Cluster` 只负责编码/解码、回环过滤、目标群过滤、本地分发和 presence 对账;
@@ -218,18 +241,18 @@ pub struct Cluster {
     nodes: Arc<NodeRegistry>,
     /// 本节点全量 presence 快照提供者(取 (版本,本地群));未注入则广播空快照(仅当心跳)。
     presence: Mutex<Option<ExtensionGuard<PresenceProvider>>>,
-    /// 关闭标志：停止接收新消息并通知周期 presence 任务退出。
-    shutdown: Arc<AtomicBool>,
+    /// 终止标志同时撤销启动、接收与周期对账的准入。
+    shutdown: AtomicBool,
     /// 本进程 boot id:同 node_id 重启会变 → 接收端据此重置旧目录,不被旧序号拒绝。
     incarnation: String,
-    /// 取消信号:周期 presence 任务 select 它,shutdown 时立即退出(不必等满一个 tick)。
+    /// 唤醒就绪等待和周期 presence 任务，避免停机等待下一次外部事件。
     cancel: CancellationToken,
-    /// 跟踪周期 presence 和唯一一次停机通知，覆盖同步调用与阻塞任务。
+    /// 跟踪周期 presence 和停机通知，包含通知等待启动步骤结束的时间。
     tasks: TaskTracker,
-    /// 首次关闭路径拥有通知权，后续等待或析构不重复调用通知器。
-    notifier_shutdown_started: AtomicBool,
-    /// 停机通知是否成功，由持有停机任务凭证的执行者发布。
-    notifier_shutdown_ok: Arc<AtomicBool>,
+    /// 停机通知必须覆盖最后一个已准入的启动步骤可能登记的任务。
+    notifier_lifecycle: Mutex<NotifierLifecycle>,
+    /// 成功和展开都是最终结果。凭证已归还却没有结果，表示执行前调度已取消。
+    notifier_shutdown_result: Arc<OnceLock<bool>>,
     /// 通知器停机后按需查询任务目录，多个等待者共享结果。
     notifier_tracker: OnceLock<NotifierTrackerLookup>,
     /// 可选 data plane 少拷贝 publisher；presence 永远不使用它。
@@ -272,12 +295,12 @@ impl Cluster {
             on_local,
             nodes: NodeRegistry::new(DEFAULT_NODE_TTL),
             presence: Mutex::new(None),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: AtomicBool::new(false),
             incarnation: incarnation.into_string(),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
-            notifier_shutdown_started: AtomicBool::new(false),
-            notifier_shutdown_ok: Arc::new(AtomicBool::new(false)),
+            notifier_lifecycle: Mutex::new(NotifierLifecycle::default()),
+            notifier_shutdown_result: Arc::new(OnceLock::new()),
             notifier_tracker: OnceLock::new(),
             data_publisher: std::sync::OnceLock::new(),
             publish_dropped: std::sync::atomic::AtomicU64::new(0),
@@ -359,7 +382,7 @@ impl Cluster {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：传播 transport 的启动结果，超时或通知器启动展开时返回 NotReady；调用方负责关闭失败的 transport。
+    /// 返回：传播 transport 的启动结果。已停机、超时或通知器启动展开时返回 NotReady，调用方负责关闭失败的 transport。
     pub async fn start(self: &Arc<Self>) -> Result<(), StartError> {
         self.start_with_timeout(Duration::from_secs(5)).await
     }
@@ -370,7 +393,7 @@ impl Cluster {
     ///
     /// - `ready_timeout`: 等待 notifier 就绪 future 的时长，上限为 365 天；零值保留，不为各启动阶段重置。
     ///
-    /// 返回：notifier 就绪或启动失败结果；启动调用、就绪轮询发生展开或等待超时时，返回 NotReady 供宿主应用启动策略。
+    /// 返回：通知器就绪或启动失败结果。停机后拒绝启动，启动期间停机、扩展展开或等待超时返回 NotReady。
     /// 丢弃 future 不等于停止已经创建的 transport 任务。
     /// 接收回调不延长集群生命周期，宿主须持有集群直到停机。已进入分发的调用持有集群直到返回。
     pub async fn start_with_timeout(
@@ -388,19 +411,28 @@ impl Cluster {
                 cluster.on_received(bytes);
             }
         });
-        // 启动调用和轮询都可能执行扩展代码，失败仍交给宿主决定关闭或降级。
-        let ready = catch_extension_panic(|| self.notifier.start(on_message))
-            .map_err(|()| StartError::NotReady("notifier start panicked".into()))?;
-        let mut ready = ExtensionGuard::new(ready);
-        // timeout 只借用 future。正常返回、超时和外层取消都由守卫隔离析构，保留启动结果。
+        // 启动和每次就绪轮询都可能创建传输任务。只统计执行中的扩展，避免等待就绪与停机互相依赖。
+        let mut ready = self.notifier_start_step("notifier start panicked", || {
+            ExtensionGuard::new(self.notifier.start(on_message))
+        })?;
         let readiness = poll_fn(|cx| {
-            catch_extension_panic(|| ready.as_mut().poll(cx)).unwrap_or_else(|()| {
-                Poll::Ready(Err(StartError::NotReady(
-                    "notifier readiness poll panicked".into(),
-                )))
+            self.notifier_start_step("notifier readiness poll panicked", || {
+                ready.as_mut().poll(cx)
             })
+            .unwrap_or_else(|error| Poll::Ready(Err(error)))
         });
-        match tokio::time::timeout(ready_timeout, readiness).await {
+        // 等待中的通知器可能永远不会自行唤醒，封口后不再轮询其就绪逻辑。
+        let outcome = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(StartError::NotReady("cluster is shut down".into())),
+            outcome = tokio::time::timeout(ready_timeout, readiness) => outcome,
+        };
+        // 轮询或就绪对象的析构都可能重入停机，不能把此时的迟到成功交给宿主。
+        drop(ready);
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(StartError::NotReady("cluster is shut down".into()));
+        }
+        match outcome {
             Ok(r) => r,
             Err(_) => Err(StartError::NotReady(format!(
                 "notifier not ready within {}ms",
@@ -409,50 +441,131 @@ impl Cluster {
         }
     }
 
+    /// 业务作用：保护可能登记传输任务的一次同步启动操作，保证唯一的停机通知晚于已接纳的操作。
+    ///
+    /// 参数说明：
+    /// - `panic_message`：扩展展开时提供给宿主的固定错误原因。
+    /// - `step`：启动通知器或轮询一次就绪对象的同步调用。
+    ///
+    /// 返回：已封口时不执行扩展，扩展展开时返回未就绪错误。正常调用返回本步结果。
+    fn notifier_start_step<T>(
+        &self,
+        panic_message: &'static str,
+        step: impl FnOnce() -> T,
+    ) -> Result<T, StartError> {
+        {
+            let mut lifecycle = self.notifier_lifecycle.lock().unwrap();
+            // 关闭后不会再发第二次通知，禁止创建无法被当前关闭路径收回的任务。
+            if self.shutdown.load(Ordering::Acquire) {
+                return Err(StartError::NotReady("cluster is shut down".into()));
+            }
+            lifecycle.starting += 1;
+        }
+        let result = catch_extension_panic(step);
+        let deferred = {
+            let mut lifecycle = self.notifier_lifecycle.lock().unwrap();
+            lifecycle.starting -= 1;
+            if lifecycle.starting == 0 {
+                lifecycle.deferred.take()
+            } else {
+                None
+            }
+        };
+        // 最后一个启动步骤退出后才能通知，保证本步登记的后台任务也能收到取消。
+        if let Some(notification) = deferred {
+            self.notify_shutdown(notification);
+        }
+        result.map_err(|()| StartError::NotReady(panic_message.into()))
+    }
+
     /// 业务作用：请求周期 presence 与 notifier 收发任务停止，结束本集群的运行责任。
     ///
     /// 参数说明：无。
     ///
-    /// 返回：先关闭集群输入与周期任务。首次调用同步执行停机通知，完成通知后返回；后续调用直接返回。
+    /// 返回：永久关闭启动与输入准入。首次调用同步通知传输，若启动步骤正在执行则由最后一个步骤退出时发起通知。
     /// 停机通知本身可能阻塞；等待有截止时间的关闭结果使用 `shutdown_join`。
     pub fn shutdown(&self) {
         self.stop_ingress();
-        if let Some(notify) = self.take_shutdown_notification() {
-            notify();
-        }
+        self.request_notifier_shutdown(None);
     }
 
-    /// 业务作用：撤销集群输入准入并通知周期任务退出，供本地宿主同步封口。
+    /// 业务作用：永久关闭集群启动与输入准入，唤醒就绪等待并通知周期任务退出。
     ///
     /// 参数说明：无。
     /// 返回：发布终止状态并发出取消，不调用通知器扩展或等待后台任务。
     pub(crate) fn stop_ingress(&self) {
-        // 先停止接受跨节点事件，再唤醒周期任务；两步均不依赖 transport 的停机通知。
+        // 先封住新启动和跨节点事件，再唤醒等待者，避免迟到的就绪结果恢复接流。
         self.shutdown.store(true, Ordering::Release);
         self.cancel.cancel();
     }
 
-    /// 业务作用：将唯一一次停机通知和任务跟踪责任移交给首次请求关闭的路径。
+    /// 业务作用：在启动操作与首次关闭请求之间分配唯一一次传输停机通知的责任。
     ///
-    /// 参数说明：无。
-    /// 返回：首次返回拥有通知器和任务凭证的闭包；其它调用返回 None，排空时等待同一次通知。
-    fn take_shutdown_notification(&self) -> Option<impl FnOnce() + Send + 'static> {
-        // 先占跟踪凭证再发布通知已被接管，避免并发等待者在通知实际执行前误判排空。
-        let task = self.tasks.token();
-        if self.notifier_shutdown_started.swap(true, Ordering::AcqRel) {
-            return None;
-        }
+    /// 参数说明：
+    /// - `runtime`：优雅停机时接收阻塞任务的运行时，同步关闭时为空。
+    ///
+    /// 返回：取得凭证后立即通知或交由最后一个启动步骤发起。已执行或仍在途的通知不会重复提交。
+    fn request_notifier_shutdown(&self, runtime: Option<Handle>) {
+        let notification = {
+            let mut lifecycle = self.notifier_lifecycle.lock().unwrap();
+            // 通知还未提交时，续等者可接替已退出的宿主。同步关闭或析构不能覆盖优雅停机的调度方式。
+            if let Some(deferred) = lifecycle.deferred.as_mut() {
+                if runtime.is_some() {
+                    deferred.runtime = runtime;
+                }
+                return;
+            }
+            // 凭证覆盖等待移交、排队和实际调用。先确认凭证已归还，再区分未执行与扩展执行失败。
+            if lifecycle.shutdown_requested
+                && (!self.tasks.is_empty() || self.notifier_shutdown_result.get().is_some())
+            {
+                return;
+            }
+            lifecycle.shutdown_requested = true;
+            // 解锁前取得凭证，并发等待者才能安全地检查任务目录。
+            let notification = ShutdownNotification {
+                task: self.tasks.token(),
+                runtime,
+            };
+            // 扩展可以在 start 内重入 shutdown，不能阻塞等待扩展自身返回。
+            if lifecycle.starting != 0 {
+                lifecycle.deferred = Some(notification);
+                return;
+            }
+            notification
+        };
+        self.notify_shutdown(notification);
+    }
+
+    /// 业务作用：通知传输停止收发，并在归还凭证前发布执行结果。
+    ///
+    /// 参数说明：
+    /// - `notification`：首次请求关闭或重新接管未执行通知时取得的凭证及调度方式。
+    ///
+    /// 返回：同步模式等待通知返回，其余情况将凭证随通知移交给阻塞任务。通知展开时保留失败状态。
+    fn notify_shutdown(&self, notification: ShutdownNotification) {
+        let ShutdownNotification {
+            task,
+            runtime,
+        } = notification;
         let notifier = ExtensionGuard::new(Arc::clone(&self.notifier));
-        let result = self.notifier_shutdown_ok.clone();
-        Some(move || {
+        let result = self.notifier_shutdown_result.clone();
+        let notify = move || {
             let ok = catch_extension_panic(|| notifier.shutdown()).is_ok();
+            // 通知器展开时外部副作用未知，同样记录终态，避免续等时重复发送。
+            let _ = result.set(ok);
             if !ok {
                 tracing::error!("WebSocket cluster notifier panicked during shutdown");
             }
             drop(notifier);
-            result.store(ok, Ordering::Release);
             drop(task);
-        })
+        };
+        if let Some(runtime) = runtime {
+            // 启动运行时可能已在退出，由请求优雅关闭的运行时接管阻塞通知。
+            runtime.spawn_blocking(notify);
+        } else {
+            notify();
+        }
     }
 
     /// 业务作用：关闭集群输入，在同一绝对截止点内等待停机通知、周期任务及通知器后台任务。
@@ -460,21 +573,25 @@ impl Cluster {
     /// 参数说明：
     /// - `end`: 优雅关闭的绝对截止时间,所有 join 阶段共同受它约束。
     ///
-    /// 返回：停机通知成功且两个 tracker 均排空时为 true。超时或通知器展开返回 false。
-    /// 超时后可以再次等待同一次关闭，已经开始的同步通知不能被中断，独立 data publisher 仍由宿主管理。
+    /// 返回：在截止点前确认停机通知成功且两个 tracker 均排空时为 true。超时或通知器展开返回 false。
+    /// 超时后可以再次等待同一次关闭。运行时在通知执行前退出时，续等可重新提交尚未执行的通知。
+    /// 已经开始的同步通知不能中断或重发，独立 data publisher 仍由宿主管理。
     pub async fn shutdown_join(&self, end: Instant) -> bool {
         self.stop_ingress();
-        if let Some(notify) = self.take_shutdown_notification() {
-            // 通知器的同步回调可能阻塞。任务持有凭证，等待取消也不能提前声明通知已结束。
-            tokio::task::spawn_blocking(notify);
-        }
+        self.request_notifier_shutdown(Some(Handle::current()));
         self.tasks.close();
+        // 计时器和任务可能在同一次轮询中就绪。超时后不能开启新的查询阶段或确认本次排空。
         if tokio::time::timeout_at(end, self.tasks.wait())
             .await
             .is_err()
+            || Instant::now() >= end
         {
             return false;
         }
+        // 运行时可能在阻塞任务开始前退出。缺少通知结果时不能提前查询目录，允许后续等待重新提交。
+        let Some(&notified) = self.notifier_shutdown_result.get() else {
+            return false;
+        };
         // 通知器可在停机通知中登记最后一批任务；之后再查询目录，并让查询受同一预算约束。
         let lookup = self.notifier_tracker.get_or_init(|| {
             let notifier = ExtensionGuard::new(Arc::clone(&self.notifier));
@@ -490,13 +607,17 @@ impl Cluster {
         let Ok(Ok(tracker)) = tokio::time::timeout_at(end, lookup.clone()).await else {
             return false;
         };
+        // 共享查询的迟到结果可供新预算续等，本次等待仍受原截止点约束。
+        if Instant::now() >= end {
+            return false;
+        }
         if let Some(tracker) = tracker {
             tracker.close();
             if tokio::time::timeout_at(end, tracker.wait()).await.is_err() {
                 return false;
             }
         }
-        self.notifier_shutdown_ok.load(Ordering::Acquire)
+        notified && Instant::now() < end
     }
 
     /// 业务作用：向跨节点通道提交未限制节点的广播，由各接收端按本地会话过滤。
@@ -691,8 +812,13 @@ impl Cluster {
     /// 参数说明：
     /// - `interval`: 周期全量广播与过期目录清理间隔，限制在 1 毫秒至 365 天。
     ///
-    /// 返回：登记一个后台任务，首轮等待一个周期；无重复启动门禁，调用方须避免多次启动，shutdown 请求其退出。
+    /// 返回：停机后不再登记任务。运行中每次调用登记一个后台任务，首轮等待一个周期，调用方须避免重复启动。
     pub fn start_presence(self: &Arc<Self>, interval: Duration) {
+        // tracker 关闭后仍允许 spawn，先持有移交凭证再复验封口，覆盖检查到任务登记之间的窗口。
+        let _admission = self.tasks.token();
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let interval = bounded_period(interval);
         let me = Arc::clone(self);
         let cancel = self.cancel.clone();

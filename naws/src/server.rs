@@ -1196,24 +1196,25 @@ impl RunningServer {
     /// 参数说明：
     /// - `deadline`: 本次关闭的总时间预算,server 与 cluster 后台任务共同使用。
     ///
-    /// 返回：停机通知和受跟踪任务均结束时为 true，超时或通知器展开为 false。
+    /// 返回：在截止点前确认停机通知和受跟踪任务均结束时为 true，超时或通知器展开为 false。
     /// 预算最多 365 天。超时后可再次等待同一次关闭，阻塞通知仍可继续，已排队消息的送达由各传输协议决定。
     #[must_use = "返回是否在 deadline 内排空,应检查"]
     pub async fn shutdown_graceful(&self, deadline: Duration) -> bool {
-        // 单一绝对截止点:server 任务与集群任务**共用**同一预算,而非各给一份完整 deadline,
-        // 故 shutdown_graceful 真正在 deadline 内返回,不会累加成数倍。
-        // API 返回 bool 而非 Result；极端调用值收敛到 builder 同款上限，避免 deadline 加法 panic。
+        // 封口前就固定本地任务与集群共用的截止时间，限制最长时长以避免加法溢出。
         let end = Instant::now() + deadline.min(MAX_SERVER_RUNTIME_DURATION);
         self.stop_admission();
         // tracker.close 标记可结束等待，不禁止 spawn；取消信号负责让任务生产者停止创建工作。
         self.shared.tasks.close();
         let local = tokio::time::timeout_at(end, self.shared.tasks.wait());
         // 同步通知可能耗尽集群预算，本地连接排空仍独立进行并使用同一截止时间。
-        if let Some(cluster) = &self.shared.cluster {
+        let drained = if let Some(cluster) = &self.shared.cluster {
             let (local, cluster) = tokio::join!(local, cluster.shutdown_join(end));
-            return local.is_ok() && cluster;
-        }
-        local.await.is_ok()
+            local.is_ok() && cluster
+        } else {
+            local.await.is_ok()
+        };
+        // 调度恢复时本地排空与计时器可能同时就绪，只有在原截止点前观察到全部结果才能确认成功。
+        drained && Instant::now() < end
     }
 
     /// 业务作用：当前活跃连接数。
@@ -2447,6 +2448,7 @@ enum AuthAdmissionError {
 /// - `shared`：提供服务停机门、会话注册表和端点目录。
 /// - `uid`：认证器返回并已校验非空白的用户标识。
 /// - `success_frame`：当前协议已编码的认证成功帧。
+///
 /// 返回：注册、代次复验和成功帧入队后发布认证状态，在锁外执行建连回调。
 /// 封口后的认证不登记会话；已接纳的回调可以收尾，若连接期间下线则按会话阶段补发断连回调。
 fn publish_authenticated_session(
@@ -2719,6 +2721,7 @@ async fn handle_event(frame: Frame, session: &Arc<Session>, shared: &Arc<Shared>
 /// - `bound`：认证时固定的端点快照与注册代次。
 /// - `session`：产生当前入站消息的会话。
 /// - `shared`：提供停机信号和当前端点注册代次。
+///
 /// 返回：宿主未取消、会话未关闭且绑定代次有效时为 true；查询结束时释放注册表的读取保护。
 fn inbound_session_is_live(bound: &BoundEndpoint, session: &Session, shared: &Shared) -> bool {
     !shared.cancel.is_cancelled()

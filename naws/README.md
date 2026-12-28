@@ -165,7 +165,17 @@ let server = nasa::ws::Server::builder()
 
 接收端的本地投递回调发生 panic 时，集群记录该次异常并继续接收后续消息。当前消息已经产生的本地副作用可能保留，集群不会重投该消息。
 
-`RunningServer::shutdown_graceful` 与 `Cluster::shutdown_join` 在同一截止时间内等待同步通知和后台任务。通知器的同步扩展在阻塞任务中执行。返回 `false` 表示未确认排空或通知失败，已经开始的同步通知可继续执行。再次等待会沿用同一次停机通知的结果。
+调用 `Cluster::shutdown` 或 `Cluster::shutdown_join` 后，该实例永久停止接收消息和启动新任务。
+再次调用 `start` 或 `start_with_timeout` 会返回 `StartError::NotReady`，不会调用 `Notifier::start`。
+`start_presence` 也不会再创建周期任务。重新上线时请创建新的集群实例并分配递增的 `Incarnation`。
+
+自定义通知器应让 `start` 和就绪 future 的每次轮询尽快返回。停机时若其中一步正在执行，集群会等该步返回后再发出唯一一次停机通知，使这一步登记的传输任务也能收到通知。
+就绪 future 返回 `Pending` 后无需等它就绪即可停机。后台任务应登记到 `Notifier::task_tracker` 提供的目录中，集群只能确认受跟踪任务已经退出。
+
+`RunningServer::shutdown_graceful` 与 `Cluster::shutdown_join` 共用一个绝对截止时间。优雅停机在阻塞任务中调用通知器的同步扩展。
+只有在截止时间前确认通知成功、任务目录查询完成且所有受跟踪任务已退出，才返回 `true`。
+即使恢复调度时结果已经可读，超过截止时间的等待仍返回 `false`。可用新预算再次等待，已开始的同步操作会继续执行。
+如果原运行时在通知执行前就退出，新的等待者可以接手尚未执行的通知。已调用过的通知和任务目录查询不会重复执行，包括扩展发生 panic 的情况。
 
 路由与 fencing 的两条硬语义:
 
