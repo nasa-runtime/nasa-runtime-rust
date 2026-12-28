@@ -36,8 +36,8 @@ use crate::extension::{
 };
 use crate::sender::Sender;
 use crate::session::{
-    BackpressurePolicy, HandlerReservation, Outbox, OutboxReceiver, Protocol, Session,
-    SessionHandle, SessionRegistry, Transport,
+    BackpressurePolicy, BoundEndpoint, HandlerReservation, Outbox, OutboxReceiver, Protocol,
+    Session, SessionHandle, SessionRegistry, Transport,
 };
 use crate::wire::{encode_frame, frame_type, pong, wire_mode, Frame, FrameCodec};
 
@@ -2255,7 +2255,6 @@ async fn handle_sio_text(
                 let _ = session.send_control(Bytes::from(sio::sio_disconnect()));
                 return false;
             }
-            let endpoint = bound.endpoint.clone();
             if has_routing(&msg) {
                 match (shared.policy)(&PolicyContext::new(session), &msg) {
                     RouteDecision::Deny => return true,
@@ -2265,7 +2264,7 @@ async fn handle_sio_text(
                     }
                 }
             }
-            dispatch_handlers(&endpoint, &msg, session, shared);
+            dispatch_handlers(bound, &msg, session, shared);
             // 空 ACK 只确认记录经过接收分派，不等待异步 handler，也不能代表过载时已受理事件。
             if let Some(id) = ack_id {
                 let _ = session.send_control(Bytes::from(sio::sio_ack(
@@ -2691,8 +2690,6 @@ async fn handle_event(frame: Frame, session: &Arc<Session>, shared: &Arc<Shared>
         );
         return false;
     }
-    let endpoint = bound.endpoint.clone();
-
     if has_routing(&msg) {
         // policy 是用户闭包,panic 隔离;panic 时按最安全的 Deny 处理。
         let decision =
@@ -2706,7 +2703,7 @@ async fn handle_event(frame: Frame, session: &Arc<Session>, shared: &Arc<Shared>
             }
         }
     }
-    dispatch_handlers(&endpoint, &msg, session, shared);
+    dispatch_handlers(bound, &msg, session, shared);
     true
 }
 
@@ -2732,16 +2729,16 @@ impl HandlerTask {
 /// 业务作用：分发业务处理器任务；用于按并发策略执行事件回调。
 ///
 /// 参数说明：
-/// - `endpoint`: 会话认证时绑定并已复验代次的端点快照。
+/// - `bound`: 会话认证时绑定的端点快照及代次。
 /// - `msg`: 含事件名与正文的消息；正文复制一次后由命中回调共享。
 /// - `session`: 提供受控 SessionHandle 与连接级异步处理名额的会话。
-/// - `shared`: 提供全局异步许可、任务 tracker 和服务关闭信号。
+/// - `shared`: 提供端点注册表、全局异步许可、任务 tracker 和服务关闭信号。
 ///
-/// 返回：忽略空名、同条消息重复名与未知事件。同步处理器或异步工厂展开时跳过当前事件，继续分派后续事件。
-/// 每个事件单独检查停机信号。异步工厂只在取得两层许可后调用，容量不足则跳过。
+/// 返回：忽略空名、同条消息重复名与未知事件。处理器或异步工厂展开时跳过当前事件。
+/// 每次接纳前复验宿主、会话和端点代次，失效后停止分派当前帧。异步工厂只在取得两层许可后调用。
 /// 不等待异步业务结果，不保证各事件或同 UID 串行；异步任务观察服务取消，普通会话断开不单独取消已登记任务。
 fn dispatch_handlers(
-    endpoint: &Endpoint,
+    bound: &BoundEndpoint,
     msg: &Message,
     session: &Arc<Session>,
     shared: &Arc<Shared>,
@@ -2752,14 +2749,17 @@ fn dispatch_handlers(
     let payload = Bytes::from(msg.payload.clone().unwrap_or_default());
     let mut seen = std::collections::HashSet::new();
     for ev in events.iter().flatten() {
-        // 同一帧的上一个同步回调或异步工厂也可以请求停机。
-        if shared.cancel.is_cancelled() {
+        // 同帧前一个回调可以停机、关闭会话或替换端点。逐次复验后才准入，注册表的读取保护不进入业务代码。
+        if shared.cancel.is_cancelled()
+            || session.is_closed()
+            || shared.endpoints.current_generation(bound.endpoint.path()) != Some(bound.generation)
+        {
             break;
         }
         if ev.is_empty() || !seen.insert(ev.as_str()) {
             continue;
         }
-        let Some(handler) = endpoint.event(ev) else {
+        let Some(handler) = bound.endpoint.event(ev) else {
             continue;
         };
         match handler {

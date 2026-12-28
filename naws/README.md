@@ -107,6 +107,8 @@ tracing::info!(queued = report.queued, dropped = report.dropped, closed = report
 
 ## Endpoint 生命周期
 
+会话在认证时绑定端点快照。每次接纳入站事件回调前，服务端检查宿主仍在运行、会话仍开放且绑定代次仍有效。即使同一帧的前一个回调注销或替换了端点，旧会话也不会启动后续回调。端点下线时已经接纳的异步处理器可继续执行，宿主停机时仍遵循服务的取消规则。
+
 ```rust
 let endpoint = nasa::ws::Endpoint::builder("/trade")
     .on_connect(|session| {
@@ -154,6 +156,10 @@ let server = nasa::ws::Server::builder()
 ```
 
 `build()` 会校验:配了 `cluster` 必须同时给 `cluster_incarnation`,`node_id` 不能为空。
+
+通知器的启动调用或就绪轮询发生 panic 时，服务按启动失败处理。默认 `FailFast` 会返回监听错误，启用 `cluster_degraded(true)` 时，服务以降级状态启动。
+
+`Sender::send` 与 `Sender::relay` 的报告反映已经完成的本地扇出。跨节点发布回调发生 panic 时，通知器通道增加 `publish_dropped`，独立数据通道增加 `data_rejected`。两者均保留本地报告，框架不会自动重发。通过 `RunningServer::cluster_stats` 可读取计数。
 
 路由与 fencing 的两条硬语义:
 

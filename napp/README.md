@@ -769,6 +769,8 @@ redis:
 
 上例中 `match` 的执行容量为 17，Handler 并发上限继承根值 8。若另有定义引用 `primary`，它的执行容量为 96。逐源 `namespace` 优先于根 `redis.job.namespace`，根值为空时使用对应 Redis 客户端的命名空间。并发上限必须为正且不大于该来源的执行容量。
 
+`redis.job.sources.<qualifier>` 使用 Redis 来源的正式名称。扁平 `redis` 对应 `redis.job.sources.primary`；`default` 是查询兼容名，填入 `sources` 会导致启动校验失败。
+
 `redis.job` 根字段是所有被引用 source 的默认值，`sources.<qualifier>` 只是稀疏覆盖；没有覆盖块的已托管
 source 仍可被任务使用。定义引用未知 source 或 `enabled: false` 的覆盖时启动失败，不会回退到
 `primary`。准备在任一来源失败时，本次计划不会启动后台任务，已提交到其他来源的布局和定义仍然保留。先核实失败来源，再按原身份重新准备。

@@ -9,8 +9,10 @@
 // ============================================================================
 
 use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -59,7 +61,7 @@ pub type OnMessage = Arc<dyn Fn(Bytes) + Send + Sync>;
 /// transport 无法满足启动条件或拒绝重复启动的原因。
 #[derive(Debug, Clone)]
 pub enum StartError {
-    /// 在期限内未就绪(连不上 / 认证失败 / 取消)。
+    /// 通知器启动失败或在期限内未就绪。
     NotReady(String),
     /// 同一 notifier 重复 start。
     AlreadyStarted,
@@ -182,7 +184,7 @@ pub struct ClusterStats {
     pub alive_count: usize,
     /// 过期但为 fencing 保留 incarnation 的 tombstone 数;**部署须监控其增长**。
     pub tombstone_count: usize,
-    /// 数据事件 publish 被 transport 拒(Full/Closed)的累计数。
+    /// 通知器数据发布返回 Full、Closed 或发生展开的累计数。
     pub publish_dropped: u64,
     /// presence 发布被拒或通知器展开的累计数，遗漏由周期 FULL 校正。
     pub presence_dropped: u64,
@@ -190,7 +192,7 @@ pub struct ClusterStats {
     pub data_full: u64,
     /// data plane 因 producer 已关闭被拒的累计数。
     pub data_closed: u64,
-    /// data plane 因本地路由或 payload 非法被拒的累计数。
+    /// 独立数据发布被拒绝或发布器发生展开的累计数。
     pub data_rejected: u64,
 }
 
@@ -342,7 +344,7 @@ impl Cluster {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：传播 transport 的启动结果，超时返回 NotReady；失败不自动关闭 transport，也不恢复启动前的历史消息。
+    /// 返回：传播 transport 的启动结果，超时或通知器启动展开时返回 NotReady；调用方负责关闭失败的 transport。
     pub async fn start(self: &Arc<Self>) -> Result<(), StartError> {
         self.start_with_timeout(Duration::from_secs(5)).await
     }
@@ -353,7 +355,8 @@ impl Cluster {
     ///
     /// - `ready_timeout`: 等待 notifier 就绪 future 的时长，上限为 365 天；零值保留，不为各启动阶段重置。
     ///
-    /// 返回：notifier 就绪或启动失败结果；等待超时返回 NotReady，丢弃 future 不等于停止已创建的 transport 任务。
+    /// 返回：notifier 就绪或启动失败结果；启动调用、就绪轮询发生展开或等待超时时，返回 NotReady 供宿主应用启动策略。
+    /// 丢弃 future 不等于停止已经创建的 transport 任务。
     /// 接收回调不延长集群生命周期，宿主须持有集群直到停机。已进入分发的调用持有集群直到返回。
     pub async fn start_with_timeout(
         self: &Arc<Self>,
@@ -362,16 +365,27 @@ impl Cluster {
         let ready_timeout = ready_timeout.min(MAX_CLUSTER_RUNTIME_DURATION);
         // 通知器可在启动失败或停机后仍保存回调。只在实际接收时持有集群，避免互相强引用。
         let receiver = Arc::downgrade(self);
-        let mut ready = ExtensionGuard::new(self.notifier.start(Arc::new(move |bytes| {
+        let on_message = Arc::new(move |bytes| {
             let Some(cluster) = receiver.upgrade() else {
                 return;
             };
             if !cluster.shutdown.load(Ordering::Acquire) {
                 cluster.on_received(bytes);
             }
-        })));
+        });
+        // 启动调用和轮询都可能执行扩展代码，失败仍交给宿主决定关闭或降级。
+        let ready = catch_extension_panic(|| self.notifier.start(on_message))
+            .map_err(|()| StartError::NotReady("notifier start panicked".into()))?;
+        let mut ready = ExtensionGuard::new(ready);
         // timeout 只借用 future。正常返回、超时和外层取消都由守卫隔离析构，保留启动结果。
-        match tokio::time::timeout(ready_timeout, ready.as_mut()).await {
+        let readiness = poll_fn(|cx| {
+            catch_extension_panic(|| ready.as_mut().poll(cx)).unwrap_or_else(|()| {
+                Poll::Ready(Err(StartError::NotReady(
+                    "notifier readiness poll panicked".into(),
+                )))
+            })
+        });
+        match tokio::time::timeout(ready_timeout, readiness).await {
             Ok(r) => r,
             Err(_) => Err(StartError::NotReady(format!(
                 "notifier not ready within {}ms",
@@ -463,7 +477,8 @@ impl Cluster {
     /// - `mode`: 内层信封编码或 data publisher 的下行编码元数据。
     /// - `target_nodes`: None 表示广播，Some 保留显式节点范围。
     ///
-    /// 返回：记录所选通道的拒绝计数；编码失败只记录日志，不重试、不回退到另一通道，也不检查 Cluster 的关闭标志。
+    /// 返回：记录所选通道的拒绝计数，隔离发布回调的展开以保留本地发送结果。编码失败只记录日志。
+    /// 集群发布不重试、不回退到另一通道，也不检查 Cluster 的关闭标志。
     fn publish_inner(&self, msg: &Message, mode: Mode, target_nodes: Option<Vec<Option<String>>>) {
         if let Some(publisher) = self.data_publisher.get() {
             // 来源代次必须可解析，缺少有效围栏时不得将业务消息交给独立数据通道。
@@ -478,25 +493,34 @@ impl Cluster {
                     .filter_map(Option::as_deref)
                     .collect::<Vec<_>>()
             });
-            let outcome = publisher.publish(
-                ClusterSourceRef {
-                    node: &self.local_node,
-                    incarnation,
-                },
-                msg,
-                mode,
-                targets.as_deref(),
-            );
+            // 调用方已完成本地扇出；扩展展开时保留本地结果，远端副作用未知，所以不重发。
+            let outcome = catch_extension_panic(|| {
+                publisher.publish(
+                    ClusterSourceRef {
+                        node: &self.local_node,
+                        incarnation,
+                    },
+                    msg,
+                    mode,
+                    targets.as_deref(),
+                )
+            });
             match outcome {
-                DataPublishOutcome::Queued => {}
-                DataPublishOutcome::Full => {
+                Ok(DataPublishOutcome::Queued) => {}
+                Ok(DataPublishOutcome::Full) => {
                     self.data_full.fetch_add(1, Ordering::Relaxed);
                 }
-                DataPublishOutcome::Closed => {
+                Ok(DataPublishOutcome::Closed) => {
                     self.data_closed.fetch_add(1, Ordering::Relaxed);
                 }
-                DataPublishOutcome::Rejected => {
-                    self.data_rejected.fetch_add(1, Ordering::Relaxed);
+                Ok(DataPublishOutcome::Rejected) | Err(()) => {
+                    let n = self
+                        .data_rejected
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_add(1);
+                    if outcome.is_err() && n.is_power_of_two() {
+                        tracing::warn!("cluster data publisher panicked, rejected total {n}");
+                    }
                 }
             }
             return;
@@ -518,11 +542,19 @@ impl Cluster {
             source_incarnation: Some(self.incarnation.clone()), // 数据事件也带,接收端统一围栏
         };
         let bytes = ev.encode(Mode::BitpackTlv).expect("ClusterEvent encode");
-        if self.notifier.publish(Bytes::from(bytes)) != PublishOutcome::Queued {
-            // 限频 warn(1,2,4,8,...):Redis 故障期持续丢弃不刷日志。
-            let n = self.publish_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        // 通知器失败只计入集群发布结果，本地扇出的报告仍由调用方返回。
+        let outcome = catch_extension_panic(|| self.notifier.publish(Bytes::from(bytes)));
+        if outcome != Ok(PublishOutcome::Queued) {
+            // 按丢弃次数限频，持续故障时避免每条消息都写诊断。
+            let n = self
+                .publish_dropped
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
             if n.is_power_of_two() {
-                tracing::warn!("cluster data publish dropped (transport full/closed), total {n}");
+                tracing::warn!(
+                    notifier_panicked = outcome.is_err(),
+                    "cluster data publish dropped, total {n}"
+                );
             }
         }
     }
