@@ -49,10 +49,12 @@ impl Endpoint {
     /// 返回：事件表为空、没有生命周期回调的端点构造器；路径合法性在注册或替换时检查。
     pub fn builder(path: impl Into<String>) -> EndpointBuilder {
         EndpointBuilder {
-            path: path.into(),
-            events: HashMap::new(),
-            on_connect: None,
-            on_disconnect: None,
+            endpoint: Some(Endpoint {
+                path: path.into(),
+                events: HashMap::new(),
+                on_connect: None,
+                on_disconnect: None,
+            }),
         }
     }
 
@@ -105,17 +107,35 @@ impl Endpoint {
 
 /// 保存端点构造参数；用于注册路径、事件和生命周期回调。
 pub struct EndpointBuilder {
-    /// 等待注册时校验的端点路径。
-    path: String,
-    /// 尚在构造阶段登记的事件表，空名与重复名禁止插入。
-    events: HashMap<String, EventHandler>,
-    /// 构造阶段选择的建连回调，重复设置时覆盖。
-    on_connect: Option<LifecycleHandler>,
-    /// 构造阶段选择的断连回调，冻结后与定义一起绑定会话。
-    on_disconnect: Option<LifecycleHandler>,
+    /// 持有已通过校验的回调，只有 build 成功移交时才取走。
+    endpoint: Option<Endpoint>,
+}
+
+impl Drop for EndpointBuilder {
+    fn drop(&mut self) {
+        // 按值配置中途展开时，先前登记的回调也可能是业务对象的最后一个持有者。
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.release_unpublished();
+        }
+    }
+}
+
+/// 事件名转换和校验期间，候选回调尚未交给端点。
+struct PendingEvent(Option<EventHandler>);
+
+impl Drop for PendingEvent {
+    fn drop(&mut self) {
+        if let Some(handler) = self.0.take() {
+            release_unpublished_extension(handler);
+        }
+    }
 }
 
 impl EndpointBuilder {
+    fn draft(&mut self) -> &mut Endpoint {
+        self.endpoint.as_mut().expect("builder owns endpoint")
+    }
+
     /// 业务作用：为端点设置同步建连回调，供认证流程完成后的业务初始化使用。
     ///
     /// 参数说明：
@@ -126,7 +146,9 @@ impl EndpointBuilder {
     where
         F: Fn(SessionHandle) + Send + Sync + 'static,
     {
-        self.on_connect = Some(Arc::new(f));
+        if let Some(previous) = self.draft().on_connect.replace(Arc::new(f)) {
+            release_unpublished_extension(previous);
+        }
         self
     }
 
@@ -140,7 +162,9 @@ impl EndpointBuilder {
     where
         F: Fn(SessionHandle) + Send + Sync + 'static,
     {
-        self.on_disconnect = Some(Arc::new(f));
+        if let Some(previous) = self.draft().on_disconnect.replace(Arc::new(f)) {
+            release_unpublished_extension(previous);
+        }
         self
     }
 
@@ -156,7 +180,7 @@ impl EndpointBuilder {
     where
         F: Fn(SessionHandle, Bytes) + Send + Sync + 'static,
     {
-        self.put_event(event.into(), EventHandler::Inline(Arc::new(f)));
+        self.put_event(event, EventHandler::Inline(Arc::new(f)));
         self
     }
 
@@ -175,7 +199,7 @@ impl EndpointBuilder {
     {
         let wrapped: Arc<dyn Fn(SessionHandle, Bytes) -> BoxFut + Send + Sync> =
             Arc::new(move |s, p| Box::pin(f(s, p)) as BoxFut);
-        self.put_event(event.into(), EventHandler::Async(wrapped));
+        self.put_event(event, EventHandler::Async(wrapped));
         self
     }
 
@@ -187,18 +211,24 @@ impl EndpointBuilder {
     ///
     /// 返回：名称非空且未注册时插入处理器；否则在插入前 panic，保持原映射。
     /// 不裁剪名称或校验业务权限，空白名称不会因本检查被拒绝。
-    fn put_event(&mut self, event: String, handler: EventHandler) {
+    fn put_event(&mut self, event: impl Into<String>, handler: EventHandler) {
+        // Into<String> 也可能执行用户代码。先接管候选值，校验成功后再移交给事件表。
+        let mut pending = PendingEvent(Some(handler));
+        let event = event.into();
+        let endpoint = self.draft();
         assert!(
             !event.is_empty(),
             "event name must not be empty (endpoint {})",
-            self.path
+            endpoint.path
         );
         assert!(
-            !self.events.contains_key(&event),
+            !endpoint.events.contains_key(&event),
             "duplicate event handler '{event}' on endpoint {}",
-            self.path
+            endpoint.path
         );
-        self.events.insert(event, handler);
+        endpoint
+            .events
+            .insert(event, pending.0.take().expect("pending event handler"));
     }
 
     /// 业务作用：冻结路径、事件表和生命周期回调，生成供注册表持有的端点定义。
@@ -206,13 +236,8 @@ impl EndpointBuilder {
     /// 参数说明: 无。
     ///
     /// 返回：不可变端点快照；不校验路径、不注册路由、不建立监听器或执行业务回调。
-    pub fn build(self) -> Endpoint {
-        Endpoint {
-            path: self.path,
-            events: self.events,
-            on_connect: self.on_connect,
-            on_disconnect: self.on_disconnect,
-        }
+    pub fn build(mut self) -> Endpoint {
+        self.endpoint.take().expect("builder owns endpoint")
     }
 }
 
