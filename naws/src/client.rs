@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use naws_proto::{AuthRequest, AuthResponse, Message, Mode, WireCodec};
 
-use crate::extension::catch_extension_panic;
+use crate::extension::{catch_extension_panic, ExtensionGuard};
 use crate::wire::{encode_frame, frame_type, ping, wire_mode, FrameCodec};
 
 /// 客户端 builder 保持非 fallible；所有进入 Tokio timer 的外部时长在 build 时收敛到该上限。
@@ -430,11 +430,13 @@ impl Client {
     where
         F: Fn(Message) + Send + Sync + 'static,
     {
-        self.inner
-            .handlers
-            .lock()
-            .unwrap()
-            .insert(event.into(), Arc::new(f));
+        // 名称转换也能执行用户代码。守卫随回调共享，派发副本最后释放时仍隔离析构。
+        let callback = ExtensionGuard::new(f);
+        let event = event.into();
+        let next: EventCallback = Arc::new(move |message| callback(message));
+        let previous = self.inner.handlers.lock().unwrap().insert(event, next);
+        // 先发布新回调并解除登记锁，旧回调的捕获值析构时可以重入登记。
+        drop(previous);
     }
 
     /// 业务作用：让永久关闭的受管客户端交还事件登记，保留客户端观测与已在执行的回调。
@@ -458,7 +460,10 @@ impl Client {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        *self.inner.on_disconnect.lock().unwrap() = Some(Arc::new(f));
+        let callback = ExtensionGuard::new(f);
+        let next: DisconnectCallback = Arc::new(move || callback());
+        let previous = self.inner.on_disconnect.lock().unwrap().replace(next);
+        drop(previous);
     }
 
     /* ============================== 发送 ============================== */

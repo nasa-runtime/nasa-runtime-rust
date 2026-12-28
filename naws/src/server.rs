@@ -2737,7 +2737,8 @@ async fn handle_event(frame: Frame, session: &Arc<Session>, shared: &Arc<Shared>
 /// - `session`: 提供受控 SessionHandle 与连接级异步处理名额的会话。
 /// - `shared`: 提供全局异步许可、任务 tracker 和服务关闭信号。
 ///
-/// 返回：忽略空名、同条消息重复名与未知事件；inline 同步执行并隔离 panic，async 取得两层许可后登记任务，容量不足则跳过。
+/// 返回：忽略空名、同条消息重复名与未知事件。同步处理器或异步工厂展开时跳过当前事件，继续分派后续事件。
+/// 异步工厂只在取得两层许可后调用，容量不足则跳过。
 /// 不等待异步业务结果，不保证各事件或同 UID 串行；异步任务观察服务取消，普通会话断开不单独取消已登记任务。
 fn dispatch_handlers(
     endpoint: &Endpoint,
@@ -2782,7 +2783,13 @@ fn dispatch_handlers(
                 };
                 match shared.handler_sem.clone().try_acquire_owned() {
                     Ok(permit) => {
-                        let fut = f(SessionHandle::new(session.clone()), payload.clone());
+                        // 工厂先在读循环中同步执行。失败时不登记任务，继续前归还两层许可。
+                        let Ok(fut) = catch_extension_panic(|| {
+                            f(SessionHandle::new(session.clone()), payload.clone())
+                        }) else {
+                            tracing::error!("async handler factory panicked, isolated");
+                            continue;
+                        };
                         let cancel = shared.cancel.clone();
                         shared.tasks.spawn(async move {
                             let _permit = permit; // 全局许可:持有到 handler 结束
