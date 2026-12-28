@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use naws_proto::{AuthRequest, AuthResponse, Message, Mode, WireCodec};
 
+use crate::extension::catch_extension_panic;
 use crate::wire::{encode_frame, frame_type, ping, wire_mode, FrameCodec};
 
 /// 客户端 builder 保持非 fallible；所有进入 Tokio timer 的外部时长在 build 时收敛到该上限。
@@ -1179,7 +1180,7 @@ fn on_disconnect_cleanup(inner: &Arc<Inner>) {
     let cb = inner.on_disconnect.lock().unwrap().clone();
     if let Some(cb) = cb {
         // 断连回调的异常不能越过连接 owner，使子任务失去等待责任。
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb())).is_err() {
+        if catch_extension_panic(|| cb()).is_err() {
             inner.record_failure(ClientFailure::Callback);
             inner.callback_failures.fetch_add(1, Ordering::AcqRel);
             tracing::error!("client on_disconnect callback panicked, isolated");
@@ -1210,7 +1211,7 @@ fn dispatch(inner: &Arc<Inner>, msg: Message) {
     for cb in cbs {
         // 回调 panic 隔离:不让用户回调 panic 掀掉 supervisor、跳过断线清理。
         let m = msg.clone();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(m))).is_err() {
+        if catch_extension_panic(|| cb(m)).is_err() {
             inner.record_failure(ClientFailure::Callback);
             inner.callback_failures.fetch_add(1, Ordering::AcqRel);
             tracing::error!("client event callback panicked, isolated");

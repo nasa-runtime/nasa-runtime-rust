@@ -31,7 +31,9 @@ use crate::auth::{
 use crate::bridge::{default_bridge, PayloadBridge};
 use crate::cluster::{Cluster, ClusterDataPublisher, Incarnation, Notifier, DEFAULT_NODE_TTL};
 use crate::endpoint::{Endpoint, EndpointRegistry, EventHandler};
-use crate::extension::{release_extension, replace_unpublished_extension, ExtensionGuard};
+use crate::extension::{
+    catch_extension_panic, release_extension, replace_unpublished_extension, ExtensionGuard,
+};
 use crate::sender::Sender;
 use crate::session::{
     BackpressurePolicy, Outbox, OutboxReceiver, Protocol, Session, SessionHandle, SessionRegistry,
@@ -144,7 +146,7 @@ impl Drop for UnauthGuard {
 ///
 /// 返回：回调正常完成或 unwind 被记录后结束；不回滚回调已产生的副作用，不能捕获进程 abort。
 fn isolate<F: FnOnce()>(what: &str, f: F) {
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+    if catch_extension_panic(f).is_err() {
         tracing::error!("user callback panicked, isolated: {what}");
     }
 }
@@ -2712,10 +2714,9 @@ async fn handle_event(frame: Frame, session: &Arc<Session>, shared: &Arc<Shared>
 
     if has_routing(&msg) {
         // policy 是用户闭包,panic 隔离;panic 时按最安全的 Deny 处理。
-        let decision = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            (shared.policy)(&PolicyContext::new(session), &msg)
-        }))
-        .unwrap_or(RouteDecision::Deny);
+        let decision =
+            catch_extension_panic(|| (shared.policy)(&PolicyContext::new(session), &msg))
+                .unwrap_or(RouteDecision::Deny);
         match decision {
             RouteDecision::Deny => return true,
             RouteDecision::HandleOnly => {}

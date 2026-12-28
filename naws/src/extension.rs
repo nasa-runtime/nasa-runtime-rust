@@ -1,3 +1,5 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 /// 每个扩展独立持有和释放，避免一个析构展开时再触发另一个扩展的 panic。
 /// 构造器可显式移交所有权，集群则持有守卫直到最后一份共享引用释放。
 pub(crate) struct ExtensionGuard<T>(Option<T>);
@@ -36,6 +38,20 @@ pub(crate) fn replace_unpublished_extension<T>(slot: &mut Option<T>, next: T) {
     }
 }
 
+/// 隔离同步回调或析构的展开。调用方只接收失败标记，按原有规则记录和处理失败。
+pub(crate) fn catch_extension_panic<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+        // panic_any 的载荷也能执行用户析构，不能让它在调用方检查结果时展开。
+        if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            // 普通文本可安全释放。遇到自定义的二次载荷时停止递归，避免再次执行用户析构。
+            if !nested.is::<&'static str>() && !nested.is::<String>() {
+                std::mem::forget(nested);
+            }
+            tracing::error!("WebSocket panic payload panicked during release");
+        }
+    })
+}
+
 /// 业务作用：隔离单个扩展的析构，不让它替换服务拒绝原因或中断其它扩展清理。
 ///
 /// 参数说明：
@@ -43,13 +59,7 @@ pub(crate) fn replace_unpublished_extension<T>(slot: &mut Option<T>, next: T) {
 ///
 /// 返回：正常释放时无副作用；析构展开时记录固定告警，不公开业务异常内容。
 pub(crate) fn release_extension<T>(extension: T) {
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(extension)))
-    {
-        if let Err(payload) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-        {
-            std::mem::forget(payload);
-        }
+    if catch_extension_panic(|| drop(extension)).is_err() {
         tracing::error!("WebSocket extension panicked during release");
     }
 }
