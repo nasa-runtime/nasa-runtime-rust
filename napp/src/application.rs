@@ -4485,6 +4485,8 @@ impl Application {
         // 先等最后一次合法登记完成，再从各队列取出所有权；用户析构只能在登记锁和队列锁外执行。
         self.close_user_hook();
         let mut failures = Vec::new();
+        #[cfg(feature = "discovery-runtime")]
+        failures.extend(self.inner.discovery_runtime.take_release_failures());
         failures.extend(self.inner.initializers.release_pending());
         #[cfg(feature = "web")]
         {

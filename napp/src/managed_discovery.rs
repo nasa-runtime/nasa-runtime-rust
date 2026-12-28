@@ -244,6 +244,8 @@ struct Endpoints {
 
 #[derive(Default)]
 struct RegistrationReadiness {
+    /// 撤权时产生的次要错误，交给 Runner 的统一停机报告。
+    release_failures: Vec<ApplicationError>,
     stopped: bool,
     startup: Option<ReadinessContributor>,
     contributors: BTreeMap<String, ReadinessContributor>,
@@ -301,15 +303,11 @@ impl RuntimeState {
         })
     }
 
-    /// 业务作用：登记自定义入站端点，确保最终注册地址有本地资格来源。
+    /// 业务作用：一次性撤销注册权和就绪贡献，封存端点并收回两份资格目录。
     ///
-    /// 参数说明：
-    /// - `name`：最多 64 字节的唯一引用，仅含 ASCII 字母、数字、下划线或连字符，不能使用内置名称。
-    /// - `endpoint`：该入口的监听地址和非零端口，供注册计划解析；此处不绑定端口或验证地址可达性。
-    /// - `eligibility`：同一入口的本地接流资格，供后续注册监督判断是否可以发布实例。
+    /// 参数说明：无。
     ///
-    /// 返回：发现目录已安装且尚未封存、名称及端口符合约束时同步登记两项；否则不修改目录。
-    /// 登记成功不等于远端注册成功，也不会直接开放监听器。
+    /// 返回：不等待远端注销。资格在目录锁外逐项释放，次要错误由 Runner 统一收集。
     pub(crate) fn begin_stopping(&self) {
         {
             let mut gate = self
@@ -345,16 +343,55 @@ impl RuntimeState {
             endpoints.listeners.clear();
             std::mem::take(&mut endpoints.eligibility)
         };
-        drop(retired);
-        let retired = std::mem::take(
+        let probes = std::mem::take(
             &mut *self
                 .qualification
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        drop(retired);
+        // 同一资格可被多个注册引用。先移出两个目录，再逐项归还，最后一份引用才会运行用户析构。
+        let failures: Vec<_> = retired
+            .into_values()
+            .chain(probes.into_values())
+            .filter_map(|eligibility| {
+                crate::future::StartupCleanup::new(
+                    eligibility,
+                    ComponentId::Discovery,
+                    ApplicationPhase::Stopping,
+                    "releasing discovery eligibility",
+                )
+                .release()
+            })
+            .collect();
+        if !failures.is_empty() {
+            self.registration_readiness
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_failures
+                .extend(failures);
+        }
     }
 
+    /// 仅首次收集返回撤权时的释放错误，重复停机或 Runner 取消不会重复报告。
+    pub(crate) fn take_release_failures(&self) -> Vec<ApplicationError> {
+        std::mem::take(
+            &mut self
+                .registration_readiness
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_failures,
+        )
+    }
+
+    /// 业务作用：登记自定义入站端点，确保最终注册地址有本地资格来源。
+    ///
+    /// 参数说明：
+    /// - `name`：最多 64 字节的唯一引用，仅含 ASCII 字母、数字、下划线或连字符，不能使用内置名称。
+    /// - `endpoint`：该入口的监听地址和非零端口，供注册计划解析；此处不绑定端口或验证地址可达性。
+    /// - `eligibility`：同一入口的本地接流资格，供后续注册监督判断是否可以发布实例。
+    ///
+    /// 返回：发现目录已安装且尚未封存、名称及端口符合约束时同步登记两项；否则不修改目录。
+    /// 登记成功不等于远端注册成功，也不会直接开放监听器。
     pub(crate) fn endpoint(
         &self,
         application: &Application,
@@ -362,6 +399,13 @@ impl RuntimeState {
         endpoint: ListenerEndpoint,
         eligibility: Eligibility,
     ) -> ApplicationResult<()> {
+        // 守卫早于锁创建，登记被拒后先解锁再释放尚未移交的资格。
+        let mut pending = crate::future::StartupCleanup::new(
+            eligibility,
+            ComponentId::Discovery,
+            ApplicationPhase::UserHook,
+            "releasing rejected discovery eligibility",
+        );
         let mut endpoints = self
             .endpoints
             .lock()
@@ -384,7 +428,7 @@ impl RuntimeState {
             ));
         }
         endpoints.listeners.insert(name.into(), endpoint);
-        endpoints.eligibility.insert(name.into(), eligibility);
+        endpoints.eligibility.insert(name.into(), pending.take());
         Ok(())
     }
 

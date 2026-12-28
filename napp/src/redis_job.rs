@@ -373,7 +373,11 @@ fn protect_prepared_handler(handler: Arc<dyn JobHandler>) -> Arc<dyn JobHandler>
 enum PlanState {
     /// 尚未由 Prepare 取走；空槽允许首次登记，有值时拒绝覆盖。
     Open(Option<PendingRedisJobPlan>),
-    /// 计划已被取走或确认没有动态声明，后续失败也不重新开放。
+    /// Prepare 正在锁外校验来源与布局，后续失败也不重新开放。
+    Preparing,
+    /// 尚未启动，由 Runner 在撤销依赖之前收回，Ready 取走后改由运行时托管。
+    Prepared(Box<PreparedJobRuntime>),
+    /// Ready 或回滚已取走所有权。
     Taken,
 }
 
@@ -421,7 +425,7 @@ impl RedisJobRuntimeState {
                 ApplicationPhase::UserHook,
                 "RedisJob plan can be configured only once",
             )),
-            PlanState::Taken => Err(job_error(
+            PlanState::Preparing | PlanState::Prepared(_) | PlanState::Taken => Err(job_error(
                 ApplicationPhase::Prepare,
                 "RedisJob plan registration is closed",
             )),
@@ -434,44 +438,78 @@ impl RedisJobRuntimeState {
     ///
     /// 返回：存在动态计划时转移所有权；纯静态声明返回 `None`；重复取走时拒绝启动。
     fn take(&self) -> ApplicationResult<Option<RedisJobPlan>> {
-        match self.seal_and_take() {
-            PlanState::Open(plan) => Ok(plan
-                .and_then(|mut plan| plan.0.take())
-                .map(|plan| plan.__map_handlers(protect_prepared_handler))),
-            PlanState::Taken => Err(job_error(
+        let plan = {
+            let mut state = self
+                .plan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let PlanState::Open(plan) = &mut *state else {
+                return Err(job_error(
+                    ApplicationPhase::Prepare,
+                    "RedisJob plan was already consumed",
+                ));
+            };
+            let pending = plan.take();
+            *state = PlanState::Preparing;
+            pending
+        };
+        Ok(plan
+            .and_then(|mut plan| plan.0.take())
+            .map(|plan| plan.__map_handlers(protect_prepared_handler)))
+    }
+
+    /// Prepare 成功后立即把未启动的 Handler 交给已封口的计划槽，禁止覆盖或在清理后重新移交。
+    fn stage_prepared(&self, prepared: PreparedJobRuntime) -> ApplicationResult<()> {
+        let mut state = self
+            .plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(*state, PlanState::Preparing) {
+            return Err(job_error(
                 ApplicationPhase::Prepare,
-                "RedisJob plan was already consumed",
-            )),
+                "RedisJob plan is not being prepared",
+            ));
+        }
+        *state = PlanState::Prepared(Box::new(prepared));
+        Ok(())
+    }
+
+    /// 只在 Ready 即将启动任务时取得所有权。
+    fn take_prepared(&self) -> ApplicationResult<PreparedJobRuntime> {
+        let mut state = self
+            .plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::mem::replace(&mut *state, PlanState::Taken) {
+            PlanState::Prepared(prepared) => Ok(*prepared),
+            previous => {
+                *state = previous;
+                Err(job_error(
+                    ApplicationPhase::Ready,
+                    "RedisJob prepared runtime is missing",
+                ))
+            }
         }
     }
 
-    /// 业务作用：启动中止时归还尚未由 Prepare 取得的计划。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：逐项释放产生的次要错误，已移交时返回空列表。
+    /// 启动中止时在计划锁外逐项释放动态计划或已准备的运行时。Ready 已接管时无需处理。
     pub(crate) fn release_pending(&self) -> Vec<ApplicationError> {
-        // 在业务析构前永久关闭计划槽，并释放保护该槽的锁。
-        match self.seal_and_take() {
-            PlanState::Open(Some(mut plan)) => plan.release(),
-            PlanState::Open(None) | PlanState::Taken => Vec::new(),
-        }
-    }
-
-    /// 业务作用：原子封口并移出原状态，供 Prepare 和启动中止共用。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：封口前的状态，调用方在锁外取得或释放待登记计划。
-    fn seal_and_take(&self) -> PlanState {
-        // 取走与封口在同一锁内完成，Prepare 或回滚后均不能重新登记。
-        std::mem::replace(
+        let previous = std::mem::replace(
             &mut *self
                 .plan
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             PlanState::Taken,
-        )
+        );
+        match previous {
+            PlanState::Open(Some(mut plan)) => plan.release(),
+            PlanState::Prepared(prepared) => {
+                // 动态和静态 Handler 已各自持有独立的析构守卫。
+                drop(prepared);
+                Vec::new()
+            }
+            PlanState::Open(None) | PlanState::Preparing | PlanState::Taken => Vec::new(),
+        }
     }
 
     /// 业务作用：在后台运行时已交给停机栈后一次性发布无停机权的业务门面。
@@ -599,8 +637,6 @@ fn collect_plan(
 
 /// 受管 RedisJob 生命周期；Prepare 完成外部门禁，Ready 才启动后台任务。
 pub(crate) struct RedisJobComponent {
-    /// 通过来源绑定、布局和能力校验后待启动的运行时。
-    prepared: Option<PreparedJobRuntime>,
     /// 所有任务来源共同影响的关键就绪贡献。
     contributor: Option<ReadinessContributor>,
     /// Start 时冻结名称的逐来源关键贡献，未被任务使用的来源初始为 Ready。
@@ -617,7 +653,6 @@ impl RedisJobComponent {
     /// 返回：等待 Start/Prepare/Ready 三阶段推进的组件。
     pub(crate) fn new() -> Self {
         Self {
-            prepared: None,
             contributor: None,
             source_contributors: BTreeMap::new(),
             metric_queries: Arc::new(Mutex::new(Vec::new())),
@@ -770,8 +805,9 @@ impl ApplicationComponent for RedisJobComponent {
                         error,
                     )
                 })?;
-            self.prepared = Some(prepared);
-            Ok(())
+            application
+                .redis_job_runtime_state()
+                .stage_prepared(prepared)
         })
     }
 
@@ -785,18 +821,16 @@ impl ApplicationComponent for RedisJobComponent {
     /// 这些发布不是一个原子操作，组件成功也不代表 Application 的整体接流阶段已经完成。
     fn ready<'a>(&'a mut self, context: &'a mut ReadyContext<'_>) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            let prepared = self.prepared.take().ok_or_else(|| {
-                job_error(
-                    ApplicationPhase::Ready,
-                    "RedisJob prepared runtime is missing",
-                )
-            })?;
             let contributor = self.contributor.clone().ok_or_else(|| {
                 job_error(
                     ApplicationPhase::Ready,
                     "RedisJob readiness contributor is missing",
                 )
             })?;
+            let prepared = context
+                .application()
+                .redis_job_runtime_state()
+                .take_prepared()?;
             let lifecycle = Arc::new(tokio::sync::Mutex::new(RedisJobLifecycle::Starting(
                 tokio::spawn(prepared.start()),
             )));

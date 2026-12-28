@@ -562,11 +562,11 @@ pub struct ServerBuilder {
     /// 可选接管连接的应用协议任务工厂。
     protocol_handler: Option<ProtocolHandler>,
     /// 构建前可共享装配、构建后仍可动态变更的端点目录。
-    endpoints: Arc<EndpointRegistry>,
+    endpoints: Option<Arc<EndpointRegistry>>,
     /// 必须显式提供的内置协议认证器。
     authorize: Option<AuthorizeProvider>,
     /// 客户端投递目标的入站策略，默认拒绝自动转发。
-    policy: InboundPolicy,
+    policy: Option<InboundPolicy>,
     /// 集群回环过滤与实例围栏使用的稳定逻辑节点 ID。
     cluster_node: Option<String>,
     /// 可选的跨节点控制与 presence 广播介质。
@@ -576,10 +576,34 @@ pub struct ServerBuilder {
     /// 调用方注入的已校验实例代次；集群模式缺少时拒绝构建，不回退到墙钟。
     cluster_incarnation: Option<Incarnation>,
     /// Socket.IO 参数与原始 payload 的同步转换接口。
-    bridge: Arc<dyn PayloadBridge>,
+    bridge: Option<Arc<dyn PayloadBridge>>,
+}
+
+impl Drop for ServerBuilder {
+    /// 业务作用：无论定制展开、异步集群准备取消还是构建校验拒绝，逐项收回未移交的扩展。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：不影响外部共享目录。成功构建时所有扩展都已移入服务，槽位为空。
+    fn drop(&mut self) {
+        use crate::endpoint::release_unpublished_extension;
+        if let Some(endpoints) = self.endpoints.take().and_then(Arc::into_inner) {
+            endpoints.release_unpublished();
+        }
+        release_unpublished_extension(self.authorize.take());
+        release_unpublished_extension(self.protocol_handler.take());
+        release_unpublished_extension(self.policy.take());
+        release_unpublished_extension(self.notifier.take());
+        release_unpublished_extension(self.cluster_data_publisher.take());
+        release_unpublished_extension(self.bridge.take());
+    }
 }
 
 impl ServerBuilder {
+    // 目录、策略和桥接器自创建起始终存在，仅在 build 最后移交或 Drop 时取走。
+    fn endpoints(&self) -> &Arc<EndpointRegistry> {
+        self.endpoints.as_ref().expect("builder owns endpoints")
+    }
     /// 业务作用：把已接收连接交给应用协议适配器，继续复用服务的连接容量、启动和排空责任。
     ///
     /// 参数说明：
@@ -614,7 +638,7 @@ impl ServerBuilder {
     ///
     /// 返回：共享目录；构建服务后目录变更继续经过框架的会话代际清理。
     pub fn endpoint_registry(&self) -> Arc<EndpointRegistry> {
-        self.endpoints.clone()
+        self.endpoints().clone()
     }
     /// 业务作用：识别已经安装的集群策略，供宿主拒绝重复接管同一服务。
     ///
@@ -819,7 +843,7 @@ impl ServerBuilder {
     ///
     /// 返回：保存策略的 builder；仅带有效投递目标的消息进入该裁决，不带路由的事件仍可触发已注册 handler。
     pub fn policy(mut self, p: InboundPolicy) -> Self {
-        self.policy = p;
+        self.policy = Some(p);
         self
     }
 
@@ -830,7 +854,7 @@ impl ServerBuilder {
     ///
     /// 返回：保存同步桥接器的 builder；不改变原生 NASA 编码或执行权限校验，桥接结果的合法性由实现负责。
     pub fn payload_bridge(mut self, b: Arc<dyn PayloadBridge>) -> Self {
-        self.bridge = b;
+        self.bridge = Some(b);
         self
     }
 
@@ -841,7 +865,7 @@ impl ServerBuilder {
     ///
     /// 返回：登记成功后返回 builder；路径为空、超限或已存在时 panic，不用此入口替换已有端点。
     pub fn endpoint(self, ep: Endpoint) -> Self {
-        self.endpoints.register(ep).expect("endpoint register");
+        self.endpoints().register(ep).expect("endpoint register");
         self
     }
 
@@ -959,26 +983,12 @@ impl ServerBuilder {
     ///
     /// 返回：有效配置对应的未绑定服务；缺鉴权、非法限额或不完整集群身份均拒绝。
     /// 监听地址解析、共享端口冲突及自定义协议与内置集群冲突在 bind 前另行检查。
-    pub fn build(self) -> Result<Server, BuildError> {
-        if let Err(error) = self.validate() {
-            use crate::endpoint::release_unpublished_extension;
-            // 构建被拒时没有会话接管回调。仅回收构造器独占的目录，外部共享的目录仍由持有者管理。
-            if let Some(endpoints) = Arc::into_inner(self.endpoints) {
-                endpoints.release_unpublished();
-            }
-            release_unpublished_extension(self.authorize);
-            release_unpublished_extension(self.protocol_handler);
-            release_unpublished_extension(self.policy);
-            release_unpublished_extension(self.notifier);
-            release_unpublished_extension(self.cluster_data_publisher);
-            release_unpublished_extension(self.bridge);
-            return Err(error);
-        }
-        let authorize = self.authorize.expect("validated authorizer");
+    pub fn build(mut self) -> Result<Server, BuildError> {
+        self.validate()?;
         let registry = SessionRegistry::new();
         let sender = Sender::new_with_max_frame(
             registry.clone(),
-            self.bridge.clone(),
+            self.bridge.as_ref().expect("builder owns bridge").clone(),
             self.config.max_frame,
         );
 
@@ -994,8 +1004,8 @@ impl ServerBuilder {
         //    upgrade 失败(Server 已销毁)→ no-op,不依赖调用方走特定关闭路径。
         {
             let weak_reg = Arc::downgrade(&registry);
-            let weak_eps = Arc::downgrade(&self.endpoints);
-            self.endpoints
+            let weak_eps = Arc::downgrade(self.endpoints());
+            self.endpoints()
                 .set_mutation_hook(Arc::new(move |path: &str| {
                     let (Some(reg), Some(eps)) = (weak_reg.upgrade(), weak_eps.upgrade()) else {
                         return; // Server 已销毁:无会话可关
@@ -1021,7 +1031,7 @@ impl ServerBuilder {
         // ② 出站投递兜底:fan-out 跳过旧代际会话(主动关闭之外的竞态兜底)。
         //    同样弱引用:Sender→EndpointRegistry 当前虽无环,引用方向统一为弱,杜绝演化成环。
         {
-            let weak_eps = Arc::downgrade(&self.endpoints);
+            let weak_eps = Arc::downgrade(self.endpoints());
             sender.set_endpoint_gen_resolver(Arc::new(move |p: &str| {
                 weak_eps.upgrade().and_then(|e| e.current_generation(p))
             }));
@@ -1029,9 +1039,9 @@ impl ServerBuilder {
 
         // 集群装配:cluster 收到对端事件 → sender.send_local(本地分发);
         //   sender.send/relay → cluster.publish(跨节点)。Weak 避免 Arc 环。
-        let cluster_incarnation = self.cluster_incarnation;
-        let cluster_data_publisher = self.cluster_data_publisher;
-        let cluster = match (self.cluster_node, self.notifier) {
+        let cluster_incarnation = self.cluster_incarnation.take();
+        let cluster_data_publisher = self.cluster_data_publisher.take();
+        let cluster = match (self.cluster_node.take(), self.notifier.take()) {
             (Some(node), Some(notifier)) => {
                 let s = sender.clone();
                 let on_local: Arc<dyn Fn(Message, Mode) + Send + Sync> =
@@ -1076,19 +1086,19 @@ impl ServerBuilder {
         ));
         Ok(Server {
             shared: Some(Arc::new(Shared {
-                config: self.config,
+                config: std::mem::take(&mut self.config),
                 multiplex: self.multiplex,
-                protocol_handler: self.protocol_handler,
+                protocol_handler: self.protocol_handler.take(),
                 registry,
-                endpoints: self.endpoints,
+                endpoints: self.endpoints.take().expect("builder owns endpoints"),
                 sender,
-                authorize,
-                policy: self.policy,
+                authorize: self.authorize.take().expect("validated authorizer"),
+                policy: self.policy.take().expect("builder owns policy"),
                 cluster,
                 handler_sem,
                 active: Arc::new(ConnTracker::default()),
                 unauthenticated: Arc::new(ConnTracker::default()),
-                bridge: self.bridge,
+                bridge: self.bridge.take().expect("builder owns bridge"),
                 cancel: CancellationToken::new(),
                 tasks: TaskTracker::new(),
             })),
@@ -1282,14 +1292,14 @@ impl Server {
             config: ServerConfig::default(),
             multiplex: false,
             protocol_handler: None,
-            endpoints: EndpointRegistry::new(),
+            endpoints: Some(EndpointRegistry::new()),
             authorize: None,
-            policy: crate::auth::deny_all(),
+            policy: Some(crate::auth::deny_all()),
             cluster_node: None,
             notifier: None,
             cluster_data_publisher: None,
             cluster_incarnation: None,
-            bridge: default_bridge(),
+            bridge: Some(default_bridge()),
         }
     }
 

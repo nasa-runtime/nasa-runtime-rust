@@ -753,17 +753,18 @@ impl ApplicationComponent for WebComponent {
             // 装配顺序固定为：手动 mapping plan → 自动 global binding → __mvc 自动端点
             // → configure_router → 框架探针 → with_state → context path → 框架外层。探针必须在业务安全层之外，否则 token
             // 拦截器会把 /healthz 拦成 401，业务指标也会污染框架探针流量。
-            let mut router = match catch_unwind(AssertUnwindSafe(move || factory(build_context))) {
+            let router = match catch_unwind(AssertUnwindSafe(move || factory(build_context))) {
                 Ok(result) => result?,
                 Err(payload) => {
                     // 路由构造 panic 的 payload 可能含业务输入，故只保留稳定阶段错误并放弃格式化。
-                    std::mem::forget(payload);
+                    crate::shutdown::release_shutdown_panic_payload(payload);
                     return Err(web_error(
                         ApplicationPhase::Ready,
                         "web router factory panicked",
                     ));
                 }
             };
+            let mut business = pending_router(router);
             application.publish_mapping_runtime(mapping_runtime.clone())?;
             // mapping/安全运行时就绪:MappingRuntime 已发布且 mvc_router! 建路由时经
             // `audit_route_plans` 冻结路由合同,故首个观测 Ready;spawn monitor 周期执行 `readiness_bound()`
@@ -789,7 +790,7 @@ impl ApplicationComponent for WebComponent {
                 }));
             }
             // 取走即封口：此后业务再调 configure_router 会得到阶段错误，而不是被静默丢弃。
-            let mut scoped = std::collections::BTreeMap::<String, Router<Application>>::new();
+            let mut scoped = std::collections::BTreeMap::<String, _>::new();
             for mut registration in application.take_router_transforms() {
                 let scope = registration.scope;
                 // 原始 Router 不提供可枚举路由合同，无法证明整个保留前缀的互斥性，必须拒绝接流。
@@ -830,41 +831,45 @@ impl ApplicationComponent for WebComponent {
                         ));
                     }
                 }
-                let source = match scope.as_ref() {
-                    Some(prefix) => scoped.remove(prefix).unwrap_or_default(),
-                    None => std::mem::take(&mut router),
+                let installed = match scope {
+                    Some(prefix) => scoped
+                        .entry(prefix)
+                        .or_insert_with(|| pending_router(Router::new())),
+                    None => &mut business,
                 };
-                // 作用域通过门禁后才移交本项，提早返回仍由守卫释放当前项和队尾。
+                // Axum 的 Router 克隆共享底层路由。保留已安装版本，避免下一项按值定制展开时
+                // 同时析构前一项的最后一个 handler 引用。成功后才替换，旧版本在守卫中归还。
+                let source = installed.value().clone();
                 let transform = registration.transform.take();
-                let transformed = match catch_unwind(AssertUnwindSafe(move || transform(source))) {
-                    Ok(router) => router,
-                    Err(payload) => {
-                        std::mem::forget(payload);
-                        return Err(web_error(
+                let transformed = catch_unwind(AssertUnwindSafe(move || transform(source)))
+                    .map_err(|payload| {
+                        crate::shutdown::release_shutdown_panic_payload(payload);
+                        web_error(
                             ApplicationPhase::Ready,
                             "a configure_router customization panicked while building the router",
-                        ));
-                    }
-                };
-                match scope {
-                    Some(prefix) => {
-                        scoped.insert(prefix, transformed);
-                    }
-                    None => router = transformed,
-                }
+                        )
+                    })?;
+                *installed = pending_router(transformed);
             }
             for (prefix, subtree) in scoped {
-                router = catch_unwind(AssertUnwindSafe(|| {
-                    router_boundary::mount_business_scope(router, subtree, &prefix)
+                let mounted = catch_unwind(AssertUnwindSafe(|| {
+                    router_boundary::mount_business_scope(
+                        business.value().clone(),
+                        subtree.value().clone(),
+                        &prefix,
+                    )
                 }))
                 .map_err(|payload| {
-                    std::mem::forget(payload);
+                    crate::shutdown::release_shutdown_panic_payload(payload);
                     web_error(
                         ApplicationPhase::Ready,
                         "a scoped business router conflicts with an existing route",
                     )
                 })?;
+                business = pending_router(mounted);
             }
+            // 框架追加探针、状态与外层时保留业务版本，冲突或中途返回也能隔离释放。
+            let mut router = business.value().clone();
             #[cfg(feature = "hystrix")]
             if application
                 .config()
@@ -913,7 +918,7 @@ impl ApplicationComponent for WebComponent {
                 })) {
                     Ok(router) => router,
                     Err(payload) => {
-                        std::mem::forget(payload);
+                        crate::shutdown::release_shutdown_panic_payload(payload);
                         return Err(web_error(
                             ApplicationPhase::Ready,
                             "custom route conflicts with discovery eligibility probe",
@@ -931,7 +936,7 @@ impl ApplicationComponent for WebComponent {
                     Ok(router) => router,
                     Err(payload) => {
                         // 手写路由可能占用保留路径；payload 不参与格式化，启动仍走正常反向清理。
-                        std::mem::forget(payload);
+                        crate::shutdown::release_shutdown_panic_payload(payload);
                         return Err(web_error(
                             ApplicationPhase::Ready,
                             "a configure_router customization conflicts with a reserved health path",
@@ -946,7 +951,7 @@ impl ApplicationComponent for WebComponent {
                     })) {
                         Ok(router) => router,
                         Err(payload) => {
-                            std::mem::forget(payload);
+                            crate::shutdown::release_shutdown_panic_payload(payload);
                             return Err(web_error(
                                 ApplicationPhase::Ready,
                                 "a configure_router customization conflicts with the reserved /metrics path",
@@ -964,7 +969,7 @@ impl ApplicationComponent for WebComponent {
                 {
                     Ok(router) => router,
                     Err(payload) => {
-                        std::mem::forget(payload);
+                        crate::shutdown::release_shutdown_panic_payload(payload);
                         return Err(web_error(
                             ApplicationPhase::Ready,
                             "a business customization conflicts with the configured metrics path",
@@ -1229,6 +1234,9 @@ impl ApplicationComponent for WebComponent {
                 router = router_boundary::isolate_saga(router, saga_router, prefix);
             }
 
+            // 最终路由尚未交给受监督任务。绑定、地址发布及其间的取消均由本地守卫收回。
+            let mut router = pending_router(router);
+            drop(business);
             let listener = TcpListener::bind((config.host.as_str(), config.port))
                 .await
                 .map_err(|error| {
@@ -1313,7 +1321,14 @@ impl ApplicationComponent for WebComponent {
                 .map(std::time::Duration::from_millis);
             let transport = config.http2.clone();
             let staged_task = Box::pin(async move {
-                run_web_listener(listener, router, transport, listener_tasks, web_runtime).await
+                run_web_listener(
+                    listener,
+                    router.take(),
+                    transport,
+                    listener_tasks,
+                    web_runtime,
+                )
+                .await
             });
             // 地址发布和任务构造均成功后再压栈；从这一点起任何退出路径都能先停止接收新请求。
             context.activate(Box::new(WebShutdown {
@@ -1327,6 +1342,16 @@ impl ApplicationComponent for WebComponent {
             Ok(())
         })
     }
+}
+
+/// 保护尚未移交给监听任务的路由，包括各作用域子树和 with_state 后的最终路由。
+fn pending_router<S>(router: Router<S>) -> crate::future::StartupCleanup<Router<S>> {
+    crate::future::StartupCleanup::new(
+        router,
+        ComponentId::Web,
+        ApplicationPhase::Ready,
+        "releasing an unpublished web router",
+    )
 }
 
 /// 持有 Web graceful stop 令牌的可逆 active action。

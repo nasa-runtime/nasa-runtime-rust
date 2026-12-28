@@ -1273,10 +1273,12 @@ pub(crate) struct GrpcEndpointRegistration {
     pub(crate) authority: Option<String>,
 }
 
-/// 服务登记权的单向状态，封口后的 registry 由组件独占。
+/// 服务登记权单向移交。Prepare 封口后仍由 Runner 的待释放目录托管，直到 Ready 接管。
 enum GrpcRegistryState {
     /// 仍允许接收符合 descriptor 合同的业务服务。
     Open(nagrpc::ManagedServiceRegistry),
+    /// 业务不可再登记，尚无监听器或后台任务。
+    Prepared(nagrpc::ManagedServiceRegistry),
     /// 已将 registry 移出，不再接受登记或重复消费。
     Taken,
 }
@@ -1337,7 +1339,7 @@ impl GrpcRuntimeState {
                         error,
                     )
                 }),
-            GrpcRegistryState::Taken => Err(grpc_error(
+            GrpcRegistryState::Prepared(_) | GrpcRegistryState::Taken => Err(grpc_error(
                 ApplicationPhase::Prepare,
                 "gRPC service registration is closed",
             )),
@@ -1359,7 +1361,7 @@ impl GrpcRuntimeState {
         self.register(pending.value_mut())
     }
 
-    /// 业务作用：启动中止时关闭并收回尚未移交给 Prepare 的服务登记。
+    /// 业务作用：启动中止时在依赖释放之前收回所有尚未交给 Ready 的服务。
     ///
     /// 参数说明：无。
     ///
@@ -1372,7 +1374,8 @@ impl GrpcRuntimeState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             GrpcRegistryState::Taken,
         );
-        let GrpcRegistryState::Open(registry) = previous else {
+        let (GrpcRegistryState::Open(registry) | GrpcRegistryState::Prepared(registry)) = previous
+        else {
             return Vec::new();
         };
         // registry 锁与公共登记门均已退出，业务析构可重入并观察到入口已关闭。
@@ -1383,24 +1386,42 @@ impl GrpcRuntimeState {
             .collect()
     }
 
-    /// 业务作用：在 Prepare 永久关闭 service 登记入口并取得唯一 registry。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：首次消费返回完整 registry，包括允许后续 health-only 判定的空集合；重复消费时拒绝启动。
-    fn take_registry(&self) -> ApplicationResult<nagrpc::ManagedServiceRegistry> {
+    /// Prepare 封口并核算指标预算。只读已登记的方法计数，锁内不调用服务或释放捕获值。
+    fn prepare_registry(&self, reflection: bool, tls: bool) -> ApplicationResult<usize> {
         let mut state = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // 在移交 registry 前永久封口，后续 Prepare 失败也不能让晚到服务进入已冻结目录。
-        let previous = std::mem::replace(&mut *state, GrpcRegistryState::Taken);
-        match previous {
-            GrpcRegistryState::Open(registry) => Ok(registry),
-            GrpcRegistryState::Taken => Err(grpc_error(
-                ApplicationPhase::Prepare,
-                "gRPC service registry was already consumed",
-            )),
+        let registry = match std::mem::replace(&mut *state, GrpcRegistryState::Taken) {
+            GrpcRegistryState::Open(registry) => registry,
+            previous => {
+                *state = previous;
+                return Err(grpc_error(
+                    ApplicationPhase::Prepare,
+                    "gRPC service registry was already consumed",
+                ));
+            }
+        };
+        let series = grpc_worst_case_metric_series(&registry, reflection, tls);
+        *state = GrpcRegistryState::Prepared(registry);
+        series
+    }
+
+    /// Ready 一次性接走已封口的服务。此前任何失败或取消都由 release_pending 收回。
+    fn take_prepared(&self) -> ApplicationResult<nagrpc::ManagedServiceRegistry> {
+        let mut state = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::mem::replace(&mut *state, GrpcRegistryState::Taken) {
+            GrpcRegistryState::Prepared(registry) => Ok(registry),
+            previous => {
+                *state = previous;
+                Err(grpc_error(
+                    ApplicationPhase::Ready,
+                    "gRPC service registry was not prepared before initialization",
+                ))
+            }
         }
     }
 
@@ -1516,8 +1537,6 @@ pub(crate) struct GrpcComponent {
     config: Option<nagrpc::GrpcServerConfig>,
     /// 与监听配置同代冻结的部署上界。
     ceilings: nagrpc::GrpcServerCeilings,
-    /// Prepare 独占取得、Ready 消费的服务目录。
-    registry: Option<nagrpc::ManagedServiceRegistry>,
     /// 是否装配标准 reflection 服务。
     reflection: bool,
     /// 是否允许缺少业务服务而只提供健康入口。
@@ -1543,7 +1562,6 @@ impl GrpcComponent {
             bind: None,
             config: None,
             ceilings: nagrpc::GrpcServerCeilings::default(),
-            registry: None,
             reflection: false,
             health_only: false,
             tls: None,
@@ -1616,9 +1634,7 @@ impl ApplicationComponent for GrpcComponent {
     fn prepare<'a>(&'a mut self, context: &'a mut PrepareContext<'_>) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let state = context.application().grpc_runtime();
-            let registry = state.take_registry()?;
-            let series =
-                grpc_worst_case_metric_series(&registry, self.reflection, self.tls.is_some())?;
+            let series = state.prepare_registry(self.reflection, self.tls.is_some())?;
             context
                 .application()
                 .metrics_hub()
@@ -1643,7 +1659,6 @@ impl ApplicationComponent for GrpcComponent {
                         )
                     }
                 })?;
-            self.registry = Some(registry);
             Ok(())
         })
     }
@@ -1669,12 +1684,6 @@ impl ApplicationComponent for GrpcComponent {
                     "gRPC server configuration was not prepared during Start",
                 )
             })?;
-            let registry = self.registry.take().ok_or_else(|| {
-                grpc_error(
-                    ApplicationPhase::Ready,
-                    "gRPC service registry was not prepared before initialization",
-                )
-            })?;
             let tls = self
                 .tls
                 .as_ref()
@@ -1684,6 +1693,7 @@ impl ApplicationComponent for GrpcComponent {
                 Some((identity, prepared)) => (Some(identity), Some(prepared)),
                 None => (None, None),
             };
+            let registry = context.application().grpc_runtime().take_prepared()?;
             let mut plan = nagrpc::ServerPlan::with_config(config)
                 .ceilings(self.ceilings)
                 .with_registry(registry)

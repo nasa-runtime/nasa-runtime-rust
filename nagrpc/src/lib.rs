@@ -1318,7 +1318,13 @@ impl ManagedServiceRegistry {
         &mut self,
         service: Box<dyn ManagedGrpcService>,
     ) -> Result<(), GrpcServerError> {
-        self.__register_pending_service(&mut Some(service))
+        let mut pending = Some(service);
+        let result = self.__register_pending_service(&mut pending);
+        // 拒绝时服务仍属于调用方，沿用已登记服务的析构边界，保留原始登记错误。
+        if let Some(rejected) = pending {
+            release_managed_service(rejected);
+        }
+        result
     }
 
     /// 业务作用：验证登记合同后才接管服务，供持有登记锁的调用方在锁外释放拒绝项。
