@@ -20,6 +20,8 @@ use tokio_util::task::TaskTracker;
 
 use naws_proto::{ClusterEvent, Message, Mode, WireCodec};
 
+use crate::extension::ExtensionGuard;
+
 /// 集群公开的非 fallible timer API 统一使用的安全上限。
 const MAX_CLUSTER_RUNTIME_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
@@ -201,13 +203,13 @@ pub struct Cluster {
     /// 用于来源标识和回环过滤的稳定逻辑节点 ID。
     local_node: String,
     /// presence 与未分离数据通道时的消息广播介质。
-    notifier: Arc<dyn Notifier>,
+    notifier: ExtensionGuard<Arc<dyn Notifier>>,
     /// 收到对端消息后的本地分发(= Sender::send_local,不再二次 publish,防 ping-pong)。
-    on_local: Arc<dyn Fn(Message, Mode) + Send + Sync>,
+    on_local: ExtensionGuard<Arc<dyn Fn(Message, Mode) + Send + Sync>>,
     /// 对端节点存活表 + 群成员目录(数据事件刷新存活、presence 刷新存活+群)。
     nodes: Arc<NodeRegistry>,
     /// 本节点全量 presence 快照提供者(取 (版本,本地群));未注入则广播空快照(仅当心跳)。
-    presence: Mutex<Option<PresenceProvider>>,
+    presence: Mutex<Option<ExtensionGuard<PresenceProvider>>>,
     /// 关闭标志:停周期 presence 任务(+ 转发给 notifier 停其收发任务)。
     shutdown: Arc<AtomicBool>,
     /// 本进程 boot id:同 node_id 重启会变 → 接收端据此重置旧目录,不被旧序号拒绝。
@@ -217,7 +219,7 @@ pub struct Cluster {
     /// 集群自有后台任务跟踪器(presence);graceful 时 close+wait 真正 join。
     tasks: TaskTracker,
     /// 可选 data plane 少拷贝 publisher；presence 永远不使用它。
-    data_publisher: std::sync::OnceLock<Arc<dyn ClusterDataPublisher>>,
+    data_publisher: std::sync::OnceLock<ExtensionGuard<Arc<dyn ClusterDataPublisher>>>,
     /// 数据事件 publish 被 transport 拒(Full/Closed)的累计数;warn 按 2 的幂限频。
     publish_dropped: std::sync::atomic::AtomicU64,
     /// presence publish 被拒的累计数；周期 FULL 可恢复目录，拒绝次数仍需用于观测背压。
@@ -247,6 +249,9 @@ impl Cluster {
         on_local: Arc<dyn Fn(Message, Mode) + Send + Sync>,
         incarnation: Incarnation,
     ) -> Arc<Cluster> {
+        // 节点名转换也可能执行用户代码，转换前先分别接管两个扩展。
+        let notifier = ExtensionGuard::new(notifier);
+        let on_local = ExtensionGuard::new(on_local);
         Arc::new(Cluster {
             local_node: local_node.into(),
             notifier,
@@ -278,7 +283,9 @@ impl Cluster {
         &self,
         publisher: Arc<dyn ClusterDataPublisher>,
     ) -> Result<(), Arc<dyn ClusterDataPublisher>> {
-        self.data_publisher.set(publisher)
+        self.data_publisher
+            .set(ExtensionGuard::new(publisher))
+            .map_err(ExtensionGuard::into_inner)
     }
 
     /// 业务作用：注入全量 presence 快照提供者(框架装配时从 SessionRegistry::presence_snapshot 取)。
@@ -288,7 +295,10 @@ impl Cluster {
     ///
     /// 返回：替换快照来源，不立即广播；闭包的容量、执行时长和 panic 由提供方负责。
     pub fn set_presence_provider(&self, f: PresenceProvider) {
-        *self.presence.lock().unwrap() = Some(f);
+        let next = ExtensionGuard::new(f);
+        let previous = self.presence.lock().unwrap().replace(next);
+        // 旧回调捕获值的析构可能重入，先释放 provider 锁。
+        drop(previous);
     }
 
     /// 业务作用：返回本节点标识；用于过滤或标记集群消息来源。

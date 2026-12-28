@@ -30,6 +30,7 @@ pub mod client;
 pub mod cluster;
 /// endpoint 注册表、生命周期 hook 和业务事件 handler。
 pub mod endpoint;
+mod extension;
 /// 会话 fan-out 发送器。
 pub mod sender;
 /// TCP/WebSocket server builder 与运行句柄。

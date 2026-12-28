@@ -11,6 +11,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use dashmap::DashMap;
 
+use crate::extension::{release_extension, replace_unpublished_extension, ExtensionGuard};
 use crate::session::SessionHandle;
 
 /// endpoint async handler 统一装箱后的 future 类型。
@@ -97,10 +98,10 @@ impl Endpoint {
 
     /// 逐项归还未发布端点的回调。调用前须释放登记表锁，允许捕获值析构时重入。
     fn release_unpublished(self) {
-        release_unpublished_extension(self.on_connect);
-        release_unpublished_extension(self.on_disconnect);
+        release_extension(self.on_connect);
+        release_extension(self.on_disconnect);
         for handler in self.events.into_values() {
-            release_unpublished_extension(handler);
+            release_extension(handler);
         }
     }
 }
@@ -117,35 +118,6 @@ impl Drop for EndpointBuilder {
         if let Some(endpoint) = self.endpoint.take() {
             endpoint.release_unpublished();
         }
-    }
-}
-
-/// 调用用户提供的名称转换或执行校验时，保护尚未交给构造器的扩展。
-pub(crate) struct PendingExtension<T>(Option<T>);
-
-impl<T> PendingExtension<T> {
-    pub(crate) fn new(extension: T) -> Self {
-        Self(Some(extension))
-    }
-
-    /// 校验成功后一次性移交，守卫不再负责释放。
-    pub(crate) fn into_inner(mut self) -> T {
-        self.0.take().expect("pending extension")
-    }
-}
-
-impl<T> Drop for PendingExtension<T> {
-    fn drop(&mut self) {
-        if let Some(extension) = self.0.take() {
-            release_unpublished_extension(extension);
-        }
-    }
-}
-
-/// 构造器先接管新扩展，再隔离释放旧值，避免旧值的析构异常中断后续定制。
-pub(crate) fn replace_unpublished_extension<T>(slot: &mut Option<T>, next: T) {
-    if let Some(previous) = slot.replace(next) {
-        release_unpublished_extension(previous);
     }
 }
 
@@ -227,7 +199,7 @@ impl EndpointBuilder {
     /// 不裁剪名称或校验业务权限，空白名称不会因本检查被拒绝。
     fn put_event(&mut self, event: impl Into<String>, handler: EventHandler) {
         // Into<String> 也可能执行用户代码。先接管候选值，校验成功后再移交给事件表。
-        let pending = PendingExtension::new(handler);
+        let pending = ExtensionGuard::new(handler);
         let event = event.into();
         let endpoint = self.draft();
         assert!(
@@ -250,24 +222,6 @@ impl EndpointBuilder {
     /// 返回：不可变端点快照；不校验路径、不注册路由、不建立监听器或执行业务回调。
     pub fn build(mut self) -> Endpoint {
         self.endpoint.take().expect("builder owns endpoint")
-    }
-}
-
-/// 业务作用：隔离未发布扩展的析构，不让它替换服务拒绝原因或中断其它扩展清理。
-///
-/// 参数说明：
-/// - `extension`：已经离开构造器或登记表的独立扩展。
-///
-/// 返回：正常释放时无副作用；析构展开时记录固定告警，不公开业务异常内容。
-pub(crate) fn release_unpublished_extension<T>(extension: T) {
-    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(extension)))
-    {
-        if let Err(payload) =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-        {
-            std::mem::forget(payload);
-        }
-        tracing::error!("WebSocket extension panicked during release before publication");
     }
 }
 

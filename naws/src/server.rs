@@ -30,9 +30,8 @@ use crate::auth::{
 };
 use crate::bridge::{default_bridge, PayloadBridge};
 use crate::cluster::{Cluster, ClusterDataPublisher, Incarnation, Notifier, DEFAULT_NODE_TTL};
-use crate::endpoint::{
-    replace_unpublished_extension, Endpoint, EndpointRegistry, EventHandler, PendingExtension,
-};
+use crate::endpoint::{Endpoint, EndpointRegistry, EventHandler};
+use crate::extension::{release_extension, replace_unpublished_extension, ExtensionGuard};
 use crate::sender::Sender;
 use crate::session::{
     BackpressurePolicy, Outbox, OutboxReceiver, Protocol, Session, SessionHandle, SessionRegistry,
@@ -588,16 +587,15 @@ impl Drop for ServerBuilder {
     ///
     /// 返回：不影响外部共享目录。成功构建时所有扩展都已移入服务，槽位为空。
     fn drop(&mut self) {
-        use crate::endpoint::release_unpublished_extension;
         if let Some(endpoints) = self.endpoints.take().and_then(Arc::into_inner) {
             endpoints.release_unpublished();
         }
-        release_unpublished_extension(self.authorize.take());
-        release_unpublished_extension(self.protocol_handler.take());
-        release_unpublished_extension(self.policy.take());
-        release_unpublished_extension(self.notifier.take());
-        release_unpublished_extension(self.cluster_data_publisher.take());
-        release_unpublished_extension(self.bridge.take());
+        release_extension(self.authorize.take());
+        release_extension(self.protocol_handler.take());
+        release_extension(self.policy.take());
+        release_extension(self.notifier.take());
+        release_extension(self.cluster_data_publisher.take());
+        release_extension(self.bridge.take());
     }
 }
 
@@ -881,7 +879,7 @@ impl ServerBuilder {
     /// 返回：替换节点与通知器配置的 builder，不启动收发；build 还要求非空节点 ID 与显式注入的持久单调实例代次。
     pub fn cluster(mut self, node_id: impl Into<String>, notifier: Arc<dyn Notifier>) -> Self {
         // 节点名转换可执行用户代码。转换完成前旧通知器仍由构造器持有，候选值单独受保护。
-        let pending = PendingExtension::new(notifier);
+        let pending = ExtensionGuard::new(notifier);
         self.cluster_node = Some(node_id.into());
         replace_unpublished_extension(&mut self.notifier, pending.into_inner());
         self
@@ -1124,8 +1122,6 @@ impl Drop for Server {
     ///
     /// 返回：独占状态时逐项归还捕获值并记录次要异常；监听已接管时保留其所有权。
     fn drop(&mut self) {
-        use crate::endpoint::release_unpublished_extension;
-
         // 只有运行 owner 未接管时才能取出整份状态，避免撤销监听任务及外部持有的端点。
         let Some(shared) = self.shared.take().and_then(Arc::into_inner) else {
             return;
@@ -1133,12 +1129,13 @@ impl Drop for Server {
         if let Some(endpoints) = Arc::into_inner(shared.endpoints) {
             endpoints.release_unpublished();
         }
-        release_unpublished_extension(shared.authorize);
-        release_unpublished_extension(shared.protocol_handler);
-        release_unpublished_extension(shared.policy);
-        release_unpublished_extension(shared.cluster);
-        release_unpublished_extension(shared.sender);
-        release_unpublished_extension(shared.bridge);
+        release_extension(shared.authorize);
+        release_extension(shared.protocol_handler);
+        release_extension(shared.policy);
+        // 这里只归还服务持有的引用。集群的每个扩展在最后一份 Cluster 引用释放时独立清理。
+        release_extension(shared.cluster);
+        release_extension(shared.sender);
+        release_extension(shared.bridge);
     }
 }
 
