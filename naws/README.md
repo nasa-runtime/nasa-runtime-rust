@@ -107,7 +107,7 @@ tracing::info!(queued = report.queued, dropped = report.dropped, closed = report
 
 ## Endpoint 生命周期
 
-原生协议和 Socket.IO 共用会话发布门。停机封口先于传输关闭。封口后返回的认证结果无法登记会话、发送认证成功帧或启动 `on_connect`。封口前已接纳的建连流程可以收尾。
+原生协议和 Socket.IO 共用会话发布门。停机先撤销集群输入和本地接流，再调用传输通知器。封口后返回的认证结果无法登记会话、发送认证成功帧或启动 `on_connect`，已有会话也不会再接纳入站中继和业务回调。封口前已接纳的工作按各自的取消和排空规则收尾。
 
 会话在认证时绑定端点快照。路由策略允许转发后，以及每次接纳入站事件回调前，服务端复验宿主、会话和绑定代次。策略执行期间注销或替换发送方端点会阻止该消息继续中继。同帧回调触发端点下线时，后续回调停止，已经接纳的异步处理器可以继续执行，宿主停机仍遵循服务的取消规则。
 
@@ -164,6 +164,8 @@ let server = nasa::ws::Server::builder()
 `Sender::send` 与 `Sender::relay` 的报告反映已经完成的本地扇出。跨节点发布回调发生 panic 时，通知器通道增加 `publish_dropped`，独立数据通道增加 `data_rejected`。两者均保留本地报告，框架不会自动重发。通过 `RunningServer::cluster_stats` 可读取计数。
 
 接收端的本地投递回调发生 panic 时，集群记录该次异常并继续接收后续消息。当前消息已经产生的本地副作用可能保留，集群不会重投该消息。
+
+`RunningServer::shutdown_graceful` 与 `Cluster::shutdown_join` 在同一截止时间内等待同步通知和后台任务。通知器的同步扩展在阻塞任务中执行。返回 `false` 表示未确认排空或通知失败，已经开始的同步通知可继续执行。再次等待会沿用同一次停机通知的结果。
 
 路由与 fencing 的两条硬语义:
 
@@ -387,8 +389,7 @@ async fn start_cluster(
 }
 ```
 
-正常停机必须检查两个阶段的结果：先调用 `running.shutdown_graceful(deadline).await`，它会先关闭 cluster ingress，
-再停止 accept/reader 并排空连接任务；随后调用 `runtime.shutdown().await` 幂等收尾 consumer 和 producer lane。
+正常停机应检查两个阶段的结果。先调用 `running.shutdown_graceful(deadline).await` 撤销集群输入与本地接流，再在同一截止时间内等待停机通知和受跟踪任务。随后调用 `runtime.shutdown().await` 幂等收尾 consumer 和 producer lane。
 不能直接 drop runtime，也不能在 Tokio runtime 已停止后再等待 Kafka shutdown。启动失败分支同样必须显式
 `runtime.shutdown().await`，如上例所示。`shutdown_graceful` 的非 fallible `Duration` 参数最长按
 365 天执行，极端值不会使绝对 deadline 加法溢出。

@@ -320,8 +320,8 @@ pub(crate) struct Shared {
     /// socket.io payload 桥接。仅 socketio 路径读取;非 socketio 构建下不读(允许 dead)。
     #[cfg_attr(not(feature = "socketio"), allow(dead_code))]
     pub bridge: ExtensionGuard<Arc<dyn PayloadBridge>>,
-    /// 会话发布与停机封口共用此锁，持锁期间只更新框架状态。
-    auth_admission: RwLock<bool>,
+    /// 会话发布与服务取消共用此锁，持锁期间只更新框架状态。
+    auth_admission: RwLock<()>,
     /// 服务取消信号；接入与分派流程观察它，writer 通过 outbox 关闭退出，应用协议须主动响应。
     pub cancel: CancellationToken,
     /// 所有服务端后台任务的跟踪器:graceful shutdown 时 close+wait 真正 join。
@@ -1107,7 +1107,7 @@ impl ServerBuilder {
                 active: Arc::new(ConnTracker::default()),
                 unauthenticated: Arc::new(ConnTracker::default()),
                 bridge: ExtensionGuard::new(self.bridge.take().expect("builder owns bridge")),
-                auth_admission: RwLock::new(true),
+                auth_admission: RwLock::new(()),
                 cancel: CancellationToken::new(),
                 tasks: TaskTracker::new(),
             }),
@@ -1133,14 +1133,13 @@ pub struct RunningServer {
     admission: CancellationToken,
 }
 
-/// 直接 drop handle(不显式 shutdown)也必须停 accept/连接/集群任务、释放 listener 端口
-///。cancel 令所有循环 select 退出;cluster.shutdown 停集群任务。
+/// 运行句柄析构时继续承担服务和集群关闭责任。
 impl Drop for RunningServer {
     /// 业务作用：运行句柄被丢弃时请求集群与本地服务停止，保留取消路径的资源关闭责任。
     ///
     /// 参数说明：无。
     ///
-    /// 返回：发出集群关闭及服务取消信号，不等待任务退出，端口实际释放取决于监听任务结束。
+    /// 返回：封口并发出取消。若尚未通知集群，将同步调用通知器；端口实际释放取决于监听任务结束。
     fn drop(&mut self) {
         self.shutdown();
     }
@@ -1170,25 +1169,26 @@ impl RunningServer {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：已请求关闭但不等待退出；内置协议可尝试发送关闭帧，不保证客户端收到，应用协议须自行响应取消。
+    /// 返回：封口后发出取消并在首次调用时同步通知集群，不等待任务退出。
+    /// 同步通知可能阻塞；需要限制等待时间时调用 `shutdown_graceful`。
     pub fn shutdown(&self) {
-        self.request_shutdown();
+        self.stop_admission();
+        if let Some(cluster) = &self.shared.cluster {
+            cluster.shutdown();
+        }
     }
 
-    /// 业务作用：关闭新会话准入并通知集群与本地任务停止。
+    /// 业务作用：停止集群输入、本地会话发布和已有会话的新入站工作，供任一关闭路径使用。
     ///
     /// 参数说明：无。
-    /// 返回：集群关闭通知正常完成或当前没有集群时为 true；本地取消始终发出。
-    fn request_shutdown(&self) -> bool {
-        // 先封住认证发布，通知器的停机回调可能同步执行扩展代码，须在准入锁外调用。
-        *self.shared.auth_admission.write().unwrap() = false;
-        let notified = self
-            .shared
-            .cluster
-            .as_ref()
-            .is_none_or(|c| c.request_shutdown());
+    /// 返回：发布终止状态，不调用通知器或等待传输退出。
+    fn stop_admission(&self) {
+        // 在认证发布锁内发布取消，先封住集群输入，随后停止本地接流，扩展通知留给锁外执行。
+        let _admission = self.shared.auth_admission.write().unwrap();
+        if let Some(cluster) = &self.shared.cluster {
+            cluster.stop_ingress();
+        }
         self.shared.cancel.cancel();
-        notified
     }
 
     /// 业务作用：先请求停止集群输入与本地任务，再在同一截止点内等待受管任务实际退出。
@@ -1196,24 +1196,24 @@ impl RunningServer {
     /// 参数说明：
     /// - `deadline`: 本次关闭的总时间预算,server 与 cluster 后台任务共同使用。
     ///
-    /// 返回：停机通知和所有被跟踪的等待均成功为 true，超时或通知器展开为 false；预算最多 365 天，不强制 abort 阻塞任务，也不确认已排队消息送达。
+    /// 返回：停机通知和受跟踪任务均结束时为 true，超时或通知器展开为 false。
+    /// 预算最多 365 天。超时后可再次等待同一次关闭，阻塞通知仍可继续，已排队消息的送达由各传输协议决定。
     #[must_use = "返回是否在 deadline 内排空,应检查"]
     pub async fn shutdown_graceful(&self, deadline: Duration) -> bool {
         // 单一绝对截止点:server 任务与集群任务**共用**同一预算,而非各给一份完整 deadline,
         // 故 shutdown_graceful 真正在 deadline 内返回,不会累加成数倍。
         // API 返回 bool 而非 Result；极端调用值收敛到 builder 同款上限，避免 deadline 加法 panic。
         let end = Instant::now() + deadline.min(MAX_SERVER_RUNTIME_DURATION);
-        let mut ok = self.request_shutdown();
+        self.stop_admission();
         // tracker.close 标记可结束等待，不禁止 spawn；取消信号负责让任务生产者停止创建工作。
         self.shared.tasks.close();
-        ok &= tokio::time::timeout_at(end, self.shared.tasks.wait())
-            .await
-            .is_ok();
-        // 集群后台任务(presence + Redis reader/publisher)共用同一截止点 join。
-        if let Some(c) = &self.shared.cluster {
-            ok &= c.wait_shutdown(end).await;
+        let local = tokio::time::timeout_at(end, self.shared.tasks.wait());
+        // 同步通知可能耗尽集群预算，本地连接排空仍独立进行并使用同一截止时间。
+        if let Some(cluster) = &self.shared.cluster {
+            let (local, cluster) = tokio::join!(local, cluster.shutdown_join(end));
+            return local.is_ok() && cluster;
         }
-        ok
+        local.await.is_ok()
     }
 
     /// 业务作用：当前活跃连接数。
@@ -2457,8 +2457,8 @@ fn publish_authenticated_session(
 ) -> Result<(), AuthAdmissionError> {
     {
         // 认证器可在完成前请求停机。与停机封口串行，避免校验后到登记或发送成功帧之间仍可越过停机边界。
-        let admission = shared.auth_admission.read().unwrap();
-        if !*admission {
+        let _admission = shared.auth_admission.read().unwrap();
+        if shared.cancel.is_cancelled() {
             return Err(AuthAdmissionError::Rejected("server shutting down"));
         }
         session.set_uid(uid);

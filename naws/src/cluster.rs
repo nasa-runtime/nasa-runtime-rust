@@ -11,11 +11,13 @@
 use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use futures::future::{BoxFuture, Shared};
+use futures::FutureExt;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -149,6 +151,7 @@ pub trait Notifier: Send + Sync {
     /// 参数说明：无。
     ///
     /// 返回：默认实现不执行动作；有后台任务的实现应发起取消，实际退出须另行等待 task_tracker。
+    /// 优雅关闭在 Tokio 阻塞任务中调用本方法，超时不会中断已经开始的同步调用。
     fn shutdown(&self) {}
     /// 业务作用：transport 的后台任务跟踪器(供 graceful shutdown join);无后台任务返回 None。
     ///
@@ -196,6 +199,9 @@ pub struct ClusterStats {
     pub data_rejected: u64,
 }
 
+/// 多次优雅关闭共享同一次通知器任务目录查询。
+type NotifierTrackerLookup = Shared<BoxFuture<'static, Result<Option<TaskTracker>, ()>>>;
+
 /// 跨节点集群编排核心。
 ///
 /// `Cluster` 只负责编码/解码、回环过滤、目标群过滤、本地分发和 presence 对账;
@@ -218,8 +224,14 @@ pub struct Cluster {
     incarnation: String,
     /// 取消信号:周期 presence 任务 select 它,shutdown 时立即退出(不必等满一个 tick)。
     cancel: CancellationToken,
-    /// 集群自有后台任务跟踪器(presence);graceful 时 close+wait 真正 join。
+    /// 跟踪周期 presence 和唯一一次停机通知，覆盖同步调用与阻塞任务。
     tasks: TaskTracker,
+    /// 首次关闭路径拥有通知权，后续等待或析构不重复调用通知器。
+    notifier_shutdown_started: AtomicBool,
+    /// 停机通知是否成功，由持有停机任务凭证的执行者发布。
+    notifier_shutdown_ok: Arc<AtomicBool>,
+    /// 通知器停机后按需查询任务目录，多个等待者共享结果。
+    notifier_tracker: OnceLock<NotifierTrackerLookup>,
     /// 可选 data plane 少拷贝 publisher；presence 永远不使用它。
     data_publisher: std::sync::OnceLock<ExtensionGuard<Arc<dyn ClusterDataPublisher>>>,
     /// 数据事件 publish 被 transport 拒(Full/Closed)的累计数;warn 按 2 的幂限频。
@@ -264,6 +276,9 @@ impl Cluster {
             incarnation: incarnation.into_string(),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
+            notifier_shutdown_started: AtomicBool::new(false),
+            notifier_shutdown_ok: Arc::new(AtomicBool::new(false)),
+            notifier_tracker: OnceLock::new(),
             data_publisher: std::sync::OnceLock::new(),
             publish_dropped: std::sync::atomic::AtomicU64::new(0),
             presence_dropped: std::sync::atomic::AtomicU64::new(0),
@@ -398,51 +413,90 @@ impl Cluster {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：设置关闭标志并发出取消，不等待任务退出；独立 data publisher 的生命周期仍由其宿主管理。
+    /// 返回：先关闭集群输入与周期任务。首次调用同步执行停机通知，完成通知后返回；后续调用直接返回。
+    /// 停机通知本身可能阻塞；等待有截止时间的关闭结果使用 `shutdown_join`。
     pub fn shutdown(&self) {
-        self.request_shutdown();
-    }
-
-    /// 先切断集群接收和周期任务。通知器展开时仍让宿主继续取消本地任务。
-    pub(crate) fn request_shutdown(&self) -> bool {
-        self.shutdown.store(true, Ordering::Release);
-        self.cancel.cancel(); // presence 任务立即退出(不必等满一个 tick)
-        if catch_extension_panic(|| self.notifier.shutdown()).is_err() {
-            tracing::error!("WebSocket cluster notifier panicked during shutdown");
-            return false;
+        self.stop_ingress();
+        if let Some(notify) = self.take_shutdown_notification() {
+            notify();
         }
-        true
     }
 
-    /// 业务作用：graceful:cancel 后在**绝对截止点 `end`** 之前 join 集群自有任务(presence)+ notifier
-    /// 后台任务(Redis reader/publisher)。各阶段共用同一截止点(不是各给一份完整 deadline),
-    /// 故总耗时受 `end` 约束。返回是否在 `end` 前全部退出。
+    /// 业务作用：撤销集群输入准入并通知周期任务退出，供本地宿主同步封口。
+    ///
+    /// 参数说明：无。
+    /// 返回：发布终止状态并发出取消，不调用通知器扩展或等待后台任务。
+    pub(crate) fn stop_ingress(&self) {
+        // 先停止接受跨节点事件，再唤醒周期任务；两步均不依赖 transport 的停机通知。
+        self.shutdown.store(true, Ordering::Release);
+        self.cancel.cancel();
+    }
+
+    /// 业务作用：将唯一一次停机通知和任务跟踪责任移交给首次请求关闭的路径。
+    ///
+    /// 参数说明：无。
+    /// 返回：首次返回拥有通知器和任务凭证的闭包；其它调用返回 None，排空时等待同一次通知。
+    fn take_shutdown_notification(&self) -> Option<impl FnOnce() + Send + 'static> {
+        // 先占跟踪凭证再发布通知已被接管，避免并发等待者在通知实际执行前误判排空。
+        let task = self.tasks.token();
+        if self.notifier_shutdown_started.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let notifier = ExtensionGuard::new(Arc::clone(&self.notifier));
+        let result = self.notifier_shutdown_ok.clone();
+        Some(move || {
+            let ok = catch_extension_panic(|| notifier.shutdown()).is_ok();
+            if !ok {
+                tracing::error!("WebSocket cluster notifier panicked during shutdown");
+            }
+            drop(notifier);
+            result.store(ok, Ordering::Release);
+            drop(task);
+        })
+    }
+
+    /// 业务作用：关闭集群输入，在同一绝对截止点内等待停机通知、周期任务及通知器后台任务。
     ///
     /// 参数说明：
     /// - `end`: 优雅关闭的绝对截止时间,所有 join 阶段共同受它约束。
     ///
-    /// 返回：停机通知成功且两个 tracker 均排空时为 true。超时或通知器展开返回 false，不强制中止剩余任务或等待独立 data publisher。
+    /// 返回：停机通知成功且两个 tracker 均排空时为 true。超时或通知器展开返回 false。
+    /// 超时后可以再次等待同一次关闭，已经开始的同步通知不能被中断，独立 data publisher 仍由宿主管理。
     pub async fn shutdown_join(&self, end: Instant) -> bool {
-        let notified = self.request_shutdown();
-        let drained = self.wait_shutdown(end).await;
-        notified && drained
-    }
-
-    /// 等待已经发出停机请求的集群。宿主可在通知和等待之间排空本地连接。
-    pub(crate) async fn wait_shutdown(&self, end: Instant) -> bool {
+        self.stop_ingress();
+        if let Some(notify) = self.take_shutdown_notification() {
+            // 通知器的同步回调可能阻塞。任务持有凭证，等待取消也不能提前声明通知已结束。
+            tokio::task::spawn_blocking(notify);
+        }
         self.tasks.close();
-        let mut ok = tokio::time::timeout_at(end, self.tasks.wait())
+        if tokio::time::timeout_at(end, self.tasks.wait())
             .await
-            .is_ok();
-        let Ok(tracker) = catch_extension_panic(|| self.notifier.task_tracker()) else {
-            tracing::error!("WebSocket cluster notifier panicked while providing its task tracker");
+            .is_err()
+        {
+            return false;
+        }
+        // 通知器可在停机通知中登记最后一批任务；之后再查询目录，并让查询受同一预算约束。
+        let lookup = self.notifier_tracker.get_or_init(|| {
+            let notifier = ExtensionGuard::new(Arc::clone(&self.notifier));
+            let job = tokio::task::spawn_blocking(move || {
+                catch_extension_panic(|| notifier.task_tracker().cloned()).map_err(|()| {
+                    tracing::error!(
+                        "WebSocket cluster notifier panicked while providing its task tracker"
+                    );
+                })
+            });
+            async move { job.await.unwrap_or(Err(())) }.boxed().shared()
+        });
+        let Ok(Ok(tracker)) = tokio::time::timeout_at(end, lookup.clone()).await else {
             return false;
         };
         if let Some(tracker) = tracker {
             tracker.close();
-            ok &= tokio::time::timeout_at(end, tracker.wait()).await.is_ok();
+            if tokio::time::timeout_at(end, tracker.wait()).await.is_err() {
+                return false;
+            }
         }
-        ok
+        self.notifier_shutdown_ok.load(Ordering::Acquire)
     }
 
     /// 业务作用：向跨节点通道提交未限制节点的广播，由各接收端按本地会话过滤。
