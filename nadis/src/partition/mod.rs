@@ -767,7 +767,7 @@ impl PreparedPartition {
     ///
     /// 返回：全部组就绪时返回运行句柄；配置或远端合同失败时关闭未激活任务并返回错误。
     pub async fn start(self) -> Result<RunningPartition> {
-        self.start_inner(true).await
+        self.start_inner(true, None).await
     }
 
     /// 业务作用：完成全部来源和执行域准备，消费仍等待宿主的整体启动屏障。
@@ -776,7 +776,16 @@ impl PreparedPartition {
     ///
     /// 返回：已准备的运行句柄；调用 activate 前不抢占来源或执行 handler，失败沿启动 owner 清理。
     pub async fn start_suspended(self) -> Result<RunningPartition> {
-        self.start_inner(false).await
+        self.start_inner(false, None).await
+    }
+
+    /// Starts a suspended runtime carrying a cleanup slot that is independent of the public slot.
+    #[doc(hidden)]
+    pub async fn __start_suspended_with_host_guard<G: Send + 'static>(
+        self,
+        guard: G,
+    ) -> Result<RunningPartition> {
+        self.start_inner(false, Some(Box::new(guard))).await
     }
 
     /// 业务作用：按宿主是否持有后续屏障建立受监督执行域。
@@ -786,7 +795,11 @@ impl PreparedPartition {
     ///
     /// 返回：注册、容量、远端消费组和执行器健康全部通过时返回运行态；任一失败保留原错误并撤销部分启动。
     /// 已有 Redis Stream/消费组不回滚；等待中被取消仍由启动守卫承担本地任务的停止责任。
-    async fn start_inner(self, activate: bool) -> Result<RunningPartition> {
+    async fn start_inner(
+        self,
+        activate: bool,
+        host_guard: Option<Box<dyn Send>>,
+    ) -> Result<RunningPartition> {
         let PreparedPartition {
             client,
             lock,
@@ -879,6 +892,7 @@ impl PreparedPartition {
                 core,
                 publisher,
                 runtimes.values().cloned().collect(),
+                host_guard,
             ),
             inner: inner.expect("默认组恒存在(groups[0])"),
             groups: runtimes,
@@ -997,6 +1011,29 @@ impl RunningPartition {
     ) -> Result<String> {
         let rt = self.rt_for_topic(topic);
         rt.publish(topic, event, route_str(key, rt.count), data, None)
+            .await
+    }
+
+    /// Checks the host admission gate while reserving the publisher ticket.
+    #[doc(hidden)]
+    pub async fn __publish_admitted<T: Serialize>(
+        &self,
+        topic: &str,
+        event: &str,
+        key: &str,
+        data: &T,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<String> {
+        let runtime = self.rt_for_topic(topic);
+        runtime
+            .publish_admitted(
+                topic,
+                event,
+                route_str(key, runtime.count),
+                data,
+                None,
+                Some(admit),
+            )
             .await
     }
 

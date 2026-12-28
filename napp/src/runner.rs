@@ -7,9 +7,11 @@ use std::{
 
 use futures_util::FutureExt;
 use tokio::time::{timeout, Instant};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     component::{action_panic_error, ActiveStack, ActiveStep, ShutdownActionCleanup},
+    di::{DiInputs, DiPlan, PlanningCheckpoint},
     future::StartupCleanup,
     initialization::{
         freeze_plan, order_enabled, own_initializer_future, EnabledInitializer, FrozenInitializer,
@@ -95,6 +97,12 @@ enum StartupStop {
     Requested,
 }
 
+impl From<ApplicationError> for StartupStop {
+    fn from(error: ApplicationError) -> Self {
+        Self::Failure(error)
+    }
+}
+
 /// Service 进入 Running 后的首次终止分类。
 enum ServiceTerminal {
     Requested,
@@ -117,6 +125,7 @@ struct ShutdownStepCounts {
     component_resources: usize,
     /// 已处理的 initializer 资源清理步骤数量。
     initializer_resources: usize,
+    di_resources: usize,
 }
 
 /// 宏展开层使用的生命周期执行器。
@@ -132,8 +141,16 @@ pub struct ApplicationRunner {
     components: Vec<ComponentEntry>,
     /// 已登记清理责任的栈，停机按相反顺序消费。
     active: ActiveStack,
+    checked_initializers: Option<&'static [crate::InitializerDescriptor]>,
     // 出栈不代表任务已退出；跨 await 保留任务门，外层取消时仍约束资源释放。
     task_gate_in_progress: bool,
+    cleanup_transferred: bool,
+    #[cfg(any(
+        feature = "mapper-cache",
+        feature = "mapper-cache-pgsql",
+        feature = "mapper-cache-sqlite"
+    ))]
+    di_l2: Option<std::sync::Weak<dyn namapper_core::MapperL2Cache>>,
     /// run 建立控制面时采用的信号来源。
     signal_mode: SignalMode,
     /// 全部异步启动阶段共享的预算，不随阶段重置。
@@ -150,6 +167,9 @@ impl Drop for ApplicationRunner {
     /// 返回：无返回值；直接取消留下 Stopping，关闭全局入口与新资源借用，不承诺异步收尾；
     /// 任务尚未析构时由其存活守卫接管清理尾部；已有 Stopped/Failed 保持不变，析构异常仅同步告警。
     fn drop(&mut self) {
+        if self.cleanup_transferred {
+            return;
+        }
         // UserHook 的中止由执行器稍后完成，其 Application 副本或任务捕获的副本可能仍然存活。
         // 先关闭登记门，再在锁外释放任务，不能依赖最后一个 Application 副本的析构来收口。
         self.application.close_user_hook();
@@ -164,6 +184,22 @@ impl Drop for ApplicationRunner {
             if let Err(error) = self.begin_stopping() {
                 report_shutdown(&error);
             }
+        }
+        #[cfg(feature = "web")]
+        self.application.force_web_stop();
+        for failure in self.active.release_staged_critical() {
+            report_shutdown(&failure);
+        }
+        // 未移交的启动扩展可能持有应用本身或栈上的依赖；在转交或释放清理栈前逐项归还。
+        for failure in self.application.release_pending_startup_extensions() {
+            report_shutdown(&failure);
+        }
+        if self
+            .active
+            .needs_startup_task_gate(self.application.info().mode())
+            && (self.supervisor.has_tasks() || self.supervisor.has_live_futures())
+        {
+            self.active.push_initializer_tasks();
         }
         let mut cleanup = CancelledRunnerCleanup {
             application: self.application.clone(),
@@ -202,6 +238,12 @@ impl Drop for ApplicationRunner {
 }
 
 /// 任务门之后尚未释放的生命周期所有权，不包含监督器，避免与任务存活守卫形成保留环。
+#[cfg(feature = "redis")]
+#[derive(Default)]
+pub(crate) struct PartitionCleanupSlot(
+    std::sync::OnceLock<Arc<std::sync::Mutex<Option<CancelledRunnerCleanup>>>>,
+);
+
 struct CancelledRunnerCleanup {
     /// 用于封闭登记与资源借用的应用身份。
     application: Application,
@@ -363,6 +405,7 @@ fn release_cancelled_step(application: &Application, step: ActiveStep) {
                 report_shutdown(&error);
             }
         }
+        ActiveStep::DiResources => application.resources().release_owner(ResourceOwner::Di),
         ActiveStep::BusinessResources => application
             .resources()
             .release_owner(ResourceOwner::Business),
@@ -404,8 +447,12 @@ impl ApplicationRunner {
         self.application.resources().close_borrowing();
         self.application.clear_global();
         let retained = std::sync::Arc::new(std::sync::Mutex::new(Some(cleanup)));
-        for runtime in self.application.redis_partitions().unfinished() {
-            let _ = runtime.retain_shutdown_dependency(retained.clone());
+        for slot in self.application.redis_partitions().unfinished() {
+            if let Some(slot) = slot.upgrade() {
+                if slot.0.set(retained.clone()).is_err() {
+                    tracing::error!("Redis partition cleanup slot was already filled");
+                }
+            }
         }
         // 消费器与普通受管任务可能同时持有依赖，任一侧尚未退出都不能触发另一侧的资源释放。
         self.supervisor.cancel_for_drop();
@@ -440,11 +487,36 @@ impl ApplicationRunner {
             supervisor,
             components: Vec::new(),
             active: ActiveStack::new(),
+            checked_initializers: None,
             task_gate_in_progress: false,
+            cleanup_transferred: false,
+            #[cfg(any(
+                feature = "mapper-cache",
+                feature = "mapper-cache-pgsql",
+                feature = "mapper-cache-sqlite"
+            ))]
+            di_l2: None,
             signal_mode: SignalMode::Disabled,
             startup_timeout: Duration::from_secs(30),
             shutdown_timeout: Duration::from_secs(15),
         }
+    }
+
+    /// 使用应用声明和本地配置预检构建 Runner，交给调用方持有的 Tokio 运行时执行。
+    ///
+    /// 组件、模式及生命周期期限采用与进程入口相同的配置规则。调用方负责运行时的
+    /// 线程配置和存活期，也可通过 `with_process_signals` 显式接管进程信号。
+    pub fn from_spec(spec: crate::ApplicationSpec) -> ApplicationResult<Self> {
+        let preflight = crate::preflight::Preflight::load_standard(&spec)?;
+        crate::process::runner_from_preflight(&spec, preflight)
+    }
+
+    pub(crate) fn with_checked_initializers(
+        mut self,
+        initializers: &'static [crate::InitializerDescriptor],
+    ) -> Self {
+        self.checked_initializers = Some(initializers);
+        self
     }
 
     /// 业务作用：设置覆盖全部启动阶段的单一绝对预算。
@@ -668,6 +740,30 @@ impl ApplicationRunner {
                 .handle_startup_stop(StartupStop::Failure(error), &mut broker)
                 .await;
         }
+        let initializers = match self
+            .checked_initializers
+            .map_or_else(crate::initialization::checked_initializers, Ok)
+        {
+            Ok(slice) => slice,
+            Err(error) => return self.handle_startup_stop(error.into(), &mut broker).await,
+        };
+        let plan_view = self.application.config_view();
+        let cancellation = self.application.cancellation_token();
+        let di_plan = match DiPlan::from_linked(
+            &self.application,
+            &plan_view,
+            DiPlanningBudget::new(startup_deadline, &cancellation, &mut broker),
+        )
+        .await
+        {
+            Ok(plan) => plan,
+            Err(stop) => return self.handle_startup_stop(stop, &mut broker).await,
+        };
+        broker.drive_pending().await;
+        if let Err(stop) = check_di_planning(startup_deadline, &cancellation, &mut broker) {
+            return self.handle_startup_stop(stop, &mut broker).await;
+        }
+        drop(plan_view);
         if let Err(stop) = self.start_components(startup_deadline, &mut broker).await {
             return self.handle_startup_stop(stop, &mut broker).await;
         }
@@ -677,7 +773,7 @@ impl ApplicationRunner {
             ApplicationMode::Batch => {
                 // Batch 的 UserHook 就是工作负载；先冻结静态计划并完成准备与初始化，
                 // 才能保证初始化失败时业务负载从未被 poll。
-                let plan = match self.freeze_initializer_plan(mode) {
+                let plan = match self.freeze_initializer_plan(mode, initializers) {
                     Ok(plan) => plan,
                     Err(error) => {
                         return self
@@ -691,7 +787,7 @@ impl ApplicationRunner {
                     return self.handle_startup_stop(stop, &mut broker).await;
                 }
                 if let Err(stop) = self
-                    .run_initializers(plan, startup_deadline, &mut broker)
+                    .run_initializers(plan, di_plan, startup_deadline, &mut broker)
                     .await
                 {
                     return self.handle_startup_stop(stop, &mut broker).await;
@@ -702,7 +798,7 @@ impl ApplicationRunner {
                     feature = "mapper-cache-pgsql",
                     feature = "mapper-cache-sqlite"
                 ))]
-                if let Err(error) = crate::mapper_cache::ensure_mapper_l2_installed() {
+                if let Err(error) = self.validate_mapper_l2() {
                     return self
                         .handle_startup_stop(StartupStop::Failure(error), &mut broker)
                         .await;
@@ -730,7 +826,7 @@ impl ApplicationRunner {
                 {
                     return self.handle_startup_stop(stop, &mut broker).await;
                 }
-                self.supervisor.close_registration().await;
+                self.supervisor.close_registration();
                 if let Err(error) = self.seal_initialization() {
                     return self
                         .handle_startup_stop(StartupStop::Failure(error), &mut broker)
@@ -761,8 +857,8 @@ impl ApplicationRunner {
 
                 // 先关闭 UserHook 与 initializer 登记，再关闭 Supervisor 公共通道并排净 ACK；
                 // 这是任何工厂开始前的唯一冻结边界。
-                self.supervisor.close_registration().await;
-                let plan = match self.freeze_initializer_plan(mode) {
+                self.supervisor.close_registration();
+                let plan = match self.freeze_initializer_plan(mode, initializers) {
                     Ok(plan) => plan,
                     Err(error) => {
                         return self
@@ -776,7 +872,7 @@ impl ApplicationRunner {
                     return self.handle_startup_stop(stop, &mut broker).await;
                 }
                 let staged_tasks = match self
-                    .run_initializers(plan, startup_deadline, &mut broker)
+                    .run_initializers(plan, di_plan, startup_deadline, &mut broker)
                     .await
                 {
                     Ok(tasks) => tasks,
@@ -797,7 +893,7 @@ impl ApplicationRunner {
                     feature = "mapper-cache-pgsql",
                     feature = "mapper-cache-sqlite"
                 ))]
-                if let Err(error) = crate::mapper_cache::ensure_mapper_l2_installed() {
+                if let Err(error) = self.validate_mapper_l2() {
                     // 尚未移交的捕获值必须先于依赖资源释放，守卫隔离各工厂的析构异常。
                     drop(staged_tasks);
                     return self
@@ -1108,9 +1204,10 @@ impl ApplicationRunner {
     fn freeze_initializer_plan(
         &self,
         mode: ApplicationMode,
+        descriptors: &'static [crate::InitializerDescriptor],
     ) -> ApplicationResult<FrozenInitializerPlan> {
         let runtime = self.application.freeze_initializers()?;
-        freeze_plan(mode, runtime)
+        freeze_plan(mode, runtime, descriptors)
     }
 
     /// 业务作用：按声明顺序执行组件 Prepare，为 initializer 建立 migration 与出站依赖边界。
@@ -1165,7 +1262,7 @@ impl ApplicationRunner {
                         signal = broker.next() => return Err(signal_to_startup_stop(signal)),
                         completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
                             if let Some(completion) = completion {
-                                classify_startup_completion(completion)?;
+                                classify_startup_completion(completion, ApplicationPhase::Prepare)?;
                             }
                         }
                         _ = tokio::time::sleep(remaining) => {
@@ -1186,34 +1283,44 @@ impl ApplicationRunner {
             &mut self.active,
             deadline.into(),
         );
-        let adapters = crate::managed_adapters::prepare(&mut context);
-        tokio::pin!(adapters);
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(StartupStop::Requested),
-                signal = broker.next() => return Err(signal_to_startup_stop(signal)),
-                _ = tokio::time::sleep_until(deadline) => return Err(StartupStop::Failure(startup_timeout_error(
-                    ApplicationPhase::Prepare,
-                ))),
-                completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
-                    if let Some(completion) = completion {
-                        classify_startup_completion(completion)?;
+        // 尾段适配器同样可能创建受管资源；其轮询或析构展开要进入异步回滚，不能跳过已登记步骤。
+        let component = ComponentId::Application;
+        let phase = ApplicationPhase::Prepare;
+        let adapters = isolate_component_startup(
+            crate::managed_adapters::prepare(&mut context),
+            component,
+            phase,
+        );
+        let mut owned = StartupCleanup::new(
+            Box::pin(adapters),
+            component,
+            phase,
+            "releasing managed adapter wait",
+        );
+        let result = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(StartupStop::Requested),
+                    signal = broker.next() => return Err(signal_to_startup_stop(signal)),
+                    _ = tokio::time::sleep_until(deadline) => return Err(StartupStop::Failure(startup_timeout_error(phase))),
+                    completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
+                        if let Some(completion) = completion {
+                            classify_startup_completion(completion, phase)?;
+                        }
                     }
-                }
-                result = &mut adapters => {
-                    if let Some(task) = result.map_err(StartupStop::Failure)? {
-                        // 资源清理责任已经压栈；探测任务交给同一监督器，在统一屏障后运行并在释放资源前收割。
-                        self.supervisor
-                            .spawn_component_critical(
-                                "managed-outbound-health-monitor",
-                                Box::pin(async move { task.await.map_err(anyhow::Error::from) }),
-                            )
-                            .map_err(StartupStop::Failure)?;
-                    }
-                    break;
+                    result = owned.value_mut() => return result.map_err(StartupStop::Failure),
                 }
             }
+        }.await;
+        if let Some(task) = finish_startup_release(result, owned.release())? {
+            // 资源清理责任已经压栈；探测任务交给同一监督器，在统一屏障后运行并在释放资源前收割。
+            self.supervisor
+                .spawn_component_critical(
+                    "managed-outbound-health-monitor",
+                    Box::pin(async move { task.await.map_err(anyhow::Error::from) }),
+                )
+                .map_err(StartupStop::Failure)?;
         }
         Ok(())
     }
@@ -1229,6 +1336,7 @@ impl ApplicationRunner {
     async fn run_initializers(
         &mut self,
         plan: FrozenInitializerPlan,
+        di_plan: DiPlan,
         deadline: Instant,
         broker: &mut SignalBroker,
     ) -> Result<Vec<StagedInitializerTask>, StartupStop> {
@@ -1236,6 +1344,7 @@ impl ApplicationRunner {
         let mut enabled = Vec::with_capacity(plan.entries.len());
         let mut pending = std::collections::VecDeque::from(plan.entries);
         let mut result = async {
+            self.assemble_di(di_plan, deadline, broker).await?;
             while let Some(entry) = pending.pop_front() {
                 match entry {
                     FrozenInitializer::Static { spec, factory } => {
@@ -1400,6 +1509,148 @@ impl ApplicationRunner {
         result.map(|()| staged_tasks)
     }
 
+    #[cfg(any(
+        feature = "mapper-cache",
+        feature = "mapper-cache-pgsql",
+        feature = "mapper-cache-sqlite"
+    ))]
+    fn validate_mapper_l2(&mut self) -> ApplicationResult<()> {
+        let expected = self.di_l2.take();
+        crate::mapper_cache::ensure_mapper_l2_installed()?;
+        if let Some(expected) = expected {
+            let valid = expected
+                .upgrade()
+                .zip(namapper_core::default_l2_cache())
+                .is_some_and(|(expected, current)| Arc::ptr_eq(&expected, &current));
+            if !valid {
+                return Err(crate::di::error(
+                    ApplicationPhase::Initialization,
+                    "Mapper L2 changed during initialization",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 业务作用：在完整 Prepare 后构造依赖图，并在首个 initializer 工厂前整批发布。
+    ///
+    /// 参数说明：
+    /// - `plan`：启动阶段已验证并排好拓扑序的装配计划。
+    /// - `deadline`：本轮启动共用的绝对截止时间。
+    /// - `broker`：装配期间接收停机与进程信号的入口。
+    ///
+    /// 返回：提交资源并接管清理责任后成功；预检、构造、复验或提交失败时由暂存区逆序释放，未提交的实例不可查询。
+    async fn assemble_di(
+        &mut self,
+        plan: DiPlan,
+        deadline: Instant,
+        broker: &mut SignalBroker,
+    ) -> Result<(), StartupStop> {
+        if plan.is_empty() {
+            return Ok(());
+        }
+        let registry = self.application.resources();
+        let snapshot = plan.preflight(registry)?;
+        #[cfg(feature = "rest")]
+        let rest = await_di_factory(
+            Box::pin(async { Ok(plan.prepare_rest(&self.application, &snapshot).await) }),
+            "REST preflight",
+            deadline,
+            &self.application,
+            &mut self.supervisor,
+            broker,
+        )
+        .await??;
+        #[cfg(any(feature = "db", feature = "db-pgsql", feature = "db-sqlite"))]
+        let mapper = await_di_factory(
+            Box::pin(async { Ok(plan.prepare_mapper(&self.application, &snapshot).await) }),
+            "Mapper preflight",
+            deadline,
+            &self.application,
+            &mut self.supervisor,
+            broker,
+        )
+        .await??;
+        let mut stage = plan.make_stage();
+        for (index, node) in plan.ordered_nodes() {
+            startup_remaining(deadline, ApplicationPhase::Initialization)?;
+            if self.application.cancellation_token().is_cancelled() {
+                return Err(StartupStop::Requested);
+            }
+            let inputs = DiInputs {
+                node,
+                stage: &stage,
+                snapshot: &snapshot,
+                registry,
+                #[cfg(feature = "rest")]
+                rest: &rest,
+                #[cfg(any(feature = "db", feature = "db-pgsql", feature = "db-sqlite"))]
+                mapper: &mapper,
+            };
+            let future = catch_unwind(AssertUnwindSafe(|| (node.descriptor.build)(inputs)))
+                .map_err(|payload| {
+                    release_shutdown_panic_payload(payload);
+                    crate::di::error(
+                        ApplicationPhase::Initialization,
+                        format!("DI factory creation panicked for {}", node.descriptor.id()),
+                    )
+                })?;
+            let output = await_di_factory(
+                future,
+                node.descriptor.id(),
+                deadline,
+                &self.application,
+                &mut self.supervisor,
+                broker,
+            )
+            .await?;
+            stage.append(index, node, output)?;
+        }
+
+        // 最后一个工厂可能立即完成，先收取已到达的关键任务和停机事件，避免向失权的应用发布资源。
+        broker.drive_pending().await;
+        let cancellation = self.application.cancellation_token();
+        loop {
+            startup_remaining(deadline, ApplicationPhase::Initialization)?;
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(StartupStop::Requested),
+                signal = broker.next() => return Err(signal_to_startup_stop(signal)),
+                completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
+                    if let Some(completion) = completion {
+                        classify_startup_completion(completion, ApplicationPhase::Initialization)?;
+                    }
+                }
+                _ = tokio::task::yield_now() => break,
+            }
+        }
+        // 工厂执行期间原客户端或数据源可能已失效，提交前须复验其当前准入。
+        #[cfg(feature = "rest")]
+        rest.check_open()?;
+        #[cfg(any(feature = "db", feature = "db-pgsql", feature = "db-sqlite"))]
+        mapper.check_open(&plan)?;
+        // 在资源表写入边界同时复核原条目及启动许可，整批可见后由清理栈接管。
+        registry.commit_di(&mut stage.batch, &snapshot, &mut self.active, || {
+            startup_remaining(deadline, ApplicationPhase::Initialization)?;
+            if cancellation.is_cancelled() {
+                return Err(StartupStop::Requested);
+            }
+            Ok(())
+        })?;
+        #[cfg(all(
+            any(
+                feature = "mapper-cache",
+                feature = "mapper-cache-pgsql",
+                feature = "mapper-cache-sqlite"
+            ),
+            any(feature = "db", feature = "db-pgsql", feature = "db-sqlite")
+        ))]
+        {
+            self.di_l2 = mapper.required_l2();
+        }
+        Ok(())
+    }
+
     /// 业务作用：封存 initializer 登记期允许扩展的资源 key 和 readiness 名称集合。
     ///
     /// 参数说明: 无。
@@ -1488,7 +1739,7 @@ impl ApplicationRunner {
                     }
                     completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
                         if let Some(completion) = completion {
-                            if let Err(stop) = classify_startup_completion(completion) {
+                            if let Err(stop) = classify_startup_completion(completion, ApplicationPhase::Ready) {
                                 crate::initialization::record_duration(
                                     &self.application,
                                     &task.initializer,
@@ -1587,7 +1838,6 @@ impl ApplicationRunner {
     ) -> Result<(), StartupStop> {
         let cancellation = self.application.cancellation_token();
         let batch = self.application.info().mode() == ApplicationMode::Batch;
-        let mut staged_tasks = Vec::new();
         let result = async {
             for component in &mut self.components {
                 let component_id = component.metadata().id;
@@ -1637,7 +1887,7 @@ impl ApplicationRunner {
                                 signal = broker.next() => return Err(signal_to_startup_stop(signal)),
                                 completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
                                     if let Some(completion) = completion {
-                                        classify_startup_completion(completion)?;
+                                        classify_startup_completion(completion, ApplicationPhase::Ready)?;
                                     }
                                 }
                                 _ = tokio::time::sleep(remaining) => {
@@ -1653,6 +1903,9 @@ impl ApplicationRunner {
                     finish_startup_release(result, owned.release())?;
                 }
                 // 任务移交仍属于 Ready 门禁，构造展开时不得放行已暂存的任务主体。
+                if self.active.has_staged_critical(component_id) {
+                    continue;
+                }
                 let task = catch_unwind(AssertUnwindSafe(|| component.owner.value_mut().take_critical_task())).map_err(
                     |payload| {
                         StartupStop::Failure(component_startup_panic(
@@ -1664,35 +1917,33 @@ impl ApplicationRunner {
                 )?;
                 if let Some((name, task)) = task {
                     // 后置组件仍可登记静态指标源；先持有但不 poll，防止出口或业务监听越过最终容量门禁。
-                    staged_tasks.push((
-                        name,
-                        StartupCleanup::new(
-                            task,
-                            component_id,
-                            ApplicationPhase::Ready,
-                            "releasing staged component task",
-                        ),
-                    ));
+                    self.active.stage_critical(component_id, ApplicationPhase::Ready, name, task)?;
                 }
             }
-            // 这里只移交所有权；所有 initializer 工厂构造与最终复验之前，Supervisor 禁止主体 poll。
-            while !staged_tasks.is_empty() {
-                let (name, mut task) = staged_tasks.remove(0);
-                self.supervisor
-                    .spawn_component_critical(
-                        name,
-                        Box::pin(async move { task.value_mut().await.map_err(anyhow::Error::from) }),
-                    )
-                    .map_err(StartupStop::Failure)?;
+            let mut staged = self.active.take_staged_critical();
+            // Preserve frozen component order even when a later component staged in Start.
+            staged.sort_by_key(|task| {
+                self.components.iter().position(|entry| entry.metadata().id == task.component)
+            });
+            let mut tasks = std::collections::VecDeque::from(staged);
+            while let Some(staged) = tasks.pop_front() {
+                let mut task = staged.task;
+                let spawn = self.supervisor.spawn_component_critical(
+                    staged.name,
+                    Box::pin(async move { task.value_mut().await.map_err(anyhow::Error::from) }),
+                );
+                if let Err(error) = spawn {
+                    while let Some(mut pending) = tasks.pop_back() {
+                        if let Some(failure) = pending.task.release() {
+                            report_shutdown(&failure);
+                        }
+                    }
+                    return Err(error.into());
+                }
             }
             Ok(())
         }
         .await;
-        for (_, task) in &mut staged_tasks {
-            if let Some(error) = task.release() {
-                report_shutdown(&error);
-            }
-        }
         result
     }
 
@@ -1721,11 +1972,6 @@ impl ApplicationRunner {
                 biased;
                 _ = cancellation.cancelled() => return Err(StartupStop::Requested),
                 signal = broker.next() => return Err(signal_to_startup_stop(signal)),
-                completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
-                    if let Some(completion) = completion {
-                        classify_startup_completion(completion)?;
-                    }
-                }
                 _ = tokio::time::sleep_until(deadline) => {
                     startup_remaining(deadline, ApplicationPhase::Ready)?;
                 }
@@ -1735,6 +1981,12 @@ impl ApplicationRunner {
                             ApplicationPhase::Ready,
                             "discovery startup confirmation closed",
                         )));
+                    }
+                }
+                // 确认已提交时先结束启动等待，留给 Running 收割同轮已完成的任务。
+                completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
+                    if let Some(completion) = completion {
+                        classify_startup_completion(completion, ApplicationPhase::Ready)?;
                     }
                 }
             }
@@ -1790,7 +2042,7 @@ impl ApplicationRunner {
                 signal = broker.next() => return Err(signal_to_startup_stop(signal)),
                 completion = self.supervisor.join_next(), if self.supervisor.has_tasks() => {
                     if let Some(completion) = completion {
-                        classify_startup_completion(completion)?;
+                        classify_startup_completion(completion, ApplicationPhase::Ready)?;
                     }
                 }
                 _ = tokio::task::yield_now() => break,
@@ -1851,7 +2103,7 @@ impl ApplicationRunner {
                         SupervisorEvent::TaskCompleted(completion) => match completion.kind {
                             TaskKind::UserHook => break classify_user_hook_completion(completion),
                             TaskKind::Critical => {
-                                break Err(StartupStop::Failure(critical_task_error(completion)));
+                                break Err(StartupStop::Failure(critical_task_error(completion, ApplicationPhase::UserHook)));
                             }
                             TaskKind::Background => report_background_completion(completion),
                         },
@@ -1898,7 +2150,7 @@ impl ApplicationRunner {
                     match completion.kind {
                         TaskKind::Critical => {
                             debug_assert_eq!(self.supervisor.task_group_state(), TaskGroupState::Running);
-                            return ServiceTerminal::Failure(critical_task_error(completion));
+                            return ServiceTerminal::Failure(critical_task_error(completion, ApplicationPhase::Running));
                         }
                         TaskKind::Background => report_background_completion(completion),
                         TaskKind::UserHook => {
@@ -1933,13 +2185,12 @@ impl ApplicationRunner {
                 primary.mark_reported();
                 self.application.set_terminal(TerminalIntent::Failure);
                 self.begin_stopping()?;
-                self.supervisor.close_registration().await;
+                self.supervisor.close_registration();
                 let context = ShutdownContext::new(
                     std::time::Instant::now() + self.shutdown_timeout,
                     ShutdownReason::StartupFailed,
                 );
                 let mut failures = self.shutdown_active_stack(&context).await;
-                self.application.resources().close();
                 failures.extend(self.release_components());
                 self.application.clear_global();
                 self.application.mark_failed()?;
@@ -1957,13 +2208,12 @@ impl ApplicationRunner {
                 };
                 self.application.set_terminal(intent);
                 self.begin_stopping()?;
-                self.supervisor.close_registration().await;
+                self.supervisor.close_registration();
                 let context = ShutdownContext::new(
                     std::time::Instant::now() + self.shutdown_timeout,
                     ShutdownReason::Signal(signal),
                 );
                 let mut failures = self.shutdown_active_stack(&context).await;
-                self.application.resources().close();
                 failures.extend(self.release_components());
                 self.application.clear_global();
                 self.application.mark_stopped()?;
@@ -1980,13 +2230,12 @@ impl ApplicationRunner {
             StartupStop::Requested => {
                 self.application.set_terminal(TerminalIntent::ServiceStop);
                 self.begin_stopping()?;
-                self.supervisor.close_registration().await;
+                self.supervisor.close_registration();
                 let context = ShutdownContext::new(
                     std::time::Instant::now() + self.shutdown_timeout,
                     ShutdownReason::Requested,
                 );
                 let mut failures = self.shutdown_active_stack(&context).await;
-                self.application.resources().close();
                 failures.extend(self.release_components());
                 self.application.clear_global();
                 self.application.mark_stopped()?;
@@ -2011,13 +2260,12 @@ impl ApplicationRunner {
         primary.mark_reported();
         self.application.set_terminal(TerminalIntent::Failure);
         if self.begin_stopping().is_ok() {
-            self.supervisor.close_registration().await;
+            self.supervisor.close_registration();
             let context = ShutdownContext::new(
                 std::time::Instant::now() + self.shutdown_timeout,
                 ShutdownReason::StartupFailed,
             );
             let mut failures = self.shutdown_active_stack(&context).await;
-            self.application.resources().close();
             failures.extend(self.release_components());
             self.application.clear_global();
             let _ = self.application.mark_failed();
@@ -2046,7 +2294,12 @@ impl ApplicationRunner {
                 ApplicationPhase::Stopping,
                 "cannot re-enter stopping from a terminal application state",
             )),
-        }
+        }?;
+        #[cfg(feature = "discovery-runtime")]
+        self.application.discovery_runtime().begin_stopping();
+        #[cfg(feature = "kafka")]
+        self.application.kafka_runtime().begin_stopping();
+        Ok(())
     }
 
     /// 业务作用：完成正常或故障触发的 Running/Batch 反向清理并写入最终公开状态。
@@ -2067,7 +2320,6 @@ impl ApplicationRunner {
         let context =
             ShutdownContext::new(std::time::Instant::now() + self.shutdown_timeout, reason);
         let mut shutdown_failures = self.shutdown_active_stack(&context).await;
-        self.application.resources().close();
         self.application.clear_global();
         let mut component_failures = self.release_components();
         // 已有失败、请求与信号保持首次原因；批任务完成尚需归还全部组件所有权才能交付成功结果。
@@ -2097,16 +2349,10 @@ impl ApplicationRunner {
     ///
     /// 返回：已同步释放对象的稳定错误；任务仍存活时移交延迟清理，仅在实际退出后释放并告警。
     fn release_components(&mut self) -> Vec<ApplicationError> {
-        // 发出取消不等于任务已经退出，不能提前释放它仍可能依赖的组件对象。
-        if self.supervisor.has_live_futures() {
-            let cleanup = CancelledRunnerCleanup {
-                application: self.application.clone(),
-                active: std::mem::replace(&mut self.active, ActiveStack::new()),
-                components: std::mem::take(&mut self.components),
-            };
-            self.defer_cancelled_cleanup(cleanup);
+        if self.cleanup_transferred {
             return Vec::new();
         }
+        self.application.resources().close();
         let mut failures = Vec::new();
         for component in self.components.iter_mut().rev() {
             if let Some(error) = component.owner.release() {
@@ -2118,6 +2364,34 @@ impl ApplicationRunner {
         failures
     }
 
+    /// 业务作用：当任务或 Redis 分区仍持有依赖时，一次性移交剩余清理栈及组件所有权。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：无返回值；移交后 Runner 析构不重复清理，剩余依赖随实际存活凭证归还。
+    fn transfer_active_cleanup(&mut self) {
+        if self.cleanup_transferred {
+            return;
+        }
+        // 先标记移交再取栈，阻止 Runner 析构重复消费已交给依赖凭证的清理责任。
+        self.cleanup_transferred = true;
+        #[cfg(feature = "web")]
+        self.application.force_web_stop();
+        let cleanup = CancelledRunnerCleanup {
+            application: self.application.clone(),
+            active: std::mem::replace(&mut self.active, ActiveStack::new()),
+            components: std::mem::take(&mut self.components),
+        };
+        self.supervisor.cancel_for_drop();
+        #[cfg(feature = "redis")]
+        // 分区任务在 Supervisor 外；它们尚未退出时先保留分区依赖，再由组合凭证约束释放。
+        if !self.application.redis_partitions().unfinished().is_empty() {
+            self.retain_partition_dependencies(cleanup);
+            return;
+        }
+        self.defer_cancelled_cleanup(cleanup);
+    }
+
     /// 业务作用：严格逆序执行所有 active step，并让每一步只消费全局 deadline 的剩余预算。
     ///
     /// 参数说明：
@@ -2125,59 +2399,82 @@ impl ApplicationRunner {
     ///
     /// 返回：按发生顺序累计的次要清理错误；无论成功、失败或预算耗尽都会输出一次有界停机摘要。
     async fn shutdown_active_stack(&mut self, context: &ShutdownContext) -> Vec<ApplicationError> {
+        #[cfg(feature = "discovery-runtime")]
+        self.application
+            .discovery_runtime()
+            .record_shutdown_deadline(context.child_context(Duration::MAX).deadline());
         let shutdown_started = StdInstant::now();
+        self.supervisor.close_registration();
+        let mut failures = self.active.release_staged_critical();
+        // 正常停机也可能留下未启用组件的计划，统一在释放依赖之前归还捕获值。
+        failures.extend(self.application.release_pending_startup_extensions());
+        if self
+            .active
+            .needs_startup_task_gate(self.application.info().mode())
+            && (self.supervisor.has_tasks() || self.supervisor.has_live_futures())
+        {
+            self.active.push_initializer_tasks();
+        }
         let planned_steps = self.active.len();
-        // UserHook 失败可能尚未生成冻结计划；先撤销其登记实例，随后才执行资源栈。
-        let mut failures = self.application.release_pending_initializers();
         let mut counts = ShutdownStepCounts::default();
         let mut business_shutdown_report = ShutdownTaskReport::default();
         let mut attempted_steps = 0_usize;
         let mut shutdown_sequence = 0_usize;
         let mut abandoned_steps = 0_usize;
+        let mut deferred_steps = 0_usize;
         let mut task_abort_attempted = false;
-
+        if let Err(error) = self.application.seal_shutdown_tasks() {
+            failures.push(error);
+        }
         #[cfg(feature = "redis")]
         {
-            // 消费 handler 可以依赖 initializer、数据库及缓存；在逆序栈关闭这些依赖前先排干消费。
-            // 所有来源先同步关闭，再使用宿主预留预算并发等待，不因单源缓慢延迟其他来源停止。
             let partitions = self.application.redis_partitions();
             let partition_context = context.child_context(Duration::MAX);
             if let Err(error) = partitions.shutdown(partition_context.deadline()).await {
                 failures.push(error);
-                let cleanup = CancelledRunnerCleanup {
-                    application: self.application.clone(),
-                    active: std::mem::replace(&mut self.active, ActiveStack::new()),
-                    components: std::mem::take(&mut self.components),
-                };
-                self.retain_partition_dependencies(cleanup);
-                return failures;
+                deferred_steps = self.active.len();
+                self.transfer_active_cleanup();
             }
         }
-
-        // 启动失败可能发生在正常 Seal 之前；先关闭登记集合，才能保证已经成功 ACK 的任务进入
-        // 本次回滚，同时阻止任何晚到的 UserHook 调用改变停机计划。
-        if let Err(error) = self.application.seal_shutdown_tasks() {
-            failures.push(error);
-        }
-        while let Some(step) = self.active.pop() {
+        while self.active.len() != 0 {
             if context.is_expired() {
-                // 当前步骤已经出栈但尚未执行；连同仍在栈内的步骤统一计入放弃数，避免摘要谎报完成。
-                abandoned_steps = planned_steps.saturating_sub(attempted_steps);
+                #[cfg(feature = "web")]
+                self.application.force_web_stop();
+                self.supervisor.cancel_for_drop();
+                task_abort_attempted = true;
                 failures.push(runner_error(
                     ApplicationPhase::Stopping,
-                    "global shutdown deadline expired; remaining active steps were abandoned",
+                    "global shutdown deadline expired before all active steps could run",
                 ));
-                // 放弃不再调用业务 label 或 shutdown，但必须在摘要前逐一释放 action，
-                // 将析构异常保留为次要失败，不能推迟到 Runner 普通析构时才展开。
-                release_abandoned_action(step, &mut failures);
-                while let Some(remaining) = self.active.pop() {
-                    release_abandoned_action(remaining, &mut failures);
+                if self.supervisor.has_live_futures() {
+                    deferred_steps = self.active.len();
+                    self.transfer_active_cleanup();
+                } else {
+                    self.application.resources().close_borrowing();
+                    self.application.clear_global();
+                    while let Some(step) = self.active.pop() {
+                        abandoned_steps += 1;
+                        if matches!(step, ActiveStep::BusinessShutdownTasks) {
+                            match self.application.take_shutdown_tasks() {
+                                Ok(tasks) => {
+                                    business_shutdown_report.registered += tasks.len();
+                                    business_shutdown_report.record_abandoned(tasks.len());
+                                    release_abandoned_shutdown_tasks(tasks, &mut failures);
+                                }
+                                Err(error) => failures.push(error),
+                            }
+                        } else {
+                            release_abandoned_step(&self.application, step, &mut failures);
+                        }
+                    }
                 }
                 break;
             }
-
+            let step = self.active.pop().expect("non-empty active stack");
             let step_started = StdInstant::now();
             let failures_before = failures.len();
+            let passed_task_gate =
+                matches!(step, ActiveStep::UserTasks | ActiveStep::InitializerTasks);
             match step {
                 ActiveStep::Action {
                     component,
@@ -2254,6 +2551,8 @@ impl ApplicationRunner {
                         }
                     }
                     if self.supervisor.has_tasks() {
+                        #[cfg(feature = "web")]
+                        self.application.force_web_stop();
                         task_abort_attempted = true;
                         let drained = self
                             .supervisor
@@ -2265,6 +2564,10 @@ impl ApplicationRunner {
                                 "managed tasks did not finish before their derived deadline",
                             ));
                         }
+                    }
+                    while self.supervisor.has_live_futures() && !task_context.is_expired() {
+                        tokio::time::sleep(task_context.remaining().min(Duration::from_millis(5)))
+                            .await;
                     }
                     self.task_gate_in_progress = false;
                     log_shutdown_step(
@@ -2354,6 +2657,31 @@ impl ApplicationRunner {
                         failures.len(),
                     );
                 }
+                ActiveStep::DiResources => {
+                    counts.di_resources += 1;
+                    let child = context.child_context(Duration::MAX);
+                    match timeout(
+                        child.remaining(),
+                        self.application.resources().shutdown_di(&child),
+                    )
+                    .await
+                    {
+                        Ok(mut resource_failures) => failures.append(&mut resource_failures),
+                        Err(_) => failures.push(runner_error(
+                            ApplicationPhase::Stopping,
+                            "DI resource shutdown exceeded its derived deadline",
+                        )),
+                    }
+                    log_shutdown_step(
+                        next_shutdown_sequence(&mut shutdown_sequence),
+                        "di-resources",
+                        "application",
+                        None,
+                        step_started,
+                        failures_before,
+                        failures.len(),
+                    );
+                }
                 ActiveStep::InitializerResources(initializer) => {
                     counts.initializer_resources += 1;
                     let resource_context = context.child_context(Duration::MAX);
@@ -2386,11 +2714,24 @@ impl ApplicationRunner {
                 }
             }
             attempted_steps += 1;
+            if passed_task_gate && self.supervisor.has_live_futures() {
+                deferred_steps = self.active.len();
+                failures.push(runner_error(
+                    ApplicationPhase::Stopping,
+                    "managed tasks still retain application resources",
+                ));
+                self.transfer_active_cleanup();
+                break;
+            }
         }
 
         // deadline 可能在更高层 action 上耗尽；仍需切换任务组并 abort，不能让 JoinSet 随普通析构失去分类信息。
         if self.supervisor.task_group_state() == TaskGroupState::Running {
             self.supervisor.begin_stopping();
+        }
+        #[cfg(feature = "web")]
+        if self.supervisor.has_tasks() {
+            self.application.force_web_stop();
         }
         if self.supervisor.has_tasks() && !task_abort_attempted {
             task_abort_attempted = true;
@@ -2402,23 +2743,39 @@ impl ApplicationRunner {
                 ));
             }
         }
-        // 高层 action 可能已经耗尽预算，使 BusinessShutdownTasks 尚未取得执行机会；仍需移交并
-        // 释放剩余 future，明确记为 Abandoned，不能让容器析构掩盖任务从未执行的事实。
-        match self.application.take_shutdown_tasks() {
-            Ok(remaining) if !remaining.is_empty() => {
-                business_shutdown_report.registered += remaining.len();
-                business_shutdown_report.record_abandoned(remaining.len());
-                release_abandoned_shutdown_tasks(remaining, &mut failures);
-                failures.push(runner_error(
-                    ApplicationPhase::Stopping,
-                    "business shutdown tasks were abandoned after the group deadline expired",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) => failures.push(error),
+        if !self.cleanup_transferred && self.supervisor.has_live_futures() {
+            deferred_steps = self.active.len();
+            failures.push(runner_error(
+                ApplicationPhase::Stopping,
+                "managed tasks still retain application resources",
+            ));
+            self.transfer_active_cleanup();
         }
-        failures.extend(self.application.close_shutdown_tasks());
+        if !self.cleanup_transferred {
+            // 高层 action 可能已经耗尽预算，使 BusinessShutdownTasks 尚未取得执行机会；仍需移交并
+            // 释放剩余 future，明确记为 Abandoned，不能让容器析构掩盖任务从未执行的事实。
+            match self.application.take_shutdown_tasks() {
+                Ok(remaining) if !remaining.is_empty() => {
+                    business_shutdown_report.registered += remaining.len();
+                    business_shutdown_report.record_abandoned(remaining.len());
+                    release_abandoned_shutdown_tasks(remaining, &mut failures);
+                    failures.push(runner_error(
+                        ApplicationPhase::Stopping,
+                        "business shutdown tasks were abandoned after the group deadline expired",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => failures.push(error),
+            }
+            failures.extend(self.application.close_shutdown_tasks());
+        }
+        let business_shutdown_deferred = if self.cleanup_transferred {
+            self.application.pending_shutdown_task_count()
+        } else {
+            0
+        };
         let deadline_exhausted = abandoned_steps > 0
+            || deferred_steps > 0
             || business_shutdown_report.abandoned > 0
             || task_abort_attempted
             || (context.is_expired() && (!failures.is_empty() || self.supervisor.has_tasks()));
@@ -2427,12 +2784,15 @@ impl ApplicationRunner {
             planned_steps,
             attempted_steps,
             abandoned_steps,
+            deferred_steps,
+            business_shutdown_deferred,
             component_actions: counts.component_actions,
             initializer_actions: counts.initializer_actions,
             task_gates: counts.task_gates,
             business_resources: counts.business_resources,
             component_resources: counts.component_resources,
             initializer_resources: counts.initializer_resources,
+            di_resources: counts.di_resources,
             business_shutdown_registered: business_shutdown_report.registered,
             business_shutdown_attempted: business_shutdown_report.attempted,
             business_shutdown_completed: business_shutdown_report.completed,
@@ -2668,14 +3028,19 @@ async fn shutdown_action(
     (label, failures)
 }
 
-/// 业务作用：释放因全局预算耗尽而未执行的 action，不调用业务回调或冒充已尝试步骤。
+/// 业务作用：按出栈顺序同步归还因全局预算耗尽而放弃的清理责任。
 ///
 /// 参数说明：
-/// - `step`：`step` 是已经出栈的放弃步骤。
-/// - `failures`：`failures` 接收独立的 action 析构异常。
+/// - `application`：持有相应资源 owner 和待归还停机闭包的本轮应用。
+/// - `step`：已按逆序出栈的放弃步骤。
+/// - `failures`：接收独立的 action 析构异常。
 ///
-/// 返回：无返回值；非 action 步骤不执行，资源所有权仍由注册表收口。
-fn release_abandoned_action(step: ActiveStep, failures: &mut Vec<ApplicationError>) {
+/// 返回：无返回值；同步释放 action、未运行的业务停机任务与对应资源 owner，不执行异步停机主体。
+fn release_abandoned_step(
+    application: &Application,
+    step: ActiveStep,
+    failures: &mut Vec<ApplicationError>,
+) {
     match step {
         ActiveStep::Action {
             mut action,
@@ -2685,7 +3050,7 @@ fn release_abandoned_action(step: ActiveStep, failures: &mut Vec<ApplicationErro
             mut action,
             ..
         } => failures.extend(action.release()),
-        _ => {}
+        step => release_cancelled_step(application, step),
     }
 }
 
@@ -2828,6 +3193,67 @@ fn shutdown_reason_label(reason: &ShutdownReason) -> &'static str {
     }
 }
 
+/// 业务作用：在共享启动预算内等待 DI 工厂，同时裁决任务早退、停机意图和扩展析构错误。
+///
+/// 参数说明：
+/// - `future`：工厂提交的唯一待轮询输出。
+/// - `id`：用于固定诊断归属的声明标识。
+/// - `deadline`：本轮启动共用的绝对截止时间。
+/// - `application`：提供显式停机请求的本轮应用。
+/// - `supervisor`：等待期间收割已登记任务的监督器。
+/// - `broker`：等待期间观察进程终止信号的控制面。
+///
+/// 返回：在期限内成功且释放 future 后移交输出；首次工厂失败或启动中断保留为主错误。
+async fn await_di_factory<T>(
+    future: crate::ApplicationFuture<'_, T>,
+    id: &'static str,
+    deadline: Instant,
+    application: &Application,
+    supervisor: &mut TaskSupervisor,
+    broker: &mut SignalBroker,
+) -> Result<T, StartupStop> {
+    let phase = ApplicationPhase::Initialization;
+    let cancellation = application.cancellation_token();
+    let mut owned = StartupCleanup::new(
+        future,
+        ComponentId::Application,
+        phase,
+        "releasing DI factory future",
+    );
+    let result = async {
+        let future = AssertUnwindSafe(owned.value_mut()).catch_unwind();
+        tokio::pin!(future);
+        loop {
+            let remaining = startup_remaining(deadline, phase)?;
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(StartupStop::Requested),
+                signal = broker.next() => return Err(signal_to_startup_stop(signal)),
+                completion = supervisor.join_next(), if supervisor.has_tasks() => {
+                    if let Some(completion) = completion {
+                        classify_startup_completion(completion, phase)?;
+                    }
+                }
+                _ = tokio::time::sleep(remaining) => {
+                    return Err(crate::di::error(phase, format!("DI factory timed out for {id}")).into());
+                }
+                result = &mut future => {
+                    return match result {
+                        Ok(Ok(value)) => Ok(value),
+                        Ok(Err(_)) => Err(crate::di::error(phase, format!("DI factory failed for {id}")).into()),
+                        Err(payload) => {
+                            release_shutdown_panic_payload(payload);
+                            Err(crate::di::error(phase, format!("DI factory panicked for {id}")).into())
+                        }
+                    };
+                }
+            }
+        }
+    }.await;
+    // 先裁决执行结果，再隔离 future 的析构，避免次要异常替换原始启动停止原因。
+    finish_startup_release(result, owned.release())
+}
+
 /// 业务作用：在 initializer future、panic 边界、全局 deadline、取消、信号与关键任务之间统一裁决。
 ///
 /// 参数说明：
@@ -2927,7 +3353,7 @@ where
                 }
                 completion = supervisor.join_next(), if supervisor.has_tasks() => {
                     if let Some(completion) = completion {
-                        if let Err(stop) = classify_startup_completion(completion) {
+                        if let Err(stop) = classify_startup_completion(completion, ApplicationPhase::Initialization) {
                             crate::initialization::record_duration(application, &name, stage, started.elapsed());
                             crate::initialization::record_failure(
                                 application,
@@ -3033,13 +3459,13 @@ where
 /// - `phase`：被隔离的启动阶段，写入异常转换后的错误上下文。
 ///
 /// 返回：正常结果保持不变；单次展开转为当前组件阶段错误，不读取异常正文。
-fn isolate_component_startup<F>(
+fn isolate_component_startup<T, F>(
     future: F,
     component: ComponentId,
     phase: ApplicationPhase,
-) -> impl Future<Output = ApplicationResult<()>>
+) -> impl Future<Output = ApplicationResult<T>>
 where
-    F: Future<Output = ApplicationResult<()>>,
+    F: Future<Output = ApplicationResult<T>>,
 {
     let mut owned = StartupCleanup::new(
         Box::pin(future),
@@ -3053,7 +3479,7 @@ where
             .await
             .unwrap_or_else(|payload| Err(component_startup_panic(component, phase, payload)));
         match (result, owned.release()) {
-            (Ok(()), Some(error)) => Err(error),
+            (Ok(_), Some(error)) => Err(error),
             (result, release) => {
                 if let Some(error) = release {
                     report_shutdown(&error);
@@ -3197,6 +3623,64 @@ fn validate_lifecycle_timeout(
     Ok(())
 }
 
+struct DiPlanningBudget<'a> {
+    deadline: Instant,
+    cancellation: &'a CancellationToken,
+    broker: &'a mut SignalBroker,
+    work: usize,
+    yield_at: StdInstant,
+}
+
+impl<'a> DiPlanningBudget<'a> {
+    const WORK_PER_YIELD: usize = 128;
+    const TIME_PER_YIELD: Duration = Duration::from_millis(2);
+
+    fn new(
+        deadline: Instant,
+        cancellation: &'a CancellationToken,
+        broker: &'a mut SignalBroker,
+    ) -> Self {
+        Self {
+            deadline,
+            cancellation,
+            broker,
+            work: 0,
+            yield_at: StdInstant::now() + Self::TIME_PER_YIELD,
+        }
+    }
+}
+
+impl PlanningCheckpoint for DiPlanningBudget<'_> {
+    type Error = StartupStop;
+
+    async fn check(&mut self) -> Result<(), StartupStop> {
+        check_di_planning(self.deadline, self.cancellation, self.broker)?;
+        self.work += 1;
+        if self.work >= Self::WORK_PER_YIELD || StdInstant::now() >= self.yield_at {
+            self.broker.drive_pending().await;
+            self.work = 0;
+            self.yield_at = StdInstant::now() + Self::TIME_PER_YIELD;
+            check_di_planning(self.deadline, self.cancellation, self.broker)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_di_planning(
+    deadline: Instant,
+    cancellation: &CancellationToken,
+    broker: &mut SignalBroker,
+) -> Result<(), StartupStop> {
+    startup_remaining(deadline, ApplicationPhase::Bootstrap)?;
+    if cancellation.is_cancelled() {
+        return Err(StartupStop::Requested);
+    }
+    if let Some(signal) = broker.try_next() {
+        return Err(signal_to_startup_stop(signal));
+    }
+    Ok(())
+}
+
 /// 业务作用：把信号控制面事件转换为启动阶段中断。
 ///
 /// 参数说明：
@@ -3231,22 +3715,26 @@ fn signal_to_service_terminal(event: SignalEvent) -> ServiceTerminal {
     }
 }
 
-/// 业务作用：分类 Ready 阶段观察到的受管任务退出。
+/// 业务作用：分类启动期间观察到的受管任务退出。
 ///
 /// 参数说明：
 ///
 /// - `completion`：Supervisor 收割到的任务身份、角色和退出结果。
+/// - `phase`：Runner 收到退出结果时所处的启动阶段。
 ///
 /// 返回：后台任务退出在记录后允许继续启动；关键任务退出或已完成的 Hook 再次出现均返回失败，交由上层回滚。
-fn classify_startup_completion(completion: TaskCompletion) -> Result<(), StartupStop> {
+fn classify_startup_completion(
+    completion: TaskCompletion,
+    phase: ApplicationPhase,
+) -> Result<(), StartupStop> {
     match completion.kind {
-        TaskKind::Critical => Err(StartupStop::Failure(critical_task_error(completion))),
+        TaskKind::Critical => Err(StartupStop::Failure(critical_task_error(completion, phase))),
         TaskKind::Background => {
             report_background_completion(completion);
             Ok(())
         }
         TaskKind::UserHook => Err(StartupStop::Failure(runner_error(
-            ApplicationPhase::Ready,
+            phase,
             "user-hook task appeared after startup hook completed",
         ))),
     }
@@ -3324,23 +3812,21 @@ fn classify_user_hook_completion(completion: TaskCompletion) -> Result<(), Start
 /// 参数说明：
 ///
 /// - `completion`：关键任务的稳定名称、TaskId 和退出结果。
+/// - `phase`：Runner 收到退出结果时所处的阶段。
 ///
-/// 返回：归属于 Supervisor/Running 的主错误；正常完成和取消也视为关键任务过早退出，业务失败另保留底层来源。
-fn critical_task_error(completion: TaskCompletion) -> ApplicationError {
+/// 返回：归属于 Supervisor 的主错误；正常完成和取消也视为关键任务过早退出，业务失败另保留底层来源。
+fn critical_task_error(completion: TaskCompletion, phase: ApplicationPhase) -> ApplicationError {
     let message = format!(
         "critical managed task `{}` (id={}) terminated while its group was running",
         completion.name,
         completion.id.get()
     );
     match completion.outcome {
-        TaskOutcome::Failed(error) => ApplicationError::with_source(
-            ComponentId::Supervisor,
-            ApplicationPhase::Running,
-            message,
-            error,
-        ),
+        TaskOutcome::Failed(error) => {
+            ApplicationError::with_source(ComponentId::Supervisor, phase, message, error)
+        }
         TaskOutcome::Completed | TaskOutcome::Panicked | TaskOutcome::Cancelled => {
-            ApplicationError::new(ComponentId::Supervisor, ApplicationPhase::Running, message)
+            ApplicationError::new(ComponentId::Supervisor, phase, message)
         }
     }
 }

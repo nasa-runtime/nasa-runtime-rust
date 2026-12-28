@@ -11,7 +11,7 @@
 - `ServiceRegistry`：服务注册写侧接口。
 - `ServiceWatch`：实例变化订阅结果。
 - `StaticDiscovery`：可原子替换、失败保留 last-good 的进程内静态 provider。
-- `DnsDiscovery`：基于系统 DNS 的 A/AAAA 查询与有界周期 watch。
+- `DnsDiscovery`：基于系统解析的 A/AAAA 查询与有界周期 watch。构造时校验 DNS 标签及不含根尾点的 253 字节上限，拒绝未指定地址、组播及带区域标识的地址。IPv4 映射地址按原 IPv4 交付，`localhost` 及其有效子域直接交付双栈回环地址。
 
 后端 crate 例如 Nacos 负责实现这些 trait；上层 REST 负载均衡只依赖本 crate 的抽象，不绑定具体 SDK。
 
@@ -69,7 +69,7 @@ napp 负责把完成占位符解析的配置交给该组件；不要把中性 `I
 
 ## 主要边界
 
-- 本 crate 不连接 Nacos 等第三方注册中心；`DnsDiscovery::discover*` 会执行 DNS 查询，启动 watch
+- 本 crate 不连接 Nacos 等第三方注册中心。`DnsDiscovery::discover*` 对普通名称使用系统解析，启动 watch
   后会拥有一个周期轮询任务，显式 `unsubscribe` 或 guard Drop 会终止该任务。
 - 负载均衡只能消费 `is_traffic_instance` 过滤后的实例。
 - watch 更新必须以完整快照替换，后端异常时由上层决定 last-good 和 stale 窗。

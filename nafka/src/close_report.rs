@@ -139,24 +139,42 @@ impl KafkaProxy {
             .groups
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pending = self
+            .inner
+            .pending_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut consumers = self
             .inner
             .stopped_consumers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut pending_groups = Vec::new();
-        let mut pending_group_count = 0;
+        let mut pending_names = std::collections::BTreeSet::new();
         for (name, group) in groups.iter() {
             let current = group.close_report();
             if current.active_owners > 0 {
-                pending_group_count += 1;
-                if pending_groups.len() < 64 {
-                    pending_groups.push(name.clone());
-                }
+                pending_names.insert(name.clone());
             }
             consumers.add(&current);
         }
+        for attempt in pending.iter() {
+            let (owners, spawning) = attempt.report_snapshot();
+            consumers.active_owners = consumers.active_owners.saturating_add(spawning.len());
+            pending_names.extend(spawning);
+            for (name, owners) in owners {
+                for owner in owners {
+                    let current = owner.close_report();
+                    if current.active_owners > 0 {
+                        pending_names.insert(name.clone());
+                    }
+                    consumers.add(&current);
+                }
+            }
+        }
+        let pending_group_count = pending_names.len();
+        let pending_groups = pending_names.into_iter().take(64).collect();
+        drop(pending);
         drop(groups);
         let (admin, auxiliary_resources_active) = {
             let live = self

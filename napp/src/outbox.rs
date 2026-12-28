@@ -40,7 +40,37 @@ const OUTBOX_METRICS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const OUTBOX_METRICS_FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_CHANNEL: &str = "global";
 
-type PublisherRoutes = BTreeMap<(String, String), Arc<dyn OutboxPublisher + Send + Sync>>;
+type SharedPublisher = Arc<dyn OutboxPublisher + Send + Sync>;
+type PendingPublisher = crate::future::StartupCleanup<SharedPublisher>;
+type PublisherRoutes = BTreeMap<(String, String), PendingPublisher>;
+
+/// 业务作用：隔离发布端的析构，使路由校验或关停可以继续释放其它发布端。
+///
+/// 参数说明：
+/// - `publisher`：等待安装的独立业务发布端。
+///
+/// 返回：保留发布语义且具备独立释放边界的发布端守卫。
+pub(crate) fn pending_publisher(publisher: SharedPublisher) -> PendingPublisher {
+    PendingPublisher::new(
+        publisher,
+        ComponentId::Outbox,
+        ApplicationPhase::Ready,
+        "releasing an Outbox publisher",
+    )
+}
+
+#[async_trait::async_trait]
+impl OutboxPublisher for PendingPublisher {
+    /// 业务作用：保持受管发布端的业务投递语义，在 dispatcher 持有守卫期间使用其下游。
+    ///
+    /// 参数说明：
+    /// - `event`：当前持久事件。
+    ///
+    /// 返回：原发布端的确认或失败分类。
+    async fn publish(&self, event: &OutboxEvent) -> Result<(), OutboxPublishError> {
+        self.value().publish(event).await
+    }
+}
 
 /// 一个事务域共享同一 dispatcher；业务事件按精确身份选择发布端，其余事件保留原计划语义。
 struct RoutedOutboxPublisher {
@@ -59,11 +89,13 @@ impl OutboxPublisher for RoutedOutboxPublisher {
     ///
     /// 返回：目标确认才成功；失败分类原样交给 dispatcher，未登记事件委托原计划。
     async fn publish(&self, event: &OutboxEvent) -> Result<(), OutboxPublishError> {
-        self.routes
+        match self
+            .routes
             .get(&(event.aggregate_type.clone(), event.event_type.clone()))
-            .unwrap_or(&self.fallback)
-            .publish(event)
-            .await
+        {
+            Some(publisher) => publisher.publish(event).await,
+            None => self.fallback.publish(event).await,
+        }
     }
 }
 
@@ -674,7 +706,7 @@ pub struct OutboxRetentionPlan {
     /// 已校验的保留期限、删除权限和单轮执行预算。
     policy: OutboxRetentionPolicy,
     /// 可选归档端；策略要求归档时必须在删除前取得有效收据。
-    archive: Option<Arc<dyn OutboxArchive + Send + Sync>>,
+    archive: Option<crate::future::StartupCleanup<Arc<dyn OutboxArchive + Send + Sync>>>,
     /// 清理轮次之间的固定等待毫秒数，失败不缩短间隔。
     interval_ms: u64,
 }
@@ -692,7 +724,7 @@ impl OutboxApplicationPlan {
     {
         Self {
             datasource_ref: None,
-            publisher,
+            publisher: Arc::new(pending_publisher(publisher)),
             poison_policy: OutboxPoisonPolicy::Block,
             retention: None,
             channels: None,
@@ -837,13 +869,22 @@ impl OutboxApplicationPlan {
     /// - `interval_ms`：两轮清理之间的间隔（1s..=1h）；清理是低频治理动作，不是热路径。
     /// - `archive`：归档端；策略要求收据时必须提供。
     ///
-    /// 返回：校验通过返回更新后的计划；任何不自洽返回 UserHook 配置错误。
+    /// 返回：校验通过返回更新后的计划；配置不自洽时返回 UserHook 错误，归档端释放异常独立记录。
     pub fn with_retention(
         mut self,
         policy: OutboxRetentionPolicy,
         interval_ms: u64,
         archive: Option<Arc<dyn OutboxArchive + Send + Sync>>,
     ) -> ApplicationResult<Self> {
+        // 归档端由业务实现；拒绝策略和回滚计划都必须先保留原错误与后续停机步骤。
+        let archive = archive.map(|archive| {
+            crate::future::StartupCleanup::new(
+                archive,
+                ComponentId::Outbox,
+                ApplicationPhase::UserHook,
+                "releasing an Outbox archive",
+            )
+        });
         if let Err(reason) = policy.validate() {
             return Err(outbox_error(
                 ApplicationPhase::UserHook,
@@ -1424,10 +1465,14 @@ impl OutboxRuntimeState {
     /// 业务作用：线性化接收唯一发布计划，禁止多个 publisher 竞争同一数据库顺序通道。
     ///
     /// 参数说明：
-    /// - `plan`：已冻结发布端和毒丸策略的完整计划。
+    /// - `submission`：等待登记的发布计划，调用方负责在登记门外释放拒绝项。
     ///
-    /// 返回：首次提交成功；Ready 已封口或重复提交返回 UserHook 错误。
-    pub(crate) fn configure(&self, plan: OutboxApplicationPlan) -> ApplicationResult<()> {
+    /// 返回：接受计划时取走所有权；已封口或重复提交时保持原所有权。
+    pub(crate) fn configure(
+        &self,
+        submission: &mut Option<OutboxApplicationPlan>,
+    ) -> ApplicationResult<()> {
+        let plan = submission.as_ref().expect("pending Outbox plan");
         if self.sealed.load(Ordering::Acquire) {
             return Err(outbox_error(
                 ApplicationPhase::UserHook,
@@ -1468,7 +1513,7 @@ impl OutboxRuntimeState {
                 ));
             }
         }
-        plans.push(plan);
+        plans.push(submission.take().expect("validated Outbox plan"));
         Ok(())
     }
 
@@ -1478,15 +1523,15 @@ impl OutboxRuntimeState {
     /// - `datasource`：规范数据源名称，限定这条发布规则所属的事务域。
     /// - `aggregate_type`：聚合类型选择条件，与事件类型构成精确匹配键；禁止使用 Saga 前缀。
     /// - `event_type`：事件种类选择条件，不匹配单条事件 ID；禁止使用 saga. 前缀。
-    /// - `publisher`：匹配事件使用的发布端，须按 OutboxPublisher 契约报告确认或失败。
+    /// - `publisher`：匹配事件的待登记发布端，调用方负责在登记门外释放拒绝项。
     ///
-    /// 返回：登记成功后由 Ready 冻结；名称非法、协议保留名称、重复或晚到登记均拒绝。
+    /// 返回：登记成功后由 Ready 冻结；名称非法、协议保留名称、重复或晚到时保留待登记发布端。
     pub(crate) fn register_publisher(
         &self,
         datasource: &str,
         aggregate_type: &str,
         event_type: &str,
-        publisher: Arc<dyn OutboxPublisher + Send + Sync>,
+        publisher: &mut Option<PendingPublisher>,
     ) -> ApplicationResult<()> {
         let mut routes = self
             .routes
@@ -1514,7 +1559,7 @@ impl OutboxRuntimeState {
                 "outbox business publisher is already registered",
             ));
         }
-        entries.insert(key, publisher);
+        entries.insert(key, publisher.take().expect("validated Outbox publisher"));
         Ok(())
     }
 
@@ -1536,6 +1581,42 @@ impl OutboxRuntimeState {
                     "outbox component requires a publishing plan during the application startup hook",
                 )
             })
+    }
+
+    /// 业务作用：启动中止时回收尚未交给 dispatcher 的发布计划与业务路由。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：逐项保留路由释放错误；计划发布端与归档端的次要错误由各自守卫记录。
+    pub(crate) fn release_pending(&self) -> Vec<ApplicationError> {
+        // 先封口再取走两类登记，业务析构可重入且不会接触仍持锁的目录。
+        self.sealed.store(true, Ordering::Release);
+        let plans = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let routes = self.take_routes();
+        drop(plans);
+        routes
+            .into_values()
+            .flat_map(BTreeMap::into_values)
+            .filter_map(|mut publisher| publisher.release())
+            .collect()
+    }
+
+    /// 业务作用：移交业务路由，由 Ready 绑定事务域或由启动中止逐项释放。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：原路由表，发布端所有权全部移出目录锁。
+    fn take_routes(&self) -> BTreeMap<String, PublisherRoutes> {
+        std::mem::take(
+            &mut *self
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// 业务作用：在数据库探针成功且停机动作已压栈后发布运行权限。
@@ -2009,7 +2090,6 @@ pub(crate) struct OutboxComponent {
     /// 所有受管投递任务共用、在 Ready 移交的整体就绪贡献项。
     contributor: Option<ReadinessContributor>,
     /// 已组合投递和清理循环、等待 Runner 取出执行的任务。
-    critical_task: Option<ApplicationFuture<'static>>,
     /// 仅使用直接调用的 Saga 客户端时不启用持久发布；仍拒绝未绑定计划的业务事件规则。
     inactive_direct_client: bool,
 }
@@ -2024,7 +2104,6 @@ impl OutboxComponent {
         Self {
             settings: None,
             contributor: None,
-            critical_task: None,
             inactive_direct_client: false,
         }
     }
@@ -2121,12 +2200,7 @@ impl ApplicationComponent for OutboxComponent {
             let settings = self.settings.clone().ok_or_else(|| {
                 outbox_error(ApplicationPhase::Ready, "outbox settings are missing")
             })?;
-            let mut routes = std::mem::take(
-                &mut *state
-                    .routes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+            let mut routes = state.take_routes();
             // 每个业务目标必须依附一个既有事务域计划，遗漏绑定时在任何 dispatcher 启动前拒绝。
             if routes.keys().any(|datasource| {
                 !plans.iter().any(|plan| {
@@ -2319,93 +2393,87 @@ impl ApplicationComponent for OutboxComponent {
             // 保留清理与 dispatcher 在同一关键任务内并行:清理停摆只降级观测面,绝不
             // 反向终止投递;全部循环只在应用停机边界退出。启用分片时未分片 dispatcher
             // 被按 lane 循环整体取代,同进程不存在两种 claim 并行。
-            self.critical_task = Some(Box::pin(async move {
-                let mut datasource_tasks = tokio::task::JoinSet::new();
-                for (index, (outbox, mut plan, settings, lanes)) in prepared.into_iter().enumerate()
-                {
-                    let application = application.clone();
-                    let state = Arc::clone(&state);
-                    let contributor = contributor.clone();
-                    let datasource_health = datasource_health
-                        .as_ref()
-                        .and_then(|health| health.get(index))
-                        .cloned();
-                    datasource_tasks.spawn(async move {
-                        let retention = plan.retention.take();
-                        let dispatch: ApplicationFuture<'static> = match lanes {
-                            Some(lanes) => {
-                                let mut lane_tasks = tokio::task::JoinSet::new();
-                                for lane in lanes {
-                                    lane_tasks.spawn(run_lane_dispatch_loop(
+            if context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "outbox-dispatcher",
+                    Box::pin(async move {
+                        let mut datasource_tasks = tokio::task::JoinSet::new();
+                        for (index, (outbox, mut plan, settings, lanes)) in prepared.into_iter().enumerate()
+                        {
+                            let application = application.clone();
+                            let state = Arc::clone(&state);
+                            let contributor = contributor.clone();
+                            let datasource_health = datasource_health
+                                .as_ref()
+                                .and_then(|health| health.get(index))
+                                .cloned();
+                            datasource_tasks.spawn(async move {
+                                let retention = plan.retention.take();
+                                let dispatch: ApplicationFuture<'static> = match lanes {
+                                    Some(lanes) => {
+                                        let mut lane_tasks = tokio::task::JoinSet::new();
+                                        for lane in lanes {
+                                            lane_tasks.spawn(run_lane_dispatch_loop(
+                                                application.clone(),
+                                                Arc::clone(&state),
+                                                outbox.clone(),
+                                                Arc::clone(&plan.publisher),
+                                                plan.poison_policy,
+                                                settings.clone(),
+                                                contributor.clone(),
+                                                lane,
+                                            ));
+                                        }
+                                        Box::pin(async move {
+                                            while let Some(joined) = lane_tasks.join_next().await {
+                                                joined.map_err(|error| {
+                                                    outbox_source_error(
+                                                        ApplicationPhase::Running,
+                                                        "outbox lane dispatcher terminated abnormally",
+                                                        error,
+                                                    )
+                                                })??;
+                                            }
+                                            Ok(())
+                                        })
+                                    }
+                                    None => Box::pin(run_dispatch_loop(
                                         application.clone(),
                                         Arc::clone(&state),
                                         outbox.clone(),
-                                        Arc::clone(&plan.publisher),
-                                        plan.poison_policy,
-                                        settings.clone(),
-                                        contributor.clone(),
-                                        lane,
-                                    ));
-                                }
-                                Box::pin(async move {
-                                    while let Some(joined) = lane_tasks.join_next().await {
-                                        joined.map_err(|error| {
-                                            outbox_source_error(
-                                                ApplicationPhase::Running,
-                                                "outbox lane dispatcher terminated abnormally",
-                                                error,
-                                            )
-                                        })??;
+                                        plan,
+                                        settings,
+                                        contributor,
+                                        datasource_health,
+                                    )),
+                                };
+                                match retention {
+                                    Some(retention_plan) => {
+                                        let retention =
+                                            run_retention_loop(application, state, outbox, retention_plan);
+                                        let (dispatch_outcome, retention_outcome) =
+                                            tokio::join!(dispatch, retention);
+                                        dispatch_outcome.and(retention_outcome)
                                     }
-                                    Ok(())
-                                })
-                            }
-                            None => Box::pin(run_dispatch_loop(
-                                application.clone(),
-                                Arc::clone(&state),
-                                outbox.clone(),
-                                plan,
-                                settings,
-                                contributor,
-                                datasource_health,
-                            )),
-                        };
-                        match retention {
-                            Some(retention_plan) => {
-                                let retention =
-                                    run_retention_loop(application, state, outbox, retention_plan);
-                                let (dispatch_outcome, retention_outcome) =
-                                    tokio::join!(dispatch, retention);
-                                dispatch_outcome.and(retention_outcome)
-                            }
-                            None => dispatch.await,
+                                    None => dispatch.await,
+                                }
+                            });
                         }
-                    });
-                }
-                while let Some(joined) = datasource_tasks.join_next().await {
-                    joined.map_err(|error| {
-                        outbox_source_error(
-                            ApplicationPhase::Running,
-                            "outbox datasource dispatcher terminated abnormally",
-                            error,
-                        )
-                    })??;
-                }
-                Ok(())
-            }));
+                        while let Some(joined) = datasource_tasks.join_next().await {
+                            joined.map_err(|error| {
+                                outbox_source_error(
+                                    ApplicationPhase::Running,
+                                    "outbox datasource dispatcher terminated abnormally",
+                                    error,
+                                )
+                            })??;
+                        }
+                        Ok(())
+                    }),
+                )?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：把唯一 Outbox dispatcher 移交 Runner 作为关键任务监督。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：首次调用返回任务；重复调用返回 `None`。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("outbox-dispatcher", task))
     }
 }
 
@@ -2724,8 +2792,8 @@ async fn run_retention_loop(
             // “服务端已提交、进程却按超时记账”的不确定窗口。
             let archive = plan
                 .archive
-                .as_deref()
-                .map(|archive| archive as &(dyn OutboxArchive + Sync));
+                .as_ref()
+                .map(|archive| archive.value().as_ref() as &(dyn OutboxArchive + Sync));
             let outcome = outbox.retention_round(&plan.policy, archive, now_ms).await;
             state.retention_rounds.fetch_add(1, Ordering::Relaxed);
             match outcome {

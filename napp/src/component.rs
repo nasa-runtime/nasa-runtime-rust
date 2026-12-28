@@ -211,6 +211,8 @@ pub trait ApplicationComponent: Send {
 
 /// active stack 中可以严格反向执行的一类已激活步骤。
 pub(crate) enum ActiveStep {
+    /// Atomically published startup dependency graph.
+    DiResources,
     /// 组件已产生副作用的清理动作，按其激活位置反向执行。
     Action {
         /// 副作用的稳定组件身份。
@@ -239,10 +241,25 @@ pub(crate) enum ActiveStep {
     UserTasks,
 }
 
+pub(crate) struct StagedComponentTask {
+    pub(crate) component: ComponentId,
+    pub(crate) name: &'static str,
+    pub(crate) task: crate::future::StartupCleanup<ApplicationFuture<'static>>,
+}
+
+pub(crate) fn stages_component_task(mode: crate::ApplicationMode, component: ComponentId) -> bool {
+    mode != crate::ApplicationMode::Batch
+        || matches!(
+            component,
+            ComponentId::Observability | ComponentId::SqlObservability
+        )
+}
+
 /// 记录成功副作用及动态任务、资源步骤的唯一逆序清理栈。
 pub(crate) struct ActiveStack {
     /// 已登记步骤的清理所有权，尾部是下一项待执行步骤。
     steps: Vec<ActiveStep>,
+    pending_critical: Vec<StagedComponentTask>,
     /// 本生命周期已压入资源清理步骤的组件，弹栈后仍保留标记，避免重复压入该类步骤。
     component_resources: HashSet<ComponentId>,
     /// 本生命周期已建立资源清理步骤的 initializer 身份。
@@ -250,6 +267,76 @@ pub(crate) struct ActiveStack {
 }
 
 impl ActiveStack {
+    pub(crate) fn stage_critical(
+        &mut self,
+        component: ComponentId,
+        phase: ApplicationPhase,
+        name: &'static str,
+        future: ApplicationFuture<'static>,
+    ) -> ApplicationResult<()> {
+        let task = crate::future::StartupCleanup::new(
+            future,
+            component,
+            phase,
+            "releasing staged component task",
+        );
+        if name.trim().is_empty() || self.has_staged_critical(component) {
+            return Err(ApplicationError::new(
+                component,
+                phase,
+                "invalid or duplicate staged component task",
+            ));
+        }
+        self.pending_critical.push(StagedComponentTask {
+            component,
+            name,
+            task,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn has_staged_critical(&self, component: ComponentId) -> bool {
+        self.pending_critical
+            .iter()
+            .any(|task| task.component == component)
+    }
+
+    pub(crate) fn take_staged_critical(&mut self) -> Vec<StagedComponentTask> {
+        std::mem::take(&mut self.pending_critical)
+    }
+
+    pub(crate) fn release_staged_critical(&mut self) -> Vec<ApplicationError> {
+        let mut errors = Vec::new();
+        while let Some(mut task) = self.pending_critical.pop() {
+            errors.extend(task.task.release());
+        }
+        errors
+    }
+
+    pub(crate) fn needs_startup_task_gate(&self, mode: crate::ApplicationMode) -> bool {
+        match mode {
+            crate::ApplicationMode::Service => {
+                !self
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, ActiveStep::InitializerTasks))
+                    && !matches!(self.steps.last(), Some(ActiveStep::UserTasks))
+            }
+            crate::ApplicationMode::Batch => !self
+                .steps
+                .iter()
+                .any(|step| matches!(step, ActiveStep::UserTasks | ActiveStep::InitializerTasks)),
+        }
+    }
+
+    pub(crate) fn reserve_di_step(&mut self) {
+        self.steps.reserve(1);
+    }
+
+    pub(crate) fn push_di_resources(&mut self) {
+        self.steps.push(ActiveStep::DiResources);
+    }
+
     /// 业务作用：创建尚未激活任何副作用的空栈。
     ///
     /// 参数说明：无。
@@ -258,6 +345,7 @@ impl ActiveStack {
     pub(crate) fn new() -> Self {
         Self {
             steps: Vec::new(),
+            pending_critical: Vec::new(),
             component_resources: HashSet::new(),
             initializer_resources: HashSet::new(),
         }
@@ -567,3 +655,41 @@ impl PrepareContext<'_> {
         }
     }
 }
+
+macro_rules! critical_task_context {
+    ($context:ident, $phase:ident) => {
+        impl $context<'_> {
+            /// Whether this mode runs the component's staged task.
+            pub fn stages_critical_tasks(&self) -> bool {
+                stages_component_task(self.application.info().mode(), self.component)
+            }
+
+            /// Give the Runner ownership before subsequent startup work can fail.
+            pub fn stage_critical_task(
+                &mut self,
+                name: &'static str,
+                future: ApplicationFuture<'static>,
+            ) -> ApplicationResult<()> {
+                if !self.stages_critical_tasks() {
+                    let _owned = crate::future::StartupCleanup::new(
+                        future,
+                        self.component,
+                        ApplicationPhase::$phase,
+                        "releasing inactive component task",
+                    );
+                    return Err(ApplicationError::new(
+                        self.component,
+                        ApplicationPhase::$phase,
+                        "component task is unavailable in this application mode",
+                    ));
+                }
+                self.active
+                    .stage_critical(self.component, ApplicationPhase::$phase, name, future)
+            }
+        }
+    };
+}
+
+critical_task_context!(StartContext, Start);
+critical_task_context!(PrepareContext, Prepare);
+critical_task_context!(ReadyContext, Ready);

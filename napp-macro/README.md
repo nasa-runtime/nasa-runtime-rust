@@ -1,10 +1,21 @@
 # napp-macro
 
-`#[nasa::application(...)]` 与 `#[nasa::initializer(...)]` 属性宏的实现 crate。业务项目不直接依赖它，
+应用入口 `#[nasa::application(...)]`、业务初始化 `#[nasa::initializer(...)]` 与组件声明
+`#[nasa::compoment]` 的实现 crate。业务项目不直接依赖它，
 经 `nasa` 门面的 `application` feature 使用。initializer 会在 migration 和出站依赖准备完成后、
 入站能力开放前参与三轮全局初始化屏障；运行时语义见
 [napp](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp/README.md) 与
 [运维指南](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/docs/operations.md)。
+
+## 组件字段注入
+
+`#[compoment]` 允许用 `#[resource]`、`#[resource(name = "...")]` 和显式可选字段声明依赖。
+Service 在 UserHook 返回前用 `app.register` 或 `app.register_named` 提供手动资源。组件在 Prepare 完成后、
+initializer 执行前构造。Batch 的工作负载登记发生在本轮注入之后。
+
+[字段语法、所有内置资源类型与业务配置](src/resource.md) 也是 `#[nasa::compoment]` 的 rustdoc 内容。
+
+## 应用入口与初始化
 
 `config = configuration` 在同步 preflight 前登记严格配置工厂，让有序文件导入、嵌套默认值和来源观察
 进入同一启动与重载流程。工厂决定加载策略，业务 `app` Hook 继续负责业务资源和任务登记。

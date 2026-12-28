@@ -435,6 +435,16 @@ Principal 的 tenant 或 subject/client_id，以及摘要后的 API key 计量�
 拒绝，超额返回 `429` / `Retry-After`。完整装配顺序、窗口上限和键空间合同见
 [napp README](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp/README.md#跨副本分布式业务配额)。
 
+## 资源注入
+
+`application` feature 同时提供 `#[nasa::compoment]` 和字段属性 `#[resource]`。字段按类型与可选名称连接
+容器中的共享资源，例如具名 `ManagedRedisProxy`、`ManagedWsClient` 和数据库池。Kafka 生产端在
+Service UserHook 取得 `app.kafka(client)?.producer_lane(lane)?`，用 `app.register_named` 登记后依名称注入。
+`app.register` 登记无名资源，Service 的登记在 UserHook 返回前完成。Batch 的工作负载在本轮装配之后执行。
+
+[应用容器与手动登记示例](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp/README.md#资源注入) ·
+[完整字段类型及配置清单](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp-macro/src/resource.md)
+
 ## 业务初始化屏障
 
 initializer 用于在 migration 与出站依赖已经可用、入站监听和消费循环尚未开放的窗口，装配动态

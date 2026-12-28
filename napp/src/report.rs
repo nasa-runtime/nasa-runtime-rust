@@ -15,6 +15,8 @@ pub(crate) struct ShutdownSummary {
     pub(crate) attempted_steps: usize,
     /// 全局 deadline 耗尽后未执行的步骤数。
     pub(crate) abandoned_steps: usize,
+    pub(crate) deferred_steps: usize,
+    pub(crate) business_shutdown_deferred: usize,
     /// 组件 action 步骤数。
     pub(crate) component_actions: usize,
     /// initializer action 步骤数。
@@ -27,6 +29,7 @@ pub(crate) struct ShutdownSummary {
     pub(crate) component_resources: usize,
     /// initializer 资源清理步骤数。
     pub(crate) initializer_resources: usize,
+    pub(crate) di_resources: usize,
     /// UserHook 成功登记的业务停机任务数。
     pub(crate) business_shutdown_registered: usize,
     /// 实际取得 poll 机会的业务停机任务数。
@@ -181,17 +184,20 @@ pub(crate) fn report_shutdown_summary(summary: &ShutdownSummary) {
         "completed"
     };
     let message = bounded(&format!(
-        "application shutdown summary: outcome={outcome} reason={} planned_steps={} attempted_steps={} abandoned_steps={} component_actions={} initializer_actions={} task_gates={} business_resources={} component_resources={} initializer_resources={} business_shutdown_registered={} business_shutdown_attempted={} business_shutdown_completed={} business_shutdown_failed={} business_shutdown_timed_out={} business_shutdown_panicked={} business_shutdown_abandoned={} failures={} task_abort_attempted={} deadline_exhausted={} duration_ms={}\n",
+        "application shutdown summary: outcome={outcome} reason={} planned_steps={} attempted_steps={} abandoned_steps={} deferred_steps={} business_shutdown_deferred={} component_actions={} initializer_actions={} task_gates={} business_resources={} component_resources={} initializer_resources={} di_resources={} business_shutdown_registered={} business_shutdown_attempted={} business_shutdown_completed={} business_shutdown_failed={} business_shutdown_timed_out={} business_shutdown_panicked={} business_shutdown_abandoned={} failures={} task_abort_attempted={} deadline_exhausted={} duration_ms={}\n",
         summary.reason,
         summary.planned_steps,
         summary.attempted_steps,
         summary.abandoned_steps,
+        summary.deferred_steps,
+        summary.business_shutdown_deferred,
         summary.component_actions,
         summary.initializer_actions,
         summary.task_gates,
         summary.business_resources,
         summary.component_resources,
         summary.initializer_resources,
+        summary.di_resources,
         summary.business_shutdown_registered,
         summary.business_shutdown_attempted,
         summary.business_shutdown_completed,

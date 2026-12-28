@@ -11,6 +11,14 @@ use serde::de::DeserializeOwned;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(
+    feature = "web",
+    feature = "redis",
+    feature = "kafka",
+    feature = "ws",
+    feature = "ws-client"
+))]
+use crate::future::StartupCleanup;
 use crate::{
     config::{ConfigStore, ConfigView},
     global,
@@ -32,7 +40,7 @@ pub type RouterTransform =
 
 #[cfg(feature = "web")]
 pub(crate) struct RouterRegistration {
-    pub(crate) transform: RouterTransform,
+    pub(crate) transform: StartupCleanup<RouterTransform>,
     pub(crate) scope: Option<String>,
 }
 
@@ -244,12 +252,14 @@ pub(crate) struct ApplicationInner {
     /// Web 组件一次写入、能力句柄只读访问的运行时元数据和请求计数器。
     #[cfg(feature = "web")]
     web_runtime: Arc<crate::web_handle::WebRuntimeState>,
+    #[cfg(feature = "web")]
+    web_tasks: OnceLock<Arc<crate::web::tasks::WebTasks>>,
     /// 长连接组件发布发送器与真实监听地址、能力句柄只读访问的运行时状态。
     #[cfg(feature = "ws")]
     ws_runtime: Arc<crate::capabilities::WsRuntimeState>,
     /// UserHook 登记的长连接服务定制队列；语义与路由定制队列一致，取走即封口。
     #[cfg(feature = "ws")]
-    ws_customizations: StdMutex<Option<Vec<WsCustomization>>>,
+    ws_customizations: StdMutex<Option<Vec<StartupCleanup<WsCustomization>>>>,
     #[cfg(any(feature = "ws-redis", feature = "ws-kafka"))]
     ws_cluster_plan: StdMutex<Option<crate::ws_cluster::WsClusterPlan>>,
     /// UserHook 登记的路由定制队列。
@@ -260,7 +270,7 @@ pub(crate) struct ApplicationInner {
     router_transforms: StdMutex<Option<Vec<RouterRegistration>>>,
     /// UserHook 登记的 mapping 计划变换；Ready 取走后永久封口。
     #[cfg(feature = "web")]
-    mapping_transforms: StdMutex<Option<Vec<MappingTransform>>>,
+    mapping_transforms: StdMutex<Option<Vec<StartupCleanup<MappingTransform>>>>,
     /// Web Ready 审计成功后发布的只读 MappingRuntime。
     #[cfg(feature = "web")]
     mapping_runtime: OnceLock<Arc<naweb::MappingRuntime>>,
@@ -433,6 +443,8 @@ impl Application {
                 web_addr: OnceLock::new(),
                 #[cfg(feature = "web")]
                 web_runtime: Arc::new(crate::web_handle::WebRuntimeState::new()),
+                #[cfg(feature = "web")]
+                web_tasks: OnceLock::new(),
                 #[cfg(feature = "ws")]
                 ws_runtime: Arc::new(crate::capabilities::WsRuntimeState::new()),
                 #[cfg(feature = "ws")]
@@ -511,6 +523,11 @@ impl Application {
         self.inner.state.load()
     }
 
+    #[cfg(feature = "redis")]
+    pub(crate) fn state_cell(&self) -> Arc<crate::state::StateCell> {
+        self.inner.state.clone()
+    }
+
     /// 业务作用：订阅进程生命周期转换，供受管组件在 Ready 与停机边界被精确唤醒。
     ///
     /// 参数说明: 无。
@@ -541,6 +558,27 @@ impl Application {
     /// 返回：按名称排序的依赖和聚合 ready/degraded 状态；不执行外部探测、不修改已发布状态，也不包含 Application 生命周期判断。完整就绪判断应使用 is_ready。
     pub fn readiness_snapshot(&self) -> crate::readiness::ReadinessSnapshot {
         self.inner.readiness.snapshot(std::time::Instant::now())
+    }
+
+    /// 业务作用：从 Ready 阶段已封存的目录取得发现确认所需的关键业务贡献项。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：只含本地业务贡献项的证据入口，不读发现自身的就绪结果。
+    #[cfg(feature = "discovery-runtime")]
+    pub(crate) fn local_discovery_readiness(&self) -> crate::readiness::LocalDiscoveryReadiness {
+        self.inner.readiness.local_discovery_readiness()
+    }
+
+    /// 业务作用：保持应用的 Ready 生命周期资格，直到发现启动结果提交。
+    ///
+    /// 参数说明：
+    /// - `confirm`：复验依赖及协议入口并提交发现启动结果的同步动作。
+    ///
+    /// 返回：仅应用处于 Ready 时执行动作，停机状态提交与该动作串行。
+    #[cfg(feature = "discovery-runtime")]
+    pub(crate) fn with_discovery_startup(&self, confirm: impl FnOnce()) {
+        self.inner.state.with_discovery_ready(confirm);
     }
 
     /// 业务作用：封口就绪注册表:此后组件/业务不能再注册 readiness contributor。
@@ -666,17 +704,18 @@ impl Application {
     /// - `value`：把所有权交给 Application 的线程安全业务资源。
     ///
     /// 返回：资源登记成功后归应用所有；窗口已关闭、类型键重复或资源表封口时拒绝。
+    ///
+    /// # 字段注入
+    ///
+    /// Service 在 UserHook 返回前登记；Prepare 完成后，具有 `#[resource]` 字段的组件可克隆同类型的值。
+    /// 注入的类型须实现 `Clone + Send + Sync + 'static`，例如登记 `Arc<Client>` 对应
+    /// `#[resource] client: Arc<Client>`。Batch 的工作负载在组件装配之后运行，其中的登记供后续查找。
+    /// 同类型具名键使用 [`Self::register_named`]。
     pub fn register<T>(&self, value: T) -> ApplicationResult<()>
     where
         T: Send + Sync + 'static,
     {
-        let _gate = self
-            .inner
-            .user_registration_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ensure_user_hook_open("resource registration")?;
-        self.inner.resources.register(value)
+        self.register_user_resource(None::<&str>, value, None)
     }
 
     /// 业务作用：在同一资源类型下登记一个带 qualifier 的业务资源。
@@ -687,17 +726,17 @@ impl Application {
     /// - `value`：把所有权交给 Application 的线程安全业务资源。
     ///
     /// 返回：按类型与 qualifier 唯一登记；窗口关闭、名称非法、同键重复或资源表封口时拒绝。
+    ///
+    /// # 字段注入
+    ///
+    /// 在 Service UserHook 返回前登记 `app.register_named("orders", lane)?`，组件可用
+    /// `#[resource(name = "orders")] producer: ProducerLane` 读取。类型必须与传入值一致，
+    /// 名称必须与 qualifier 一致。initializer 已晚于本轮字段装配；UserHook 结束后登记门关闭。
     pub fn register_named<T>(&self, qualifier: impl AsRef<str>, value: T) -> ApplicationResult<()>
     where
         T: Send + Sync + 'static,
     {
-        let _gate = self
-            .inner
-            .user_registration_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ensure_user_hook_open("resource registration")?;
-        self.inner.resources.register_named(qualifier, value)
+        self.register_user_resource(Some(qualifier), value, None)
     }
 
     /// 业务作用：登记一个需要显式异步 shutdown 的业务资源。
@@ -707,17 +746,17 @@ impl Application {
     /// - `value`：实现 ManagedResource 且 Drop 保持非阻塞的资源所有权。
     ///
     /// 返回：登记资源及异步关闭责任；窗口关闭、同类型键重复或封口时拒绝，成功项由应用统一停机。
+    /// 该条目持有独占关闭责任，字段装配会拒绝直接注入。需要共享该能力时，用 [`Self::register`]
+    /// 另行登记一个可克隆的使用句柄。
     pub fn register_managed<T>(&self, value: T) -> ApplicationResult<()>
     where
         T: ManagedResource,
     {
-        let _gate = self
-            .inner
-            .user_registration_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ensure_user_hook_open("managed resource registration")?;
-        self.inner.resources.register_managed(value)
+        self.register_user_resource(
+            None::<&str>,
+            value,
+            Some(crate::resources::shutdown_managed::<T>),
+        )
     }
 
     /// 业务作用：登记一个带 qualifier 且需要显式异步 shutdown 的业务资源。
@@ -728,6 +767,8 @@ impl Application {
     /// - `value`：实现 ManagedResource 且 Drop 保持非阻塞的资源所有权。
     ///
     /// 返回：按类型与 qualifier 登记资源及关闭责任；非法名称、重名、关闭窗口或封口时拒绝。
+    /// 有异步关闭责任的条目由容器独占。组件用 `#[resource]` 共享该能力时，请通过
+    /// [`Self::register_named`] 另行发布可克隆的使用句柄。
     pub fn register_named_managed<T>(
         &self,
         qualifier: impl AsRef<str>,
@@ -736,15 +777,50 @@ impl Application {
     where
         T: ManagedResource,
     {
-        let _gate = self
-            .inner
-            .user_registration_gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.ensure_user_hook_open("managed resource registration")?;
-        self.inner
-            .resources
-            .register_named_managed(qualifier, value)
+        self.register_user_resource(
+            Some(qualifier),
+            value,
+            Some(crate::resources::shutdown_managed::<T>),
+        )
+    }
+
+    /// 业务作用：在 UserHook 内提交业务资源，并让被拒资源在登记门外归还。
+    ///
+    /// 参数说明：
+    /// - `name`：具名资源键，省略时使用类型键。
+    /// - `value`：待移交给业务资源 owner 的值。
+    /// - `shutdown`：受管资源的异步关闭入口，普通资源省略。
+    ///
+    /// 返回：资源成功发布时返回成功；名称、窗口或目录拒绝时不发布值，原错误不受值析构影响。
+    fn register_user_resource<T: Send + Sync + 'static>(
+        &self,
+        name: Option<impl AsRef<str>>,
+        value: T,
+        shutdown: Option<crate::resources::ErasedShutdown>,
+    ) -> ApplicationResult<()> {
+        use crate::resources::{prepare_resource_name, PendingResource, ResourceOwner};
+
+        let operation = if shutdown.is_some() {
+            "managed resource registration"
+        } else {
+            "resource registration"
+        };
+        let mut pending = PendingResource::new(value, ResourceOwner::Business, shutdown);
+        let open = self.ensure_user_hook_open(operation);
+        let name = prepare_resource_name(name, open.is_ok());
+        open?;
+        // 名称转换在锁外完成；在锁内复查封口状态，避免前一次检查与停机交错时迟到发布。
+        let result = {
+            let _gate = self
+                .inner
+                .user_registration_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ensure_user_hook_open(operation)
+                .and_then(|()| self.inner.resources.commit_resource(&mut pending, name?))
+        };
+        drop(pending);
+        result
     }
 
     /// 业务作用：在 UserHook 期间登记一个只在应用停机阶段执行一次的异步业务任务。
@@ -817,7 +893,9 @@ impl Application {
         I: crate::Initialization,
     {
         // 门禁拒绝也会释放调用方移交的实例；先建立保护，避免析构展开覆盖登记错误。
-        let initializer = crate::initialization::own_initializer(Box::new(initializer));
+        let mut initializer = Some(crate::initialization::own_initializer(Box::new(
+            initializer,
+        )));
         let _gate = self
             .inner
             .user_registration_gate
@@ -831,7 +909,7 @@ impl Application {
                 "runtime initializers are only accepted during the Service user hook",
             ));
         }
-        self.inner.initializers.register(spec, initializer)
+        self.inner.initializers.register(spec, &mut initializer)
     }
 
     /// 业务作用：异步借用一个无 qualifier 的已登记资源。
@@ -1740,6 +1818,13 @@ impl Application {
             + Send
             + 'static,
     {
+        // 拒绝时捕获值必须在登记门外析构，允许其安全观察封口结果。
+        let mut pending = Some(StartupCleanup::new(
+            Box::new(register) as crate::redis_partition::Register,
+            ComponentId::Redis,
+            ApplicationPhase::Prepare,
+            "releasing an unexecuted Redis partition plan",
+        ));
         let _gate = self
             .inner
             .user_registration_gate
@@ -1760,7 +1845,7 @@ impl Application {
         }
         self.inner
             .redis_partitions
-            .configure(source, critical, register)
+            .configure(source, critical, &mut pending)
     }
 
     /// 业务作用：取得已经准备的指定来源消费器，复用其独立发布和执行预算。
@@ -1825,6 +1910,15 @@ impl Application {
         F: Fn(nadis::pubsub::Message) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ApplicationResult<()>> + Send + 'static,
     {
+        // 拒绝时保留锁外的释放责任，允许捕获值析构期间重入登记。
+        let handler: crate::redis_tasks::Handler =
+            Arc::new(move |message| Box::pin(handler(message)));
+        let mut pending = Some(StartupCleanup::new(
+            handler,
+            ComponentId::Redis,
+            ApplicationPhase::Prepare,
+            "releasing a Redis subscription callback",
+        ));
         let _gate = self
             .inner
             .user_registration_gate
@@ -1836,10 +1930,7 @@ impl Application {
             ApplicationPhase::UserHook,
             "Redis subscription registration",
         )?;
-        self.inner.redis_tasks.register(
-            name,
-            std::sync::Arc::new(move |message| Box::pin(handler(message))),
-        )
+        self.inner.redis_tasks.register(name, &mut pending)
     }
 
     /// 业务作用：供 Redis 组件访问本应用的派生任务 owner。
@@ -1866,6 +1957,13 @@ impl Application {
             + Send
             + 'static,
     {
+        // 只有登记成功才移交闭包；名称冲突或封口时在登记门外释放。
+        let mut pending = Some(StartupCleanup::new(
+            Box::new(setup) as crate::redis_derived::StreamSetup,
+            ComponentId::Redis,
+            ApplicationPhase::Prepare,
+            "releasing a Redis Stream setup",
+        ));
         let _gate = self
             .inner
             .user_registration_gate
@@ -1877,9 +1975,7 @@ impl Application {
             ApplicationPhase::UserHook,
             "Redis Stream registration",
         )?;
-        self.inner
-            .redis_derived
-            .register_stream(name, Box::new(setup))
+        self.inner.redis_derived.register_stream(name, &mut pending)
     }
 
     /// 业务作用：登记共享组 Proxy 路由，消费与回收由宿主统一激活。
@@ -1894,6 +1990,13 @@ impl Application {
     where
         F: FnOnce(&mut nadis::proxy::PreparedProxy) + Send + 'static,
     {
+        // 被拒计划的捕获值不能在全局登记门下运行析构。
+        let mut pending = Some(StartupCleanup::new(
+            Box::new(setup) as crate::redis_derived::ProxySetup,
+            ComponentId::Redis,
+            ApplicationPhase::Prepare,
+            "releasing a Redis Proxy setup",
+        ));
         let _gate = self
             .inner
             .user_registration_gate
@@ -1905,9 +2008,7 @@ impl Application {
             ApplicationPhase::UserHook,
             "Redis Proxy registration",
         )?;
-        self.inner
-            .redis_derived
-            .register_proxy(name, Box::new(setup))
+        self.inner.redis_derived.register_proxy(name, &mut pending)
     }
 
     /// 业务作用：取得配置预装配的受管微批，不将最终关闭权交给业务。
@@ -1979,15 +2080,20 @@ impl Application {
     where
         F: Fn(naws::proto::Message) + Send + Sync + 'static,
     {
+        // 拒绝时由调用方在锁外释放；准备阶段取走注册表后仍保留逐项析构保护。
+        let mut pending = Some(StartupCleanup::new(
+            Arc::new(handler) as naws::client::EventCallback,
+            ComponentId::Application,
+            ApplicationPhase::Prepare,
+            "releasing an outbound WebSocket callback",
+        ));
         let _gate = self
             .inner
             .user_registration_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.ensure_user_hook_open("outbound client callback registration")?;
-        self.inner
-            .ws_clients
-            .register(name, event, Arc::new(handler))
+        self.inner.ws_clients.register(name, event, &mut pending)
     }
 
     /// 业务作用：取得无需入站服务的命名出站客户端业务句柄。
@@ -2175,6 +2281,8 @@ impl Application {
     /// 返回：UserHook 开放、已声明 `redis-job` 且首次提交时成功；重复或晚到提交返回阶段错误。
     #[cfg(feature = "redis-job")]
     pub fn configure_redis_jobs(&self, plan: nadis::job::RedisJobPlan) -> ApplicationResult<()> {
+        // 计划先由锁外守卫接管，拒绝登记时处理器析构可重入应用。
+        let mut pending = Some(crate::redis_job::PendingRedisJobPlan::new(plan));
         let _gate = self
             .inner
             .user_registration_gate
@@ -2193,7 +2301,7 @@ impl Application {
             ApplicationPhase::UserHook,
             "RedisJob plan configuration",
         )?;
-        self.inner.redis_job_runtime.configure(plan)
+        self.inner.redis_job_runtime.configure(&mut pending)
     }
 
     /// 业务作用：取得 Ready 后发布的多 source RedisJob 业务门面，不取得后台任务或停机所有权。
@@ -2354,6 +2462,8 @@ impl Application {
     where
         S: nagrpc::ManagedGrpcService,
     {
+        // 先建立释放边界，两个登记锁都退出后才允许被拒服务执行析构。
+        let mut pending = crate::grpc::pending_service(Box::new(service));
         let _gate = self
             .inner
             .user_registration_gate
@@ -2372,7 +2482,7 @@ impl Application {
             ApplicationPhase::UserHook,
             "gRPC service registration",
         )?;
-        self.inner.grpc_runtime.register(service)
+        self.inner.grpc_runtime.register(pending.value_mut())
     }
 
     /// 业务作用：取得已由 Ready 阶段发布且不含 shutdown 权限的 gRPC listener 观察句柄。
@@ -2415,6 +2525,10 @@ impl Application {
         &self,
         mut plan: crate::saga::SagaApplicationPlan,
     ) -> ApplicationResult<()> {
+        // 组合计划中的拒绝项要等公共登记门退出后释放。
+        #[cfg(any(feature = "saga-grpc", feature = "saga-grpc-pgsql"))]
+        let mut grpc_services;
+        let mut outbox_plans;
         let _gate = self
             .inner
             .user_registration_gate
@@ -2437,7 +2551,11 @@ impl Application {
         plan.validate()?;
         #[cfg(any(feature = "saga-grpc", feature = "saga-grpc-pgsql"))]
         {
-            let grpc_services = plan.take_grpc_services();
+            grpc_services = plan
+                .take_grpc_services()
+                .into_iter()
+                .map(crate::grpc::pending_service)
+                .collect::<Vec<_>>();
             if !grpc_services.is_empty() {
                 self.ensure_component_declared(
                     ComponentId::Grpc,
@@ -2447,11 +2565,16 @@ impl Application {
             }
             // Saga transport 与普通业务 service 必须在 Prepare 封口前进入同一个 registry；任何
             // 重名或 descriptor 冲突在此拒绝，不能到 listener 绑定后再形成第二套路由。
-            for service in grpc_services {
-                self.inner.grpc_runtime.register_boxed(service)?;
+            for service in &mut grpc_services {
+                self.inner.grpc_runtime.register(service.value_mut())?;
             }
         }
-        for outbox in plan.take_outbox_plans()? {
+        outbox_plans = plan
+            .take_outbox_plans()?
+            .into_iter()
+            .map(Some)
+            .collect::<Vec<_>>();
+        for outbox in &mut outbox_plans {
             self.inner.outbox_runtime.configure(outbox)?;
         }
         self.inner.saga_runtime.configure(plan)
@@ -2471,6 +2594,8 @@ impl Application {
         &self,
         plan: crate::outbox::OutboxApplicationPlan,
     ) -> ApplicationResult<()> {
+        // 拒绝时默认发布端仍由此处持有，析构须等登记门退出。
+        let mut pending = Some(plan);
         let _gate = self
             .inner
             .user_registration_gate
@@ -2482,7 +2607,7 @@ impl Application {
             ApplicationPhase::UserHook,
             "outbox configuration",
         )?;
-        self.inner.outbox_runtime.configure(plan)
+        self.inner.outbox_runtime.configure(&mut pending)
     }
 
     /// 业务作用：为既有 Outbox 计划登记业务事件发布目标，使业务与 Saga 可以共享同一事务域和 dispatcher。
@@ -2504,6 +2629,8 @@ impl Application {
         event_type: &str,
         publisher: Arc<dyn naoutbox_core::OutboxPublisher + Send + Sync>,
     ) -> ApplicationResult<()> {
+        // 拒绝时保留发布端的独立释放边界，避免在路由表或公共登记门内运行析构。
+        let mut pending = Some(crate::outbox::pending_publisher(publisher));
         let _gate = self
             .inner
             .user_registration_gate
@@ -2519,7 +2646,7 @@ impl Application {
             datasource,
             aggregate_type,
             event_type,
-            publisher,
+            &mut pending,
         )
     }
 
@@ -2582,6 +2709,13 @@ impl Application {
             + Send
             + 'static,
     {
+        // 闭包先由锁外的守卫持有，只有队列实际受理才转移所有权。
+        let mut pending = Some(StartupCleanup::new(
+            Box::new(configure) as KafkaCustomization,
+            ComponentId::Kafka,
+            ApplicationPhase::Ready,
+            "releasing an unexecuted Kafka consumer customization",
+        ));
         let _gate = self
             .inner
             .user_registration_gate
@@ -2595,7 +2729,71 @@ impl Application {
         )?;
         self.inner
             .kafka_runtime
-            .push_customization(name, Box::new(configure))
+            .push_customization(name, &mut pending)
+    }
+
+    /// Registers a typed single-consumer factory for Kafka Ready.
+    #[cfg(feature = "kafka")]
+    pub fn configure_kafka_di<C: nafka::SingleConsumer>(
+        &self,
+        name: &str,
+        factory: impl FnOnce() -> nafka::Result<C> + Send + 'static,
+    ) -> ApplicationResult<()> {
+        self.configure_kafka_factory(
+            name,
+            Box::new(move |builder, hold| builder.__register_managed_single(factory()?, hold)),
+        )
+    }
+
+    /// Registers a typed batch-consumer factory for Kafka Ready.
+    #[cfg(feature = "kafka")]
+    pub fn configure_kafka_di_batch<C: nafka::BatchConsumer>(
+        &self,
+        name: &str,
+        factory: impl FnOnce() -> nafka::Result<C> + Send + 'static,
+    ) -> ApplicationResult<()> {
+        self.configure_kafka_factory(
+            name,
+            Box::new(move |builder, hold| builder.__register_managed_batch(factory()?, hold)),
+        )
+    }
+
+    /// 业务作用：为已声明的 Kafka client 登记由 Ready 接管的受管消费者工厂。
+    ///
+    /// 参数说明：
+    /// - `name`：目标 client 的稳定配置名。
+    /// - `factory`：准备时构造消费者并将其与路由依赖凭证绑定的工厂。
+    ///
+    /// 返回：队列受理时成功；登记期、client 或队列状态不符时拒绝，并在锁外释放工厂。
+    #[cfg(feature = "kafka")]
+    fn configure_kafka_factory(
+        &self,
+        name: &str,
+        factory: crate::kafka::KafkaFactory,
+    ) -> ApplicationResult<()> {
+        // 保留未受理工厂的唯一释放权，避免其捕获值的析构重入登记锁。
+        let mut pending = Some(StartupCleanup::new(
+            factory,
+            ComponentId::Kafka,
+            ApplicationPhase::Ready,
+            "releasing an unexecuted Kafka consumer factory",
+        ));
+        let _gate = self
+            .inner
+            .user_registration_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.ensure_user_hook_open("kafka consumer factory")?;
+        self.ensure_component_declared(
+            ComponentId::Kafka,
+            ApplicationPhase::UserHook,
+            "kafka consumer factory",
+        )?;
+        self.inner.kafka_runtime.push_factory(name, &mut pending)
+    }
+
+    pub(crate) fn hold_task_lifetime(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.inner.supervisor.hold_lifetime()
     }
 
     /// 业务作用：在 UserHook 阶段为指定 Kafka client 安装一次后端无关指标接收端。
@@ -2619,6 +2817,13 @@ impl Application {
         name: &str,
         sink: Arc<dyn nafka::MetricsSink>,
     ) -> ApplicationResult<()> {
+        // 指标桥只接管受理的出口，拒绝时最后一份业务引用在登记门外释放。
+        let mut pending = StartupCleanup::new(
+            sink,
+            ComponentId::Kafka,
+            ApplicationPhase::UserHook,
+            "releasing an uninstalled Kafka metrics sink",
+        );
         let _gate = self
             .inner
             .user_registration_gate
@@ -2630,7 +2835,7 @@ impl Application {
             ApplicationPhase::UserHook,
             "kafka metrics configuration",
         )?;
-        self.inner.kafka_runtime.install_metrics(name, sink)
+        self.inner.kafka_runtime.install_metrics(name, &mut pending)
     }
 
     /// 业务作用：在 UserHook 阶段登记一次原始 Axum Router 变换。
@@ -2713,7 +2918,6 @@ impl Application {
     where
         F: FnOnce(axum::Router<Application>) -> axum::Router<Application> + Send + 'static,
     {
-        crate::web::router_boundary::validate_business_scope(prefix)?;
         self.register_router_transform(Some(prefix.to_owned()), Box::new(transform))
     }
 
@@ -2730,6 +2934,16 @@ impl Application {
         scope: Option<String>,
         transform: RouterTransform,
     ) -> ApplicationResult<()> {
+        // 验证或登记拒绝时先释放锁，再隔离捕获值的析构；受理后守卫随队列移交。
+        let transform = StartupCleanup::new(
+            transform,
+            ComponentId::Web,
+            ApplicationPhase::Ready,
+            "releasing an unexecuted configure_router customization",
+        );
+        if let Some(prefix) = scope.as_deref() {
+            crate::web::router_boundary::validate_business_scope(prefix)?;
+        }
         let _gate = self
             .inner
             .user_registration_gate
@@ -2832,6 +3046,13 @@ impl Application {
             + Send
             + 'static,
     {
+        // 只在登记成功时把释放责任交给队列，拒绝和 Ready 的剩余项均逐项隔离。
+        let transform = StartupCleanup::new(
+            Box::new(transform) as MappingTransform,
+            ComponentId::Web,
+            ApplicationPhase::Ready,
+            "releasing an unexecuted configure_mapping customization",
+        );
         let _gate = self
             .inner
             .user_registration_gate
@@ -2855,7 +3076,7 @@ impl Application {
                 "mapping configuration is closed; configure_mapping is only available while the application startup hook is running",
             ));
         };
-        transforms.push(Box::new(transform));
+        transforms.push(transform);
         Ok(())
     }
 
@@ -2928,6 +3149,13 @@ impl Application {
     where
         F: FnOnce(naws::ServerBuilder) -> naws::ServerBuilder + Send + 'static,
     {
+        // 先保护捕获值，拒绝时在锁外析构，Ready 取出队列后仍可逐项释放未执行的定制。
+        let customize = StartupCleanup::new(
+            Box::new(customize) as WsCustomization,
+            ComponentId::Ws,
+            ApplicationPhase::Ready,
+            "releasing an inbound WebSocket customization",
+        );
         let _gate = self
             .inner
             .user_registration_gate
@@ -2951,7 +3179,7 @@ impl Application {
                 "ws configuration is closed; configure_ws is only available while the application startup hook is running",
             ));
         };
-        customizations.push(Box::new(customize));
+        customizations.push(customize);
         Ok(())
     }
 
@@ -3175,6 +3403,10 @@ impl Application {
             .fetch_or(component_mask(component), Ordering::Release);
     }
 
+    pub(crate) fn is_component_declared(&self, component: ComponentId) -> bool {
+        self.inner.declared_components.load(Ordering::Acquire) & component_mask(component) != 0
+    }
+
     /// 业务作用：校验某个强类型能力入口对应的组件确实存在于 Runner 组件表。
     ///
     /// 该检查必须先于资源查找：否则“组件未声明”会被误报成通用资源缺失，调用方无法区分漏写属性组件
@@ -3291,7 +3523,7 @@ impl Application {
     ///
     /// 返回：首次返回完整计划变换并封口；后续取走返回空集合，已消费计划不能再次执行。
     #[cfg(feature = "web")]
-    pub(crate) fn take_mapping_transforms(&self) -> Vec<MappingTransform> {
+    pub(crate) fn take_mapping_transforms(&self) -> Vec<StartupCleanup<MappingTransform>> {
         self.inner
             .mapping_transforms
             .lock()
@@ -3337,6 +3569,26 @@ impl Application {
     /// 参数说明: 无。
     ///
     /// 返回：同一个请求观测状态的共享引用，不包含服务图、监听器和清理动作。
+    #[cfg(feature = "web")]
+    pub(crate) fn install_web_tasks(&self) -> ApplicationResult<Arc<crate::web::tasks::WebTasks>> {
+        let tasks = crate::web::tasks::WebTasks::new(self.inner.supervisor.weak_lifetime());
+        self.inner.web_tasks.set(tasks.clone()).map_err(|_| {
+            ApplicationError::new(
+                ComponentId::Web,
+                ApplicationPhase::Ready,
+                "web task registry was already installed",
+            )
+        })?;
+        Ok(tasks)
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn force_web_stop(&self) {
+        if let Some(tasks) = self.inner.web_tasks.get() {
+            tasks.force_stop();
+        }
+    }
+
     #[cfg(feature = "web")]
     pub(crate) fn web_runtime(&self) -> Arc<crate::web_handle::WebRuntimeState> {
         Arc::clone(&self.inner.web_runtime)
@@ -4120,13 +4372,13 @@ impl Application {
 
     /// 业务作用：取走全部长连接定制并关闭登记入口。
     ///
-    /// 只有 ws 组件在 Ready 构建服务时调用一次。
+    /// 由 ws 组件在 Ready 接管，或由退出路径归还尚未移交的闭包。
     ///
     /// 参数说明: 无。
     ///
     /// 返回：首次取得登记顺序的定制列表并封口；再次调用返回空列表，不重复构造服务。
     #[cfg(feature = "ws")]
-    pub(crate) fn take_ws_customizations(&self) -> Vec<WsCustomization> {
+    pub(crate) fn take_ws_customizations(&self) -> Vec<StartupCleanup<WsCustomization>> {
         self.inner
             .ws_customizations
             .lock()
@@ -4224,15 +4476,46 @@ impl Application {
         self.inner.initializers.freeze()
     }
 
-    /// 业务作用：关闭公共登记后释放尚未交给启动计划的 initializer，保持先实例后依赖的回滚次序。
+    /// 业务作用：关闭公共登记后归还尚未被启动阶段接管的扩展值，保持先捕获值后依赖的清理次序。
     ///
     /// 参数说明：无。
     ///
-    /// 返回：每个实例的次要释放错误；不会替换生命周期已经确定的首次终止原因。
-    pub(crate) fn release_pending_initializers(&self) -> Vec<ApplicationError> {
-        // 先等待已通过检查的同步登记完成，防止释放清单与最后一次登记交错。
+    /// 返回：各实例和闭包的次要释放错误；已移交的运行态由对应组件收尾，首次终止原因保留。
+    pub(crate) fn release_pending_startup_extensions(&self) -> Vec<ApplicationError> {
+        // 先等最后一次合法登记完成，再从各队列取出所有权；用户析构只能在登记锁和队列锁外执行。
         self.close_user_hook();
-        self.inner.initializers.release_pending()
+        let mut failures = Vec::new();
+        failures.extend(self.inner.initializers.release_pending());
+        #[cfg(feature = "web")]
+        {
+            for mut entry in self.take_router_transforms() {
+                failures.extend(entry.transform.release());
+            }
+            for mut transform in self.take_mapping_transforms() {
+                failures.extend(transform.release());
+            }
+        }
+        #[cfg(feature = "redis")]
+        {
+            failures.extend(self.inner.redis_partitions.release_pending_plans());
+            failures.extend(self.inner.redis_tasks.release_pending());
+            failures.extend(self.inner.redis_derived.release_pending());
+        }
+        #[cfg(feature = "ws")]
+        for mut customize in self.take_ws_customizations() {
+            failures.extend(customize.release());
+        }
+        #[cfg(feature = "ws-client")]
+        failures.extend(self.inner.ws_clients.release_pending());
+        #[cfg(feature = "kafka")]
+        failures.extend(self.inner.kafka_runtime.release_pending_customizations());
+        #[cfg(feature = "grpc")]
+        failures.extend(self.inner.grpc_runtime.release_pending());
+        #[cfg(feature = "redis-job")]
+        failures.extend(self.inner.redis_job_runtime.release_pending());
+        #[cfg(any(feature = "outbox", feature = "outbox-pgsql"))]
+        failures.extend(self.inner.outbox_runtime.release_pending());
+        failures
     }
 
     /// 业务作用：在 Runner 观察到 Hook 终止或被直接释放时关闭公共登记入口。
@@ -4280,6 +4563,10 @@ impl Application {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.inner.shutdown_tasks.seal()
+    }
+
+    pub(crate) fn pending_shutdown_task_count(&self) -> usize {
+        self.inner.shutdown_tasks.pending_count()
     }
 
     /// 业务作用：一次性移交业务停机任务所有权给 Runner。
@@ -4688,8 +4975,10 @@ impl Application {
             ));
         }
         let token = self.inner.supervisor.task_token();
-        let future: ManagedTaskFuture = Box::pin(task(token));
-        self.inner.supervisor.register(name, kind, future).await
+        self.inner
+            .supervisor
+            .register_factory(name, kind, move || task(token))
+            .await
     }
 
     /// 业务作用：校验当前调用仍发生在业务启动 Hook 的有效登记窗口内。
@@ -4827,6 +5116,9 @@ impl Application {
     }
 
     /// 业务作用：将自定义 listener 和其独立本地资格登记到注册计划解析目录。
+    /// 多个必需注册使用独立本地证据时，各端点应使用 `nadisc_runtime::Eligibility::channel`，
+    /// 由实际维护端点的任务续期和撤权。多个必需项可以共用同一个 `from_check` 信号的克隆。
+    /// 必需的内置入口和独立 `from_check` 混用会在冻结注册计划时被拒绝。
     ///
     /// 参数说明：
     /// - `name`：配置引用名。
@@ -4842,7 +5134,7 @@ impl Application {
     ) -> ApplicationResult<()> {
         self.inner
             .discovery_runtime
-            .endpoint(name, endpoint, eligibility)
+            .endpoint(self, name, endpoint, eligibility)
     }
 
     /// 业务作用：供生命周期组件读取同一受管装配状态。

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use nadis::{RedisClient, RedisConfig};
@@ -97,10 +97,8 @@ pub(crate) const DEFAULT_REDIS: &str = "default";
 /// 生命周期挂接。客户端不再另立注册表（nadis 自带的 `RedisRegistry` 有意不用），
 /// 资源容器是唯一真理来源。
 pub(crate) struct RedisComponent {
-    /// Ready 后交由 Runner 按关键任务监督的 Redis 健康 monitor；未建连时为 None。
-    critical_task: Option<ApplicationFuture<'static>>,
-    /// 指标回调共享的固定来源目录，仅在 Start 全部来源装配后发布。
-    metric_clients: Arc<std::sync::Mutex<Vec<Arc<RedisClient>>>>,
+    /// 指标来源在 Start 后冻结。观测仅借用仍存活的客户端。
+    metric_clients: Vec<Weak<RedisClient>>,
     /// 显式要求幂等账本能力的来源，Prepare 时必须完成共享布局确认。
     configured_idempotent_clients: Vec<Arc<RedisClient>>,
 }
@@ -110,11 +108,10 @@ impl RedisComponent {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：空的客户端观测目录与监督任务槽位；此时不连接 Redis，Start 按最终配置建立来源。
+    /// 返回：空的客户端观测目录；此时不连接 Redis，Start 按最终配置建立来源。
     pub(crate) fn new() -> Self {
         Self {
-            critical_task: None,
-            metric_clients: Arc::new(std::sync::Mutex::new(Vec::new())),
+            metric_clients: Vec::new(),
             configured_idempotent_clients: Vec::new(),
         }
     }
@@ -260,16 +257,18 @@ impl ApplicationComponent for RedisComponent {
                 if idempotent_configured {
                     self.configured_idempotent_clients.push(client.clone());
                 }
-                metric_clients.push(client.clone());
+                metric_clients.push(Arc::downgrade(&client));
                 monitored.push((client, contributor));
             }
-            *self
-                .metric_clients
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = metric_clients;
+            self.metric_clients = metric_clients;
             // 关闭来源不创建健康循环；后续派生装配仍运行，必需引用缺失不能被跳过。
             if !monitored.is_empty() {
-                self.critical_task = Some(Box::pin(run_redis_monitor(application, monitored)));
+                if context.stages_critical_tasks() {
+                    context.stage_critical_task(
+                        "redis-health-monitor",
+                        Box::pin(run_redis_monitor(application, monitored)),
+                    )?;
+                }
             }
             install_snowflakes(context).await?;
             #[cfg(any(
@@ -291,11 +290,7 @@ impl ApplicationComponent for RedisComponent {
     /// 返回：容量与 descriptor 无冲突且全部显式账本完成 marker/能力复验时成功；否则拒绝进入 Ready。
     fn prepare<'a>(&'a mut self, context: &'a mut PrepareContext<'_>) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            let source_count = self
-                .metric_clients
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len();
+            let source_count = self.metric_clients.len();
             let worst_case_series = source_count
                 .checked_mul(IDEMPOTENT_METRIC_SERIES_PER_SOURCE)
                 .ok_or_else(|| {
@@ -373,24 +368,12 @@ impl ApplicationComponent for RedisComponent {
             Ok(())
         })
     }
-
-    /// 业务作用：取出 Redis 健康 monitor,交由 Runner 按关键任务监督。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：Start 为启用来源装配任务后，首次取出返回固定名称与待轮询的 future；
-    /// 没有启用来源或任务已被取走时返回 None。取出动作不启动任务，也不表示首轮探测完成。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("redis-health-monitor", task))
-    }
 }
 
 /// 受管 Redis source 的 nonce 幂等计数指标桥；快照只读取进程内原子量，不访问 Redis。
 struct IdempotentMetricsSource {
-    /// 可读取本地幂等快照的来源；指标采集不发 Redis 命令。
-    clients: Arc<std::sync::Mutex<Vec<Arc<RedisClient>>>>,
+    /// 可读取本地幂等快照的弱引用；保留指标目录不会保活 Redis 连接。
+    clients: Vec<Weak<RedisClient>>,
 }
 
 impl nametrics_core::LegacyMetricsSource for IdempotentMetricsSource {
@@ -410,17 +393,12 @@ impl nametrics_core::LegacyMetricsSource for IdempotentMetricsSource {
     /// 返回：每个来源十一条样本；未初始化账本时计数和 marker 为零，unresolved 模式为 1。
     /// 读取不初始化账本、不访问 Redis，也不证明远端账本仍有效；各计数分别读取，不构成原子业务快照。
     fn snapshot(&self) -> Option<Vec<nametrics_core::MetricSample>> {
-        let clients = self
-            .clients
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let mut samples = Vec::with_capacity(
-            clients
+            self.clients
                 .len()
                 .saturating_mul(IDEMPOTENT_METRIC_SERIES_PER_SOURCE),
         );
-        for client in clients {
+        for client in self.clients.iter().filter_map(Weak::upgrade) {
             let qualifier = client.qualifier().to_owned();
             let snapshot = client.idempotent_counter_snapshot();
             samples.push(idempotent_counter_sample(

@@ -35,8 +35,6 @@ pub(crate) struct NacosConfigComponent {
     pinned_application: Option<Value>,
     /// Bootstrap 首拉成功后持有、Ready 建立 watch 时取走的连接上下文。
     connection: Option<NacosConnection>,
-    /// 准备完成后向 Runner 一次性移交的配置驱动任务。
-    critical_task: Option<ApplicationFuture<'static>>,
     /// enabled+connected 时 Start(封口前)登记、Ready observe 的配置中心就绪贡献句柄。
     /// 首拉在 Bootstrap 已成功(否则 fail-closed 不启动),watch 在 Ready 启动后 observe Ready。
     readiness_contributor: Option<ReadinessContributor>,
@@ -108,7 +106,6 @@ impl NacosConfigComponent {
             components,
             pinned_application,
             connection: None,
-            critical_task: None,
             readiness_contributor: None,
         }
     }
@@ -402,27 +399,17 @@ impl ApplicationComponent for NacosConfigComponent {
                 readiness: contributor,
                 cancel: cancel.clone(),
             };
-            self.critical_task = Some(Box::pin(driver.run()));
             // guard 与 client 由 shutdown action 持有到停机；先压栈再交任务，保证可回滚。
             context.activate(Box::new(NacosWatchShutdown {
                 guard: Some(guard),
                 _client: client,
                 cancel,
             }));
+            if context.stages_critical_tasks() {
+                context.stage_critical_task("nacos-config-watch", Box::pin(driver.run()))?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：把 watch driver 交给 Runner 关键任务监督集合。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：首次取出已准备任务时返回固定名称和 future；禁用、未准备或已取出时为 None。
-    /// 取出动作不启动任务，由 Runner 负责调度并判断退出是否符合生命周期预期。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("nacos-config-watch", task))
     }
 }
 

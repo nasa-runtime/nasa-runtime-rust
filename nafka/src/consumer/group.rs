@@ -1,8 +1,6 @@
 //! 订阅组的 owner 集合、组级控制路由与聚合健康。
 
-use super::supervisor::{
-    CommandReply, GroupPlan, OwnerCommandKind, OwnerHandle, OwnerMode, StartupGate,
-};
+use super::supervisor::{CommandReply, GroupPlan, OwnerCommandKind, OwnerHandle, OwnerMode};
 use crate::{
     config::KafkaConfig,
     error::{NafkaError, Result},
@@ -294,13 +292,13 @@ impl GroupHandle {
     /// 参数说明：
     /// - `runtime`：runtime 为源。
     /// - `plan`：plan 为冻结路由。
-    /// - `startup_gate`：startup_gate 为本批次共同准入门。
+    /// - `attempt`：追踪尚未发布的线程与共同准入门。
     ///
     /// 返回：组句柄与汇总构造结果；失败时关闭门并等待本次已创建槽退出。
     pub(crate) async fn start(
         runtime: Arc<KafkaProxyInner>,
         plan: GroupPlan,
-        startup_gate: Arc<StartupGate>,
+        attempt: &super::registry::PendingStartup,
     ) -> Result<(Arc<Self>, oneshot::Receiver<Result<()>>)> {
         let count = if matches!(plan.mode, OwnerMode::Assign { .. }) {
             1
@@ -345,23 +343,9 @@ impl GroupHandle {
         let mut owners = Vec::new();
         let mut results = Vec::new();
         for config in configurations {
-            match OwnerHandle::start(config, plan.clone(), Arc::clone(&startup_gate)) {
-                Ok((owner, result)) => {
-                    owners.push(owner);
-                    results.push(result);
-                }
-                Err(error) => {
-                    // 任一槽构造失败时整体保持关闭，已创建槽不能留下未登记的消费副作用。
-                    startup_gate.abort();
-                    let deadline = Instant::now()
-                        + Duration::from_millis(runtime.config.behavior.shutdown_timeout_ms);
-                    futures::future::join_all(
-                        owners.iter().map(|owner| owner.stop_until(deadline)),
-                    )
-                    .await;
-                    return Err(error);
-                }
-            }
+            let (owner, result) = attempt.start_slot(&runtime, config, plan.clone())?;
+            owners.push(owner);
+            results.push(result);
         }
         let route_count = plan
             .typed
@@ -568,18 +552,21 @@ impl GroupHandle {
         let results =
             futures::future::join_all(self.owners.iter().map(|owner| owner.stop_until(deadline)))
                 .await;
-        results.into_iter().collect::<Result<Vec<_>>>().map(|_| ())
+        results
+            .into_iter()
+            .filter_map(Result::err)
+            .min_by_key(|error| !matches!(error, NafkaError::ShutdownTimeout { .. }))
+            .map_or(Ok(()), Err)
     }
-    /// 业务作用：释放外层运行句柄时向每槽发送非阻塞停止通知。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：全部槽接受通知时为 true；正式关闭仍须等待 stop_until。
-    pub(crate) fn request_stop_best_effort(&self) -> bool {
-        self.owners
-            .iter()
-            .map(|owner| owner.request_stop_best_effort())
-            .fold(true, |all, accepted| all & accepted)
+
+    pub(crate) fn exited(&self) -> bool {
+        self.owners.iter().all(|owner| owner.exited())
+    }
+
+    pub(crate) fn join_blocking(&self) {
+        for owner in &self.owners {
+            owner.join_blocking();
+        }
     }
 
     /// 业务作用：向全部槽同步发布源退出的永久停止意图，避免单槽等待阻止其它槽失权。

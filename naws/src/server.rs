@@ -881,16 +881,15 @@ impl ServerBuilder {
         self
     }
 
-    /// 业务作用：验证认证器、容量及集群身份约束，装配会话目录、动态端点清理与发送入口。
+    /// 业务作用：在发布路由前核对认证、容量及集群实例约束，校验期间保留扩展所有权。
     ///
     /// 参数说明：无。
     ///
-    /// 返回：有效配置对应的未绑定服务；缺鉴权、非法限额或不完整集群身份均拒绝。
-    /// 监听地址解析、共享端口冲突及自定义协议与内置集群冲突在 bind 前另行检查。
-    pub fn build(self) -> Result<Server, BuildError> {
-        let Some(authorize) = self.authorize else {
+    /// 返回：校验通过时成功，否则返回首个构建错误。
+    fn validate(&self) -> Result<(), BuildError> {
+        if self.authorize.is_none() {
             return Err(BuildError::NoAuthorize);
-        };
+        }
         if self.cluster_data_publisher.is_some() && self.notifier.is_none() {
             return Err(BuildError::DataPublisherWithoutCluster);
         }
@@ -951,6 +950,31 @@ impl ServerBuilder {
             (None, None) => {}
         }
 
+        Ok(())
+    }
+
+    /// 业务作用：验证认证器、容量及集群身份约束，装配会话目录、动态端点清理与发送入口。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：有效配置对应的未绑定服务；缺鉴权、非法限额或不完整集群身份均拒绝。
+    /// 监听地址解析、共享端口冲突及自定义协议与内置集群冲突在 bind 前另行检查。
+    pub fn build(self) -> Result<Server, BuildError> {
+        if let Err(error) = self.validate() {
+            use crate::endpoint::release_unpublished_extension;
+            // 构建被拒时没有会话接管回调。仅回收构造器独占的目录，外部共享的目录仍由持有者管理。
+            if let Some(endpoints) = Arc::into_inner(self.endpoints) {
+                endpoints.release_unpublished();
+            }
+            release_unpublished_extension(self.authorize);
+            release_unpublished_extension(self.protocol_handler);
+            release_unpublished_extension(self.policy);
+            release_unpublished_extension(self.notifier);
+            release_unpublished_extension(self.cluster_data_publisher);
+            release_unpublished_extension(self.bridge);
+            return Err(error);
+        }
+        let authorize = self.authorize.expect("validated authorizer");
         let registry = SessionRegistry::new();
         let sender = Sender::new_with_max_frame(
             registry.clone(),
@@ -1051,7 +1075,7 @@ impl ServerBuilder {
             self.config.max_inflight_handlers,
         ));
         Ok(Server {
-            shared: Arc::new(Shared {
+            shared: Some(Arc::new(Shared {
                 config: self.config,
                 multiplex: self.multiplex,
                 protocol_handler: self.protocol_handler,
@@ -1067,15 +1091,40 @@ impl ServerBuilder {
                 bridge: self.bridge,
                 cancel: CancellationToken::new(),
                 tasks: TaskTracker::new(),
-            }),
+            })),
         })
     }
 }
 
 /// 保存运行服务的共享资源；用于提供发送器、会话表和端点表。
 pub struct Server {
-    /// 已装配且尚未移交监听运行句柄的服务状态。
-    shared: Arc<Shared>,
+    /// 已装配的服务状态；绑定完成前由构建结果负责失败清理。
+    shared: Option<Arc<Shared>>,
+}
+
+impl Drop for Server {
+    /// 业务作用：在监听准备失败或被取消时独立释放尚未移交的业务扩展。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：独占状态时逐项归还捕获值并记录次要异常；监听已接管时保留其所有权。
+    fn drop(&mut self) {
+        use crate::endpoint::release_unpublished_extension;
+
+        // 只有运行 owner 未接管时才能取出整份状态，避免撤销监听任务及外部持有的端点。
+        let Some(shared) = self.shared.take().and_then(Arc::into_inner) else {
+            return;
+        };
+        if let Some(endpoints) = Arc::into_inner(shared.endpoints) {
+            endpoints.release_unpublished();
+        }
+        release_unpublished_extension(shared.authorize);
+        release_unpublished_extension(shared.protocol_handler);
+        release_unpublished_extension(shared.policy);
+        release_unpublished_extension(shared.cluster);
+        release_unpublished_extension(shared.sender);
+        release_unpublished_extension(shared.bridge);
+    }
 }
 
 /// 保存已绑定服务的运行句柄；用于关闭监听器和后台任务。
@@ -1214,6 +1263,15 @@ impl RunningServer {
 }
 
 impl Server {
+    /// 业务作用：借用尚由 Server 持有的装配状态，供监听准备期间完成校验和交接。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：当前状态的共享所有权引用，释放流程启动前始终存在。
+    fn shared(&self) -> &Arc<Shared> {
+        self.shared.as_ref().expect("server assembly is owned")
+    }
+
     /// 业务作用：创建保持独立 TCP/WS 监听默认行为的服务构建器。
     ///
     /// 参数说明: 无。
@@ -1242,7 +1300,7 @@ impl Server {
     ///
     /// 返回：已装配 Sender 的共享借用，不建立连接或证明集群就绪；业务权限仍由调用方验证。
     pub fn sender(&self) -> &Arc<Sender> {
-        &self.shared.sender
+        &self.shared().sender
     }
 
     /// 业务作用：返回只暴露 incarnation 判定能力的 Kafka 来源围栏。
@@ -1254,7 +1312,7 @@ impl Server {
     /// 返回：集群模式提供仅含来源围栏接口的共享句柄，单机为 None；围栏会更新本地实例与存活事实，不替代发送方认证。
     #[cfg(feature = "kafka")]
     pub fn kafka_source_fence(&self) -> Option<Arc<dyn crate::kafka::SourceFence>> {
-        self.shared.cluster.as_ref().map(|cluster| {
+        self.shared().cluster.as_ref().map(|cluster| {
             let registry: Arc<crate::cluster::NodeRegistry> = Arc::clone(cluster.nodes());
             registry as Arc<dyn crate::kafka::SourceFence>
         })
@@ -1280,8 +1338,8 @@ impl Server {
         self.validate_listener_mode()?;
         // **先**把所有 listener bind 成功(可失败步骤前置),再启动 cluster / spawn accept——
         // 否则 bind 失败时已 start 的 cluster 不回滚、已 spawn 的 accept 泄漏。
-        let tcp = listen_reuseaddr(&self.shared.config.addr)?;
-        let ws_listener = match &self.shared.config.ws_addr {
+        let tcp = listen_reuseaddr(&self.shared().config.addr)?;
+        let ws_listener = match &self.shared().config.ws_addr {
             Some(ws) => Some(listen_reuseaddr(ws)?),
             None => None,
         };
@@ -1298,7 +1356,7 @@ impl Server {
     pub async fn bind_suspended_on(self, listener: TcpListener) -> std::io::Result<RunningServer> {
         self.validate_listener_mode()?;
         // 一个移交结果只代表一个真实端口，禁止在接管过程中暗中增加另一监听地址。
-        if self.shared.config.ws_addr.is_some() {
+        if self.shared().config.ws_addr.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "prebound listener cannot have a separate WebSocket address",
@@ -1313,16 +1371,16 @@ impl Server {
     ///
     /// 返回：原有独立监听不受影响；共享入口存在地址冲突或歧义长度时返回 InvalidInput。
     fn validate_listener_mode(&self) -> std::io::Result<()> {
-        if self.shared.protocol_handler.is_some() && self.shared.cluster.is_some() {
+        if self.shared().protocol_handler.is_some() && self.shared().cluster.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "custom protocol owns its message routing and cannot use legacy cluster relay",
             ));
         }
         // HTTP GET 首字节必须落在合法原生帧长度之外，避免同一输入有两个解释。
-        if self.shared.multiplex
-            && (self.shared.config.ws_addr.is_some()
-                || self.shared.config.max_frame > 64 * 1024 * 1024)
+        if self.shared().multiplex
+            && (self.shared().config.ws_addr.is_some()
+                || self.shared().config.max_frame > 64 * 1024 * 1024)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1355,18 +1413,18 @@ impl Server {
         let running = RunningServer {
             local_addr,
             ws_local_addr,
-            shared: self.shared.clone(),
+            shared: self.shared().clone(),
             admission: CancellationToken::new(),
         };
 
         // listener 都就位后才启动 cluster(reader 定好游标)+ 周期 presence。
         // FailFast(默认):集群未就绪 → 回滚 cluster 并 bind 失败,不"假装已启动"。
-        if let Some(c) = &self.shared.cluster {
+        if let Some(c) = &self.shared().cluster {
             if let Err(e) = c
-                .start_with_timeout(self.shared.config.cluster_ready_timeout)
+                .start_with_timeout(self.shared().config.cluster_ready_timeout)
                 .await
             {
-                if self.shared.config.cluster_degraded {
+                if self.shared().config.cluster_degraded {
                     tracing::warn!("cluster start failed (degraded, continuing): {e:?}");
                 } else {
                     c.shutdown(); // 回滚已 spawn 的集群任务
@@ -1378,8 +1436,9 @@ impl Server {
             c.start_presence(DEFAULT_NODE_TTL / 3);
         }
 
-        let shared = self.shared.clone();
-        self.shared.tasks.spawn(accept_loop(
+        // 全部校验通过后才给接入任务复制状态；业务准入仍由宿主的放行信号控制。
+        let shared = self.shared().clone();
+        shared.tasks.spawn(accept_loop(
             tcp,
             shared.clone(),
             false,
@@ -1387,7 +1446,7 @@ impl Server {
         ));
         tracing::info!("rust-ws TCP server bound on {local_addr}");
         if let Some(ws_listener) = ws_listener {
-            self.shared.tasks.spawn(accept_loop(
+            shared.tasks.spawn(accept_loop(
                 ws_listener,
                 shared.clone(),
                 true,

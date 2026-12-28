@@ -215,7 +215,6 @@ pub(crate) struct WsComponent {
     /// Start 阶段读取并校验后冻结的配置。
     config: Option<WsConfig>,
     /// 绑定后等待交给 Runner 的准入与健康观测任务。
-    task: Option<ApplicationFuture<'static>>,
     /// Start 登记并在 Ready 移交给健康任务的就绪贡献者。
     health: Option<crate::ReadinessContributor>,
 }
@@ -229,7 +228,6 @@ impl WsComponent {
     pub(crate) fn new() -> Self {
         Self {
             config: None,
-            task: None,
             health: None,
         }
     }
@@ -299,8 +297,9 @@ impl ApplicationComponent for WsComponent {
 
             let mut builder = config.apply(Server::builder());
             // 取走即封口：此后业务再调 configure_ws 会得到阶段错误，而不是被静默丢弃。
-            for customize in application.take_ws_customizations() {
-                builder = customize(builder);
+            for mut customize in application.take_ws_customizations() {
+                // 只执行当前定制，失败退出时余项仍受逐项析构保护。
+                builder = customize.take()(builder);
             }
             #[cfg(any(feature = "ws-redis", feature = "ws-kafka"))]
             let (builder, cluster) = crate::ws_cluster::prepare(context, builder).await?;
@@ -352,56 +351,52 @@ impl ApplicationComponent for WsComponent {
                 None => tracing::info!("ws listening on {}", running.local_addr),
             }
 
-            self.task = Some(Box::pin(async move {
-                // 此主体由 Runner 在全应用 Ready 之后释放，启动失败不可能绕过屏障接流。
-                if cancel.is_cancelled() {
-                    return Ok(());
-                }
-                running.activate();
-                let mut interval = tokio::time::interval(Duration::from_secs(1));
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            running.shutdown();
+            if context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "ws-listener",
+                    Box::pin(async move {
+                        // 此主体由 Runner 在全应用 Ready 之后释放，启动失败不可能绕过屏障接流。
+                        if cancel.is_cancelled() {
                             return Ok(());
                         }
-                        _ = interval.tick() => {
-                            #[cfg(any(feature = "ws-redis", feature = "ws-kafka"))]
-                            let healthy = match &cluster {
-                                Some(cluster) => cluster.healthy().await,
-                                None => true,
-                            };
-                            #[cfg(not(any(feature = "ws-redis", feature = "ws-kafka")))]
-                            let healthy = true;
-                            health.observe(
-                                if healthy {
-                                    crate::DependencyState::Ready
-                                } else {
-                                    crate::DependencyState::Degraded
-                                },
-                                if healthy {
-                                    crate::readiness::reason::HEALTHY
-                                } else {
-                                    crate::readiness::reason::DEGRADED
-                                },
-                                std::time::Instant::now(),
-                            );
+                        running.activate();
+                        let mut interval = tokio::time::interval(Duration::from_secs(1));
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    running.shutdown();
+                                    return Ok(());
+                                }
+                                _ = interval.tick() => {
+                                    #[cfg(any(feature = "ws-redis", feature = "ws-kafka"))]
+                                    let healthy = match &cluster {
+                                        Some(cluster) => cluster.healthy().await,
+                                        None => true,
+                                    };
+                                    #[cfg(not(any(feature = "ws-redis", feature = "ws-kafka")))]
+                                    let healthy = true;
+                                    health.observe(
+                                        if healthy {
+                                            crate::DependencyState::Ready
+                                        } else {
+                                            crate::DependencyState::Degraded
+                                        },
+                                        if healthy {
+                                            crate::readiness::reason::HEALTHY
+                                        } else {
+                                            crate::readiness::reason::DEGRADED
+                                        },
+                                        std::time::Instant::now(),
+                                    );
+                                }
+                            }
                         }
-                    }
-                }
-            }));
+                    }),
+                )?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：将监听准入与运行期健康观测交给宿主监督器。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：仅首次调用返回等待 Ready 的关键任务；之后为空。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.task.take().map(|task| ("ws-listener", task))
     }
 }
 

@@ -2,10 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Weak,
-    },
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::Duration,
 };
@@ -116,9 +113,37 @@ pub(crate) struct TaskRegistration {
     /// 控制任务退出如何影响应用的角色。
     pub(crate) kind: TaskKind,
     /// 等待接管的主体，入队不等于已启动。
-    pub(crate) future: ManagedTaskFuture,
+    pub(crate) future: StartupCleanup<ManagedTaskFuture>,
     /// 向提交方确认实际接管或拒绝的单次通道。
     pub(crate) acknowledged: oneshot::Sender<ApplicationResult<TaskId>>,
+}
+
+struct PendingRegistrations {
+    open: bool,
+    next: u64,
+    tasks: HashMap<u64, TaskRegistration>,
+}
+
+fn lock_pending(
+    state: &Mutex<PendingRegistrations>,
+) -> std::sync::MutexGuard<'_, PendingRegistrations> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct RegistrationTicket {
+    queue: Weak<Mutex<PendingRegistrations>>,
+    id: u64,
+}
+
+impl Drop for RegistrationTicket {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.upgrade() {
+            let rejected = lock_pending(&queue).tasks.remove(&self.id);
+            drop(rejected);
+        }
+    }
 }
 
 /// 业务侧提交受管任务的轻量句柄。
@@ -127,9 +152,9 @@ pub(crate) struct TaskRegistration {
 #[derive(Clone)]
 pub(crate) struct SupervisorClient {
     /// 有界注册通道，队列满时对提交方施加背压。
-    sender: mpsc::Sender<TaskRegistration>,
+    sender: mpsc::Sender<u64>,
     /// 接管方关闭后供发送方提前拒绝的共享标记。
-    registration_open: Arc<AtomicBool>,
+    pending: Weak<Mutex<PendingRegistrations>>,
     /// 由监督器广播、业务任务通过子令牌观察的取消源。
     task_group_token: CancellationToken,
     // Application 可能被延迟清理本身持有；客户端只能持弱引用，避免形成保留环。
@@ -137,6 +162,17 @@ pub(crate) struct SupervisorClient {
 }
 
 impl SupervisorClient {
+    #[cfg(feature = "web")]
+    pub(crate) fn weak_lifetime(&self) -> Weak<dyn Send + Sync> {
+        self.task_lifetime.clone()
+    }
+
+    pub(crate) fn hold_lifetime(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.task_lifetime
+            .upgrade()
+            .map(|hold| hold as Arc<dyn Send + Sync>)
+    }
+
     /// 业务作用：注册一个受管任务，并等待 Runner 返回稳定任务标识。
     ///
     /// 参数说明：
@@ -152,25 +188,77 @@ impl SupervisorClient {
         kind: TaskKind,
         future: ManagedTaskFuture,
     ) -> ApplicationResult<TaskId> {
-        let lifetime = self.task_lifetime.upgrade();
-        if !self.registration_open.load(Ordering::Acquire) {
-            return Err(supervisor_error("managed task registration is closed"));
-        }
-        let lifetime =
-            lifetime.ok_or_else(|| supervisor_error("managed task supervisor is unavailable"))?;
-        // 入队前就取得存活守卫；排队或等待 ACK 的 future 同样不能晚于依赖资源释放。
-        let future = bind_task_lifetime(future, lifetime);
+        self.register_factory(name, kind, || future).await
+    }
 
-        let (acknowledged, accepted) = oneshot::channel();
-        self.sender
-            .send(TaskRegistration {
-                name,
-                kind,
-                future,
-                acknowledged,
-            })
+    pub(crate) async fn register_factory<F, Fut>(
+        &self,
+        name: Arc<str>,
+        kind: TaskKind,
+        create: F,
+    ) -> ApplicationResult<TaskId>
+    where
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let mut create = StartupCleanup::new(
+            create,
+            ComponentId::Supervisor,
+            ApplicationPhase::UserHook,
+            "releasing an uncalled managed task factory",
+        );
+        let queue = self
+            .pending
+            .upgrade()
+            .ok_or_else(|| supervisor_error("managed task supervisor is unavailable"))?;
+        let lifetime = {
+            let pending = lock_pending(&queue);
+            if !pending.open {
+                return Err(supervisor_error("managed task registration is closed"));
+            }
+            self.task_lifetime
+                .upgrade()
+                .ok_or_else(|| supervisor_error("managed task supervisor is unavailable"))?
+        };
+        let future = StartupCleanup::new(
+            bind_task_lifetime(Box::pin(create.take()()), lifetime),
+            ComponentId::Supervisor,
+            ApplicationPhase::UserHook,
+            "releasing a managed task before acceptance",
+        );
+        let permit = self
+            .sender
+            .reserve()
             .await
-            .map_err(|_| supervisor_error("managed task supervisor is unavailable"))?;
+            .map_err(|_| supervisor_error("managed task registration is closed"))?;
+        let (acknowledged, accepted) = oneshot::channel();
+        let mut registration = Some(TaskRegistration {
+            name,
+            kind,
+            future,
+            acknowledged,
+        });
+        let id = {
+            let mut pending = lock_pending(&queue);
+            if !pending.open {
+                return Err(supervisor_error("managed task registration is closed"));
+            }
+            let id = pending.next;
+            pending.next = id
+                .checked_add(1)
+                .ok_or_else(|| supervisor_error("managed task registration limit reached"))?;
+            pending
+                .tasks
+                .insert(id, registration.take().expect("pending request"));
+            id
+        };
+        let _ticket = RegistrationTicket {
+            queue: self.pending.clone(),
+            id,
+        };
+        // Only the sequence number enters the channel. A late permit cannot retain business state.
+        drop(queue);
+        permit.send(id);
         accepted
             .await
             .map_err(|_| supervisor_error("managed task registration was not acknowledged"))?
@@ -246,9 +334,9 @@ pub(crate) enum SupervisorEvent {
 /// `JoinSet` 只有 Runner 持有；业务侧只持有 bounded sender，并等待接收确认。
 pub(crate) struct TaskSupervisor {
     /// Runner 独占的注册请求接收端。
-    receiver: mpsc::Receiver<TaskRegistration>,
+    receiver: mpsc::Receiver<u64>,
     /// 与所有客户端共享的永久登记关闭标记。
-    registration_open: Arc<AtomicBool>,
+    pending: Arc<Mutex<PendingRegistrations>>,
     /// 已启动且等待收取结果的运行时任务集合。
     tasks: JoinSet<TaskExit>,
     /// 在任务 panic 或取消后仍可恢复的业务上下文。
@@ -275,19 +363,23 @@ impl TaskSupervisor {
     /// 返回：共享注册开关和取消源的两端；只有监督器与受管 future 持有任务存活强引用。
     pub(crate) fn channel() -> (SupervisorClient, Self) {
         let (sender, receiver) = mpsc::channel(SUPERVISOR_QUEUE_CAPACITY);
-        let registration_open = Arc::new(AtomicBool::new(true));
+        let pending = Arc::new(Mutex::new(PendingRegistrations {
+            open: true,
+            next: 0,
+            tasks: HashMap::new(),
+        }));
         let task_group_token = CancellationToken::new();
         let task_lifetime = Arc::new(TaskLifetime::default());
         (
             SupervisorClient {
                 sender,
-                registration_open: registration_open.clone(),
+                pending: Arc::downgrade(&pending),
                 task_group_token: task_group_token.clone(),
                 task_lifetime: Arc::downgrade(&task_lifetime),
             },
             Self {
                 receiver,
-                registration_open,
+                pending,
                 tasks: JoinSet::new(),
                 task_meta: HashMap::new(),
                 task_names: HashSet::new(),
@@ -319,7 +411,7 @@ impl TaskSupervisor {
         /// 同一次公平等待中先到达的内部事件。
         enum Next {
             /// 接收端取得请求或观察到通道关闭。
-            Registration(Option<TaskRegistration>),
+            Registration(Option<u64>),
             /// 任务集合产生完成结果或已经清空。
             Joined(Option<Result<(TokioTaskId, TaskExit), JoinError>>),
         }
@@ -385,10 +477,10 @@ impl TaskSupervisor {
 
         let name: Arc<str> = Arc::from(name);
         if name.trim().is_empty() {
-            return Err(supervisor_error("component task name cannot be empty"));
+            return Err(ready_task_error("component task name cannot be empty"));
         }
         if !self.task_names.insert(name.clone()) {
-            return Err(supervisor_error(format!(
+            return Err(ready_task_error(format!(
                 "managed task `{name}` is already registered"
             )));
         }
@@ -420,12 +512,12 @@ impl TaskSupervisor {
         );
 
         if kind == TaskKind::UserHook {
-            return Err(supervisor_error(
+            return Err(ready_task_error(
                 "initializer task cannot use the reserved user-hook kind",
             ));
         }
         if !self.task_names.insert(name.clone()) {
-            return Err(supervisor_error(format!(
+            return Err(ready_task_error(format!(
                 "managed task `{name}` is already registered"
             )));
         }
@@ -491,14 +583,11 @@ impl TaskSupervisor {
     /// - `registration`：包含名称、角色、任务主体和确认通道的注册请求。
     ///
     /// 返回：入口开放、确认接收方存在且名称唯一时先启动并登记任务再确认；拒绝时释放请求主体，确认发送失败不撤销已接管任务。
-    fn accept(&mut self, registration: TaskRegistration) {
-        // 发送方入队前的检查可能已过时；接管前复验关闭状态，避免停机期间新增任务。
-        if !self.registration_open.load(Ordering::Acquire) {
-            let _ = registration
-                .acknowledged
-                .send(Err(supervisor_error("managed task registration is closed")));
+    fn accept(&mut self, id: u64) {
+        let registration = lock_pending(&self.pending).tasks.remove(&id);
+        let Some(mut registration) = registration else {
             return;
-        }
+        };
         // 等待方已离开时不再启动尚未接管的主体；通过此检查后仍可能发生接收侧取消。
         if registration.acknowledged.is_closed() {
             return;
@@ -512,7 +601,11 @@ impl TaskSupervisor {
         }
 
         // 先加入任务集合再确认，这是“注册成功”的线性化点；确认返回后任务必然可被清理路径收割。
-        let id = self.spawn_task(registration.name, registration.kind, registration.future);
+        let id = self.spawn_task(
+            registration.name,
+            registration.kind,
+            registration.future.take(),
+        );
         let _ = registration.acknowledged.send(Ok(id));
     }
 
@@ -621,8 +714,7 @@ impl TaskSupervisor {
     ///
     /// 返回：无返回值；关闭通道后晚到请求被拒绝，abort 只发出请求，不证明 future 已析构。
     pub(crate) fn cancel_for_drop(&mut self) {
-        self.registration_open.store(false, Ordering::Release);
-        self.receiver.close();
+        self.close_registration();
         self.begin_stopping();
         self.tasks.abort_all();
     }
@@ -683,18 +775,16 @@ impl TaskSupervisor {
         self.task_group_token.child_token()
     }
 
-    /// 业务作用：永久关闭注册入口，并拒绝通道中尚未处理的请求。
-    ///
-    /// 先发布关闭状态再关闭接收端，使并发发送方可以在入队前快速失败；随后逐项确认拒绝，避免调用方悬挂。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：关闭入口和接收端并为队列内请求发送拒绝后完成；不停止已接管任务，等待队列耗尽时未在此另设截止点。
-    pub(crate) async fn close_registration(&mut self) {
-        // 先阻止新准入，再关闭队列并回复积压请求，避免等待 ACK 的注册方滞留。
-        self.registration_open.store(false, Ordering::Release);
+    /// Close admissions and reject all registered requests without waiting on channel permits.
+    pub(crate) fn close_registration(&mut self) {
+        let rejected = {
+            let mut pending = lock_pending(&self.pending);
+            pending.open = false;
+            std::mem::take(&mut pending.tasks)
+        };
         self.receiver.close();
-        while let Some(registration) = self.receiver.recv().await {
+        while self.receiver.try_recv().is_ok() {}
+        for (_, registration) in rejected {
             let _ = registration
                 .acknowledged
                 .send(Err(supervisor_error("managed task registration is closed")));
@@ -736,4 +826,8 @@ impl TaskSupervisor {
 /// 返回：归属 Supervisor、阶段为 UserHook 的应用错误；不附加任务主体或底层配置。
 fn supervisor_error(message: impl Into<String>) -> ApplicationError {
     ApplicationError::new(ComponentId::Supervisor, ApplicationPhase::UserHook, message)
+}
+
+fn ready_task_error(message: impl Into<String>) -> ApplicationError {
+    ApplicationError::new(ComponentId::Supervisor, ApplicationPhase::Ready, message)
 }

@@ -6,7 +6,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
     time::{Duration, Instant},
 };
 
@@ -15,10 +15,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    application::KafkaCustomization, capabilities::KafkaClientCapability, Application,
-    ApplicationComponent, ApplicationError, ApplicationFuture, ApplicationPhase, ApplicationResult,
-    ApplicationState, ComponentId, PrepareContext, ReadyContext, ShutdownAction, ShutdownContext,
-    StartContext,
+    application::KafkaCustomization, capabilities::KafkaClientCapability, future::StartupCleanup,
+    Application, ApplicationComponent, ApplicationError, ApplicationFuture, ApplicationPhase,
+    ApplicationResult, ApplicationState, ComponentId, PrepareContext, ReadyContext, ShutdownAction,
+    ShutdownContext, StartContext,
 };
 
 /// Kafka 启动门禁相对 Application 全局 deadline 预留的固定诊断余量。
@@ -292,10 +292,13 @@ impl KafkaMetricsBridge {
     ///
     /// 参数说明：
     ///
-    /// - `sink`：业务提供的无阻塞、不可 panic 指标出口。
+    /// - `pending`：待移交的无阻塞业务指标出口，拒绝时由调用方在锁外释放。
     ///
     /// 返回：首次安装且尚未封口时返回 true；重复或晚到安装返回 false。
-    pub(crate) fn install(&self, sink: Arc<dyn nafka::MetricsSink>) -> bool {
+    pub(crate) fn install(
+        &self,
+        pending: &mut StartupCleanup<Arc<dyn nafka::MetricsSink>>,
+    ) -> bool {
         let mut state = self
             .state
             .write()
@@ -304,7 +307,7 @@ impl KafkaMetricsBridge {
         if state.sealed || state.sink.is_some() {
             return false;
         }
-        state.sink = Some(sink);
+        state.sink = Some(pending.take());
         true
     }
 
@@ -318,6 +321,21 @@ impl KafkaMetricsBridge {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sealed = true;
+    }
+
+    /// 业务作用：在最终关闭责任交还时撤下私有指标出口，解除应用对业务 sink 的持有。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：首次取回的业务出口；后续上报只向框架默认出口，已经克隆的引用仍供在途回调使用。
+    fn detach_private_sink(&self) -> Option<Arc<dyn nafka::MetricsSink>> {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 先封口再取走私有引用，调用方离开写锁后才能运行析构。
+        state.sealed = true;
+        state.sink.take()
     }
 
     /// 业务作用：克隆当前 sink，使业务回调不在 bridge 锁内执行。
@@ -369,12 +387,33 @@ impl nafka::MetricsSink for KafkaMetricsBridge {
     }
 }
 
+pub(crate) type KafkaFactory = Box<
+    dyn FnOnce(
+            nafka::ConsumerRegistryBuilder,
+            Arc<dyn Send + Sync>,
+        ) -> nafka::Result<nafka::ConsumerRegistryBuilder>
+        + Send,
+>;
+
+#[derive(Default)]
+struct ConsumerConfiguration {
+    transforms: Vec<StartupCleanup<KafkaCustomization>>,
+    factories: Vec<StartupCleanup<KafkaFactory>>,
+}
+
+#[derive(Default)]
+struct RouteControl {
+    closed: bool,
+    clients: BTreeMap<String, Weak<KafkaClientCapability>>,
+}
+
 /// ApplicationInner 持有的 Kafka client 发布与 UserHook 定制状态。
 pub(crate) struct KafkaRuntimeState {
     /// Start 完整成功后一次性发布的有序 client 能力表。
     clients: OnceLock<BTreeMap<String, Arc<KafkaClientCapability>>>,
     /// UserHook 可追加、Ready 一次性取走并封口的 consumer 定制队列。
-    customizations: Mutex<Option<BTreeMap<String, Vec<KafkaCustomization>>>>,
+    customizations: Mutex<Option<BTreeMap<String, ConsumerConfiguration>>>,
+    routes: Mutex<RouteControl>,
 }
 
 impl KafkaRuntimeState {
@@ -387,6 +426,7 @@ impl KafkaRuntimeState {
         Self {
             clients: OnceLock::new(),
             customizations: Mutex::new(Some(BTreeMap::new())),
+            routes: Mutex::new(RouteControl::default()),
         }
     }
 
@@ -435,7 +475,7 @@ impl KafkaRuntimeState {
     /// 参数说明：
     ///
     /// - `name`：已经发布的目标 client name。
-    /// - `customize`：拥有业务依赖的一次性 builder 转换闭包。
+    /// - `pending`：尚归调用方负责释放的一次性 builder 转换闭包，由队列受理后取走。
     ///
     /// 返回：定制进入目标 client 有序队列时返回 `Ok(())`。
     ///
@@ -445,7 +485,7 @@ impl KafkaRuntimeState {
     pub(crate) fn push_customization(
         &self,
         name: &str,
-        customize: KafkaCustomization,
+        pending: &mut Option<StartupCleanup<KafkaCustomization>>,
     ) -> ApplicationResult<()> {
         if self.client(name).is_none() {
             return Err(kafka_error(
@@ -467,7 +507,8 @@ impl KafkaRuntimeState {
         customizations
             .entry(name.to_owned())
             .or_default()
-            .push(customize);
+            .transforms
+            .push(pending.take().expect("pending Kafka customization"));
         Ok(())
     }
 
@@ -476,7 +517,7 @@ impl KafkaRuntimeState {
     /// 参数说明：
     ///
     /// - `name`：已经发布的目标 client name。
-    /// - `sink`：业务提供的无阻塞共享指标出口。
+    /// - `pending`：业务提供的待安装出口，bridge 受理后才取走。
     ///
     /// 返回：首次安装成功时返回 `Ok(())`。
     ///
@@ -486,7 +527,7 @@ impl KafkaRuntimeState {
     pub(crate) fn install_metrics(
         &self,
         name: &str,
-        sink: Arc<dyn nafka::MetricsSink>,
+        pending: &mut StartupCleanup<Arc<dyn nafka::MetricsSink>>,
     ) -> ApplicationResult<()> {
         let capability = self.client(name).ok_or_else(|| {
             kafka_error(
@@ -494,7 +535,7 @@ impl KafkaRuntimeState {
                 format!("kafka client `{name}` is not configured"),
             )
         })?;
-        if capability.install_metrics(sink) {
+        if capability.install_metrics(pending) {
             Ok(())
         } else {
             Err(kafka_error(
@@ -510,12 +551,149 @@ impl KafkaRuntimeState {
     ///
     /// 返回：首次调用移交按 client name 排序、每个 client 内按登记顺序保存的闭包队列；重复调用为空。
     /// 只关闭定制登记，不执行闭包，也不自动封口独立的指标安装入口。
-    pub(crate) fn take_customizations(&self) -> BTreeMap<String, Vec<KafkaCustomization>> {
+    fn take_customizations(&self) -> BTreeMap<String, ConsumerConfiguration> {
         self.customizations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .unwrap_or_default()
+    }
+
+    /// 业务作用：归还 Ready 尚未接管的消费者定制及工厂，避免捕获值保留旧应用。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：逐项析构的次要错误；消费组和已移交路由仍由运行态 owner 排空。
+    pub(crate) fn release_pending_customizations(&self) -> Vec<ApplicationError> {
+        // 先封口并在锁外独占队列，防止捕获值析构重入，也避免清理已转交的运行态。
+        let customizations = self.take_customizations();
+        let mut failures = Vec::new();
+        for configuration in customizations.into_values() {
+            for mut transform in configuration.transforms {
+                failures.extend(transform.release());
+            }
+            for mut factory in configuration.factories {
+                failures.extend(factory.release());
+            }
+        }
+        failures
+    }
+}
+
+impl KafkaRuntimeState {
+    /// 业务作用：在 UserHook 为已发布的 client 登记构造受管消费者的工厂。
+    ///
+    /// 参数说明：
+    /// - `name`：目标 Kafka client 的稳定配置名。
+    /// - `pending`：调用方持有的待登记工厂，成功入队时转移释放责任。
+    ///
+    /// 返回：登记成功后工厂由 Ready 接管；client 缺席或队列封口时拒绝，调用方在锁外释放工厂。
+    pub(crate) fn push_factory(
+        &self,
+        name: &str,
+        pending: &mut Option<StartupCleanup<KafkaFactory>>,
+    ) -> ApplicationResult<()> {
+        if self.client(name).is_none() {
+            return Err(kafka_error(
+                ApplicationPhase::UserHook,
+                format!("kafka client `{name}` is not configured"),
+            ));
+        }
+        let mut queue = self
+            .customizations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 封口后新工厂无法进入消费组装配，仍由登记调用方持有。
+        let queue = queue.as_mut().ok_or_else(|| {
+            kafka_error(
+                ApplicationPhase::UserHook,
+                "kafka consumer configuration is closed",
+            )
+        })?;
+        queue
+            .entry(name.to_owned())
+            .or_default()
+            .factories
+            .push(pending.take().expect("pending Kafka factory"));
+        Ok(())
+    }
+
+    /// 业务作用：在组启动前登记需要受宿主停机封口约束的消费 client。
+    ///
+    /// 参数说明：
+    /// - `name`：目标 client 的稳定配置名。
+    /// - `client`：本轮已发布的 client 能力，目录只保存弱引用。
+    ///
+    /// 返回：路由准入开放时保存 client 身份；停机已经封口时拒绝，避免启动新路由。
+    fn add_route_client(
+        &self,
+        name: &str,
+        client: &Arc<KafkaClientCapability>,
+    ) -> ApplicationResult<()> {
+        let mut routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 与 begin_stopping 共用门禁，避免停机取快照后仍注册需要排空的 client。
+        if routes.closed {
+            return Err(kafka_error(
+                ApplicationPhase::Ready,
+                "kafka managed route admission is closed",
+            ));
+        }
+        routes
+            .clients
+            .insert(name.to_owned(), Arc::downgrade(client));
+        Ok(())
+    }
+
+    /// 业务作用：给即将装配的路由取得本轮依赖凭证，让关闭等待实际消费者释放资源。
+    ///
+    /// 参数说明：
+    /// - `app`：提供监督器生命周期凭证的本轮应用。
+    /// - `name`：已受理路由的 Kafka client 名称。
+    ///
+    /// 返回：路由和监督器均允许时返回独立的依赖凭证；封口、缺少 client 或失去凭证时拒绝。
+    fn hold_route(&self, app: &Application, name: &str) -> ApplicationResult<Arc<dyn Send + Sync>> {
+        let routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 在路由门内取得任务凭证，已获许可的装配保留依赖，门关闭后拒绝新增。
+        if !routes.closed && routes.clients.contains_key(name) {
+            if let Some(hold) = app.hold_task_lifetime() {
+                return Ok(hold);
+            }
+        }
+        Err(kafka_error(
+            ApplicationPhase::Ready,
+            "kafka managed route lifetime is unavailable",
+        ))
+    }
+
+    /// 业务作用：同步关闭 Kafka 受管路由准入并撤销所有 client 的就绪贡献。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：无返回值；已受理的 client 收到停止请求，真实排空继续由各消费 owner 负责。
+    pub(crate) fn begin_stopping(&self) {
+        // 封口与快照同步，停止请求在锁外派发，避免回调与目录互相等待。
+        let clients = {
+            let mut routes = self
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            routes.closed = true;
+            routes.clients.values().cloned().collect::<Vec<_>>()
+        };
+        if let Some(all_clients) = self.clients.get() {
+            for client in all_clients.values() {
+                client.revoke_readiness();
+            }
+        }
+        for client in clients.into_iter().filter_map(|client| client.upgrade()) {
+            client.request_consumer_stop();
+        }
     }
 }
 
@@ -523,8 +701,6 @@ impl KafkaRuntimeState {
 pub(crate) struct KafkaComponent {
     /// Start 构造、Prepare 探测、Ready 启动并由 monitor 只读观察的有序 client 表。
     clients: BTreeMap<String, KafkaClientPlan>,
-    /// Ready 成功后交给 Runner 的唯一关键健康任务。
-    critical_task: Option<ApplicationFuture<'static>>,
 }
 
 impl KafkaComponent {
@@ -536,8 +712,70 @@ impl KafkaComponent {
     pub(crate) fn new() -> Self {
         Self {
             clients: BTreeMap::new(),
-            critical_task: None,
         }
+    }
+}
+
+type ClientReadiness<'a> = (&'a KafkaClientCapability, bool, Vec<nafka::GroupHealth>);
+
+async fn publish_initial_readiness<'a>(
+    mut initial: FuturesUnordered<ApplicationFuture<'_>>,
+    deadline: Instant,
+    mut sample: impl FnMut() -> ApplicationResult<Vec<ClientReadiness<'a>>>,
+) -> ApplicationResult<()> {
+    while let Some(result) = initial.next().await {
+        result?;
+    }
+
+    let deadline = tokio::time::Instant::from_std(deadline);
+    loop {
+        let observations = sample()?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(kafka_error(
+                ApplicationPhase::Ready,
+                "kafka readiness revalidation exceeded its deadline",
+            ));
+        }
+        if observations.iter().all(|(_, ready, _)| *ready) {
+            for (capability, ready, health) in observations {
+                capability.publish_readiness(ready, health);
+            }
+            return Ok(());
+        }
+        tokio::time::sleep(remaining.min(Duration::from_millis(20))).await;
+    }
+}
+
+impl KafkaComponent {
+    fn sample_readiness(&self) -> ApplicationResult<Vec<ClientReadiness<'_>>> {
+        self.clients
+            .iter()
+            .map(|(name, plan)| {
+                if plan.groups.is_empty() {
+                    return Ok((plan.capability.as_ref(), true, Vec::new()));
+                }
+                let requirements = plan
+                    .groups
+                    .iter()
+                    .map(|(group, rule)| (group.clone(), rule.requirement()))
+                    .collect::<Vec<_>>();
+                let statuses = plan
+                    .proxy
+                    .snapshot_groups_readiness(&requirements)
+                    .map_err(|source| {
+                        plan.capability.publish_readiness(false, Vec::new());
+                        kafka_source_error(
+                            ApplicationPhase::Ready,
+                            format!("kafka client `{name}` readiness revalidation failed"),
+                            source,
+                        )
+                    })?;
+                let ready = statuses.iter().all(nafka::ReadyStatus::ready);
+                let health = statuses.into_iter().map(|status| status.health).collect();
+                Ok((plan.capability.as_ref(), ready, health))
+            })
+            .collect()
     }
 }
 
@@ -549,6 +787,21 @@ impl ApplicationComponent for KafkaComponent {
     /// 返回：始终返回 `ComponentId::Kafka`。
     fn id(&self) -> ComponentId {
         ComponentId::Kafka
+    }
+
+    fn validate_ready(&self) -> ApplicationResult<()> {
+        let observations = self.sample_readiness()?;
+        let all_ready = observations.iter().all(|(_, ready, _)| *ready);
+        for (capability, ready, health) in observations {
+            capability.publish_readiness(ready, health);
+        }
+        if !all_ready {
+            return Err(kafka_error(
+                ApplicationPhase::Ready,
+                "kafka group changed before application readiness",
+            ));
+        }
+        Ok(())
     }
 
     /// 业务作用：使用最终初始配置构造全部本地 client，并为每个成功 client 立即激活 final action。
@@ -616,6 +869,7 @@ impl ApplicationComponent for KafkaComponent {
                     client_name: name.clone(),
                     proxy: proxy.clone(),
                     access_scope: access_scope.clone(),
+                    metrics: bridge.clone(),
                 }));
                 let contributor = application.register_readiness(
                     ComponentId::Kafka,
@@ -714,14 +968,36 @@ impl ApplicationComponent for KafkaComponent {
                                 )
                             })?;
                         }
-                        for customize in customizations.remove(name).unwrap_or_default() {
-                            builder = customize(builder).map_err(|error| {
+                        let configuration = customizations.remove(name).unwrap_or_default();
+                        for mut customize in configuration.transforms {
+                            // 只交出正在执行的定制，未执行的队尾和其它 client 仍受析构隔离保护。
+                            builder = customize.take()(builder).map_err(|error| {
                                 kafka_source_error(
                                     ApplicationPhase::Ready,
                                     format!("kafka client `{name}` consumer customization failed"),
                                     error,
                                 )
                             })?;
+                        }
+                        if !configuration.factories.is_empty() {
+                            builder.__check_owner(&plan.proxy).map_err(|source| {
+                                kafka_source_error(
+                                    ApplicationPhase::Ready,
+                                    format!("kafka client `{name}` changed during customization"),
+                                    source,
+                                )
+                            })?;
+                            runtime.add_route_client(name, &plan.capability)?;
+                            for mut factory in configuration.factories {
+                                let hold = runtime.hold_route(&application, name)?;
+                                builder = factory.take()(builder, hold).map_err(|source| {
+                                    kafka_source_error(
+                                        ApplicationPhase::Ready,
+                                        format!("kafka client `{name}` consumer factory failed"),
+                                        source,
+                                    )
+                                })?;
+                            }
                         }
                         let consumer = builder.start().await.map_err(|error| {
                             kafka_source_error(
@@ -776,18 +1052,15 @@ impl ApplicationComponent for KafkaComponent {
             let ready_budget_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis();
-            let mut waits: FuturesUnordered<
-                ApplicationFuture<'static, (String, Vec<nafka::GroupHealth>)>,
-            > = FuturesUnordered::new();
+            let waits: FuturesUnordered<ApplicationFuture<'static>> = FuturesUnordered::new();
             for (name, plan) in &self.clients {
+                if plan.groups.is_empty() {
+                    continue;
+                }
                 let name = name.clone();
                 let proxy = plan.proxy.clone();
                 let groups = plan.groups.clone();
                 waits.push(Box::pin(async move {
-                    if groups.is_empty() {
-                        // producer-only client 已确认 broker 可达，可直接就绪而无需重复探测。
-                        return Ok((name, Vec::new()));
-                    }
                     let requirements = groups
                         .iter()
                         .map(|(group, rule)| (group.clone(), rule.requirement()))
@@ -798,26 +1071,11 @@ impl ApplicationComponent for KafkaComponent {
                         .map_err(|error| {
                             group_ready_error(&name, &groups, ready_budget_ms, error)
                         })?;
-                    let mut health = Vec::with_capacity(groups.len());
-                    for (group, _) in &groups {
-                        health.push(proxy.group_health(group).await.map_err(|error| {
-                            kafka_source_error(
-                                ApplicationPhase::Ready,
-                                format!("kafka client `{name}` health snapshot failed"),
-                                error,
-                            )
-                        })?);
-                    }
-                    Ok((name, health))
+                    Ok(())
                 }));
             }
 
-            while let Some(result) = waits.next().await {
-                let (name, health) = result?;
-                if let Some(plan) = self.clients.get(&name) {
-                    plan.capability.publish_readiness(true, health);
-                }
-            }
+            publish_initial_readiness(waits, deadline, || self.sample_readiness()).await?;
 
             // 没有启用的来源时不创建空健康循环；缺失 consumer 引用已经由准备与定制门禁拒绝。
             if self.clients.is_empty() {
@@ -835,20 +1093,14 @@ impl ApplicationComponent for KafkaComponent {
                     groups: plan.groups.clone(),
                 })
                 .collect();
-            self.critical_task = Some(Box::pin(run_kafka_monitor(application, monitor_clients)));
+            if context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "kafka-health-monitor",
+                    Box::pin(run_kafka_monitor(application, monitor_clients)),
+                )?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：取出唯一 Kafka 健康 monitor，交由 Runner 按关键任务监督。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：存在启用来源且 Ready 成功后首次调用返回任务；显式关闭或重复调用返回 None。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("kafka-health-monitor", task))
     }
 }
 
@@ -886,18 +1138,15 @@ impl ShutdownAction for KafkaConsumersShutdown {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        for (_, proxy, capability) in &clients {
+            capability.revoke_readiness();
+            proxy.request_consumer_stop();
+        }
         Box::pin(async move {
             let results =
-                futures::future::join_all(clients.iter().map(|(name, proxy, capability)| {
-                    let name = name.clone();
-                    let proxy = proxy.clone();
-                    let capability = Arc::clone(capability);
-                    async move {
-                        // 先撤销就绪再等待实际退出，等待 future 被取消也不能保留旧的流量许可。
-                        capability.publish_readiness(false, Vec::new());
-                        let result = proxy.stop_consumers_until(context.deadline()).await;
-                        (name, result)
-                    }
+                futures::future::join_all(clients.into_iter().map(|(name, proxy, _)| async move {
+                    let result = proxy.stop_consumers_until(context.deadline()).await;
+                    (name, result)
                 }))
                 .await;
             let mut failures = results
@@ -926,19 +1175,23 @@ struct KafkaFinalShutdown {
     proxy: nafka::KafkaProxy,
     /// final action 释放时关闭业务域，覆盖正常返回、取消与未获执行预算。
     access_scope: nafka::KafkaAccessScope,
+    /// 最终动作负责撤下业务指标出口，即使异步等待未运行也能解除持有。
+    metrics: Arc<KafkaMetricsBridge>,
 }
 
 impl Drop for KafkaFinalShutdown {
-    /// 业务作用：在最终清理责任交还宿主时永久撤销导出句柄的新准入。
+    /// 业务作用：在最终清理责任交还宿主时永久撤销导出句柄的新准入，并解除对私有指标出口的持有。
     ///
     /// 参数说明：无。
     ///
-    /// 返回：立即关闭本地原子门，不等待客户端；即使清理失败或 action 被放弃也不会重开业务路由。
+    /// 返回：发出本地关闭意图并在锁外释放桥持有的引用；在途指标回调保留自身引用。
     fn drop(&mut self) {
         // 最终动作可能根本没得到执行预算；门禁必须由 action 所有权终结保证。
         self.access_scope.close();
         // 原运行时退出前仍须通知消费失权，不能因异步 action 被放弃而继续派发或接受迟到确认。
         self.proxy.request_consumer_stop();
+        // 正常等待结束或关闭动作被放弃后均撤下出口，已有回调继续持有自己的 Arc。
+        drop(self.metrics.detach_private_sink());
     }
 }
 

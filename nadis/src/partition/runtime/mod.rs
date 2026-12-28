@@ -503,6 +503,19 @@ impl GroupRuntime {
         data: &T,
         passthrough: Option<serde_json::Map<String, serde_json::Value>>,
     ) -> Result<String> {
+        self.publish_admitted(topic, event, p, data, passthrough, None)
+            .await
+    }
+
+    pub(super) async fn publish_admitted<T: Serialize>(
+        &self,
+        topic: &str,
+        event: &str,
+        p: u32,
+        data: &T,
+        passthrough: Option<serde_json::Map<String, serde_json::Value>>,
+        admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<String> {
         self.publisher
             .publish(
                 self.client.clone(),
@@ -511,6 +524,7 @@ impl GroupRuntime {
                 event,
                 data,
                 passthrough,
+                admit,
             )
             .await
     }

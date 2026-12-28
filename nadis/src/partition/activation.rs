@@ -138,6 +138,7 @@ impl PlanActivation {
             core,
             publisher,
             std::mem::take(&mut self.groups),
+            None,
         );
         let report = cleanup
             .wait(std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms))

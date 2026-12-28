@@ -641,6 +641,35 @@ impl ConsulProvider {
     }
 }
 
+impl ConsulProvider {
+    async fn delete_registration(
+        &self,
+        plan: &RegistrationPlan,
+        admission: Option<&dyn WriteAdmission>,
+    ) -> Result<()> {
+        if self.owned_service(plan).await?.is_none() {
+            return Ok(());
+        }
+        self.request(
+            Method::PUT,
+            self.url(
+                true,
+                &[
+                    "v1",
+                    "agent",
+                    "service",
+                    "deregister",
+                    &Self::service_id(plan)?,
+                ],
+            )?,
+            None,
+            admission,
+        )
+        .await?;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl ManagedProvider for ConsulProvider {
     /// 业务作用：按是否配置固定 agent 声明写侧能力。
@@ -1104,26 +1133,15 @@ impl ManagedProvider for ConsulProvider {
     ///
     /// 返回：缺失或删除成功；服务上附着的检查随该实例一起删除。
     async fn deregister(&self, plan: &RegistrationPlan) -> Result<()> {
-        if self.owned_service(plan).await?.is_none() {
-            return Ok(());
-        }
-        self.request(
-            Method::PUT,
-            self.url(
-                true,
-                &[
-                    "v1",
-                    "agent",
-                    "service",
-                    "deregister",
-                    &Self::service_id(plan)?,
-                ],
-            )?,
-            None,
-            None,
-        )
-        .await?;
-        Ok(())
+        self.delete_registration(plan, None).await
+    }
+
+    async fn deregister_admitted(
+        &self,
+        plan: &RegistrationPlan,
+        admission: &dyn WriteAdmission,
+    ) -> Result<()> {
+        self.delete_registration(plan, Some(admission)).await
     }
 
     /// 业务作用：关闭当前 ACL/TLS 连接池，不留下自行运行的 TTL 任务。

@@ -57,6 +57,7 @@ type AfterCommitHook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Sen
 /// `#[transactional]` 的 body 返回 `Err` 时会置位 rollback-only；最外层提交前检查该标记，
 /// 即使外层吞掉错误并返回 `Ok`，也会整体 rollback，避免脏提交。
 struct TxContext {
+    origin: Option<Weak<PgDataSourceRegistry>>,
     /// 当前事务连接槽。
     tx: TxSlot,
     /// 当前事务所属 datasource。
@@ -931,13 +932,30 @@ fn take_local_standalone_pools() -> Vec<(String, PgPool)> {
 ///
 /// 返回：已初始化的连接池 clone；名称非法或未初始化返回错误。
 fn pool_for(datasource: &str) -> Result<PgPool, DataSourceLookupError> {
+    resolve_pool(datasource).map(|resolved| resolved.pool)
+}
+
+struct ResolvedPool {
+    pool: PgPool,
+    origin: Option<Weak<PgDataSourceRegistry>>,
+}
+
+fn resolve_pool(datasource: &str) -> Result<ResolvedPool, DataSourceLookupError> {
     let reference = natx_core::resolve_datasource(datasource, DatabaseDriver::PostgreSql)?;
     if let Some(registry) = MANAGED_DATASOURCES.get().and_then(|slot| {
         slot.read()
             .unwrap_or_else(|error| error.into_inner())
             .upgrade()
     }) {
-        return registry.pool(reference.as_str());
+        let pool = registry.pool(reference.as_str())?;
+        let origin = registry
+            .managed_owner()
+            .is_some()
+            .then(|| Arc::downgrade(&registry));
+        return Ok(ResolvedPool {
+            pool,
+            origin,
+        });
     }
     if reference.as_str() == DEFAULT_DATASOURCE {
         return POOL
@@ -946,6 +964,10 @@ fn pool_for(datasource: &str) -> Result<PgPool, DataSourceLookupError> {
                 pool.lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .clone()
+            })
+            .map(|pool| ResolvedPool {
+                pool,
+                origin: None,
             })
             .ok_or(DataSourceLookupError::NotFound {
                 datasource: reference,
@@ -960,6 +982,10 @@ fn pool_for(datasource: &str) -> Result<PgPool, DataSourceLookupError> {
     pools
         .get(reference.as_str())
         .cloned()
+        .map(|pool| ResolvedPool {
+            pool,
+            origin: None,
+        })
         .ok_or(DataSourceLookupError::NotFound {
             datasource: reference,
         })
@@ -1095,7 +1121,7 @@ where
     let prepared_pool = if CUR_TX.try_with(|_| ()).is_ok() {
         None
     } else {
-        Some(pool_for(datasource.as_str()).map_err(TxEntryError::Lookup)?)
+        Some(resolve_pool(datasource.as_str()).map_err(TxEntryError::Lookup)?)
     };
     run_decision_kernel_with_pool(
         datasource,
@@ -1221,7 +1247,7 @@ async fn run_decision_kernel_with_pool<T, E, F, R>(
     datasource: DatasourceRef,
     body: F,
     describe_rollback: R,
-    prepared_pool: Option<PgPool>,
+    prepared_pool: Option<ResolvedPool>,
 ) -> Result<T, TxRunError<E>>
 where
     F: Future<Output = TxDecision<T, E>>,
@@ -1253,9 +1279,12 @@ where
         };
     }
 
-    let pool = match prepared_pool {
+    let ResolvedPool {
+        pool,
+        origin,
+    } = match prepared_pool {
         Some(pool) => pool,
-        None => pool_for(datasource.as_str()).map_err(|error| TxRunError::Infrastructure {
+        None => resolve_pool(datasource.as_str()).map_err(|error| TxRunError::Infrastructure {
             reason: error.to_string(),
         })?,
     };
@@ -1276,6 +1305,7 @@ where
             })?;
     let slot: TxSlot = Arc::new(Mutex::new(Some(transaction)));
     let ctx: TxCtx = Arc::new(TxContext {
+        origin,
         tx: slot.clone(),
         datasource,
         rollback_only: AtomicBool::new(false),
@@ -1563,29 +1593,201 @@ enum ConnectionMode {
     Never,
 }
 
-/// 业务作用：在连接权威边界统一门禁、池等待与事务槽等待。
+/// 将受管 Mapper 绑定到同一轮数据源目录，只保留该目录的弱引用。
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct MapperSource {
+    name: DatasourceRef,
+    registry: Weak<PgDataSourceRegistry>,
+}
+
+impl MapperSource {
+    /// 业务作用：装配受管 Mapper 时冻结数据源名字及其目录身份。
+    ///
+    /// 参数说明：
+    /// - `registry`：本轮应用持有的受管数据源目录。
+    /// - `name`：要绑定的逻辑数据源名称。
+    ///
+    /// 返回：目录和池可用时返回弱绑定；非受管目录、非法名称、缺少数据源或关闭的池返回错误。
+    pub fn new(registry: &Arc<PgDataSourceRegistry>, name: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            registry.managed_owner().is_some(),
+            "Mapper source requires a managed registry"
+        );
+        let source = Self {
+            name: DatasourceRef::new(name)?,
+            registry: Arc::downgrade(registry),
+        };
+        source.pool()?;
+        Ok(source)
+    }
+
+    /// 业务作用：为事务检查和连接观测提供已绑定的数据源身份。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：规范化后的逻辑名称，目录关闭后仍可用于错误归属。
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// 业务作用：从装配时绑定的目录中取得仍可用的连接池。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：目录及对应池仍可用时返回池句柄；目录已释放、数据源缺失或池已关闭时返回错误。
+    pub fn pool(&self) -> anyhow::Result<PgPool> {
+        let registry = self
+            .registry
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("managed Mapper source is gone"))?;
+        let pool = registry.pool(self.name())?;
+        anyhow::ensure!(!pool.is_closed(), "managed Mapper pool is closed");
+        Ok(pool)
+    }
+}
+
+/// 业务作用：把 Mapper 方法的事务约束转换为统一连接门禁的判定模式。
 ///
 /// 参数说明：
-/// - `datasource`：是目标库
-/// - `purpose`：是用途
-/// - `mode`：固定事务要求。
+/// - `mode`：方法声明的事务模式。
 ///
-/// 返回：只在全部门禁通过后取得连接，失败不会伪装成数据库执行错误。
+/// 返回：已支持模式对应的约束；未知值返回错误，禁止获取连接。
+fn mapper_mode(mode: &str) -> anyhow::Result<ConnectionMode> {
+    match mode {
+        "auto" => Ok(ConnectionMode::Optional),
+        "mandatory" => Ok(ConnectionMode::Mandatory),
+        "never" => Ok(ConnectionMode::Never),
+        _ => anyhow::bail!("invalid Mapper transaction mode"),
+    }
+}
+
+/// 业务作用：复验受管 Mapper 的绑定身份和事务要求，在拒绝调用的位置记录固定分类。
+///
+/// 参数说明：
+/// - `source`：工厂绑定到本轮 registry 的数据源。
+/// - `mode`：当前方法对 ambient 事务的要求。
+/// - `observation`：该数据源的连接观测槽。
+///
+/// 返回：合法的绑定池；拒绝时仅增加对应的拒绝计数，不借出连接。
+fn check_bound_source(
+    source: &MapperSource,
+    mode: ConnectionMode,
+    observation: &observability::ConnectionSlot,
+) -> anyhow::Result<PgPool> {
+    use observability::ConnectionRejection as Rejection;
+
+    // 驱动和原 registry 的权威都必须先成立，旧绑定不能按名称借用当前目录中的池。
+    natx_core::ensure_driver(DatabaseDriver::PostgreSql).inspect_err(|_| {
+        observation.reject(Rejection::CrossDriver);
+    })?;
+    let pool = source.pool().inspect_err(|_| {
+        observation.reject(Rejection::RegistryUnavailable);
+    })?;
+    // 缓存命中也要服从同一事务裁决，包括名称相同但归属不同的事务。
+    match CUR_TX.try_with(|ctx| {
+        ctx.datasource == source.name
+            && ctx
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.ptr_eq(&source.registry))
+    }) {
+        Ok(_) if mode == ConnectionMode::Never => {
+            observation.reject(Rejection::TxForbidden);
+            anyhow::bail!("Mapper does not permit an ambient transaction")
+        }
+        Ok(false) => {
+            observation.reject(Rejection::CrossDatasource);
+            anyhow::bail!("ambient transaction belongs to a different Mapper source")
+        }
+        Err(_) if mode == ConnectionMode::Mandatory => {
+            observation.reject(Rejection::TxRequired);
+            anyhow::bail!("Mapper requires an ambient transaction")
+        }
+        _ => Ok(pool),
+    }
+}
+
+/// 业务作用：在访问缓存或返回缓存值前复验受管 Mapper 的调用权威。
+///
+/// 参数说明：
+/// - `source`：工厂绑定的数据源。
+/// - `mode`：方法声明的事务模式。
+///
+/// 返回：准入有效时成功；否则记录拒绝分类并返回原因，不占用执行连接。
+#[doc(hidden)]
+pub fn check_mapper_source(source: &MapperSource, mode: &str) -> anyhow::Result<()> {
+    let observation = observability::connection_slot(DatabaseDriver::PostgreSql, source.name());
+    check_bound_source(source, mapper_mode(mode)?, observation).map(drop)
+}
+
+/// 业务作用：在借用事务连接或绑定池连接前复验受管 Mapper 的原数据源身份。
+///
+/// 参数说明：
+/// - `source`：工厂绑定的数据源。
+/// - `mode`：方法声明的事务模式。
+///
+/// 返回：同源事务连接或绑定池连接；绑定失效和事务拒绝均由连接入口计量。
+#[doc(hidden)]
+pub async fn mapper_conn_from(source: &MapperSource, mode: &str) -> anyhow::Result<PgConn> {
+    observed_conn_from(
+        source.name(),
+        observability::ConnectionPurpose::Mapper,
+        mapper_mode(mode)?,
+        Some(source),
+    )
+    .await
+}
+
+/// 业务作用：通过当前目录统一执行连接门禁、池等待和事务槽等待。
+///
+/// 参数说明：
+/// - `datasource`：目标逻辑数据源的名称。
+/// - `purpose`：获取连接的用途分类。
+/// - `mode`：调用方对当前事务的要求。
+///
+/// 返回：门禁通过且获取成功时返回连接；拒绝原因和等待由统一入口记录。
 async fn observed_conn_for(
     datasource: &str,
     purpose: observability::ConnectionPurpose,
     mode: ConnectionMode,
 ) -> anyhow::Result<PgConn> {
+    observed_conn_from(datasource, purpose, mode, None).await
+}
+
+/// 业务作用：通过同一连接入口借用事务槽或池连接，统一观测接纳和拒绝。
+///
+/// 参数说明：
+/// - `datasource`：请求的逻辑数据源。
+/// - `purpose`：连接等待的用途分类。
+/// - `mode`：请求对 ambient 事务的要求。
+/// - `source`：受管 Mapper 的固定绑定；缺省时按现有目录选择。
+///
+/// 返回：门禁和连接获取都成功时返回连接；无有效权威时拒绝借用。
+async fn observed_conn_from(
+    datasource: &str,
+    purpose: observability::ConnectionPurpose,
+    mode: ConnectionMode,
+    source: Option<&MapperSource>,
+) -> anyhow::Result<PgConn> {
     use observability::{AcquireOutcome, ConnectionRejection as Rejection};
     let observation = observability::connection_slot(DatabaseDriver::PostgreSql, datasource);
-    // 跨后端请求在获取任何连接之前拒绝，避免事务内绕过既有控制权威。
-    natx_core::ensure_driver(DatabaseDriver::PostgreSql).map_err(|error| {
-        observation.reject(Rejection::CrossDriver);
-        anyhow::Error::new(error)
-    })?;
-    let reference = DatasourceRef::new(datasource).inspect_err(|_| {
-        observation.reject(Rejection::UnknownDatasource);
-    })?;
+    let (reference, bound_pool) = if let Some(source) = source {
+        (
+            source.name.clone(),
+            Some(check_bound_source(source, mode, observation)?),
+        )
+    } else {
+        // 跨后端请求在获取任何连接之前拒绝，避免事务内绕过既有控制权威。
+        natx_core::ensure_driver(DatabaseDriver::PostgreSql).map_err(|error| {
+            observation.reject(Rejection::CrossDriver);
+            anyhow::Error::new(error)
+        })?;
+        let reference = DatasourceRef::new(datasource).inspect_err(|_| {
+            observation.reject(Rejection::UnknownDatasource);
+        })?;
+        (reference, None)
+    };
     match CUR_TX.try_with(|ctx| (ctx.datasource.clone(), ctx.tx.clone())) {
         Ok((tx_datasource, slot)) => {
             // 自治语句不能悄然加入外层事务，否则副作用可见性会随回滚改变。
@@ -1620,19 +1822,22 @@ async fn observed_conn_for(
                 observation.reject(Rejection::TxRequired);
                 anyhow::bail!("mandatory_conn_for({reference}):当前不在 #[transactional] 事务中(关键写必须在事务内)");
             }
-            let pool = pool_for(datasource).map_err(|error| {
-                observation.reject(match error {
-                    DataSourceLookupError::DriverMismatch {
-                        ..
-                    } => Rejection::CrossDriver,
-                    DataSourceLookupError::InvalidName
-                    | DataSourceLookupError::NotFound {
-                        ..
-                    } => Rejection::UnknownDatasource,
-                    _ => Rejection::RegistryUnavailable,
-                });
-                anyhow::Error::new(error)
-            })?;
+            let pool = match bound_pool {
+                Some(pool) => pool,
+                None => pool_for(datasource).map_err(|error| {
+                    observation.reject(match error {
+                        DataSourceLookupError::DriverMismatch {
+                            ..
+                        } => Rejection::CrossDriver,
+                        DataSourceLookupError::InvalidName
+                        | DataSourceLookupError::NotFound {
+                            ..
+                        } => Rejection::UnknownDatasource,
+                        _ => Rejection::RegistryUnavailable,
+                    });
+                    anyhow::Error::new(error)
+                })?,
+            };
             Ok(PgConn::Pool(
                 observed_pool_acquire(datasource, purpose, &pool).await?,
             ))

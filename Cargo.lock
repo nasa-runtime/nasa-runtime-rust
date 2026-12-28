@@ -440,7 +440,7 @@ dependencies = [
  "linkme",
  "moka",
  "nacache-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
  "rand 0.8.6",
  "redis",
  "serde",
@@ -463,7 +463,7 @@ dependencies = [
  "linkme",
  "moka",
  "nacache-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
  "rand 0.8.6",
  "redis",
  "serde",
@@ -623,7 +623,7 @@ version = "2.0.2"
 dependencies = [
  "anyhow",
  "naml 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nanacos",
  "serde",
  "serde_json",
  "tokio",
@@ -638,7 +638,7 @@ checksum = "2c57b7fd521cddd0472887c5c73daf6551a729f2dc9b3e3e07d5097e2fce7afd"
 dependencies = [
  "anyhow",
  "naml 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nanacos",
  "serde",
  "serde_json",
  "tokio",
@@ -2250,7 +2250,7 @@ dependencies = [
  "async-trait",
  "naaudit 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
 ]
 
 [[package]]
@@ -2262,7 +2262,7 @@ dependencies = [
  "async-trait",
  "naaudit 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
 ]
 
 [[package]]
@@ -2272,7 +2272,7 @@ dependencies = [
  "async-trait",
  "naaudit 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
 ]
 
 [[package]]
@@ -2284,7 +2284,7 @@ dependencies = [
  "async-trait",
  "naaudit 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
 ]
 
 [[package]]
@@ -2389,35 +2389,7 @@ dependencies = [
  "hex",
  "nabase 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadis-derive 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "napart 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "redis",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nadis"
-version = "2.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8487cd84dcfba7da9f689e1e932ac63612d855f5e7c5bc61588618831a4dc141"
-dependencies = [
- "base64",
- "chrono",
- "chrono-tz",
- "cron",
- "futures",
- "hex",
- "nabase 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadis-derive 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis-derive",
  "napart 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "redis",
@@ -2442,34 +2414,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "nadis-derive"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841220891fdf2ac7f6152a1915e1f2e2dd768ec1a65fde62bd4cb4a06fc0d410"
-dependencies = [
- "macro-support 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "nadisc"
 version = "2.0.4"
-dependencies = [
- "anyhow",
- "async-trait",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "nadisc"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a1dbcd5f5f087717a62460ce9251fb7fa95c0dfb1354a48df6425e9e7e06ca"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2485,21 +2431,7 @@ version = "1.0.1"
 dependencies = [
  "async-trait",
  "base64",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "nadisc-consul"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fb9dabd5412fb2092c091610dd5429a80619e17a03c5d7bcecc2b3bd1f0d8eb"
-dependencies = [
- "async-trait",
- "base64",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadisc",
  "serde",
  "serde_json",
  "tokio",
@@ -2512,7 +2444,7 @@ dependencies = [
  "async-trait",
  "base64",
  "libc",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadisc",
  "naml 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
@@ -2528,7 +2460,7 @@ dependencies = [
  "async-trait",
  "base64",
  "libc",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadisc",
  "naml 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
@@ -2542,30 +2474,10 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures-util",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc-consul 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadisc",
+ "nadisc-consul",
  "nadisc-kubernetes 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
- "uuid",
-]
-
-[[package]]
-name = "nadisc-runtime"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d2a72ff699c4763d4fd0c4d4be0d99b94197b437a6338f1d874ce628ccfedc5"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures-util",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc-consul 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc-kubernetes 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nanacos",
  "serde",
  "serde_json",
  "tokio",
@@ -2587,7 +2499,7 @@ dependencies = [
  "nafana-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nametrics-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naml 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nanacos",
  "nasecret 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "prost",
  "reqwest",
@@ -2684,35 +2596,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nafka"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48381c509413ba6fd603ffbc3ef3ee1e967616968bf73130f3d5635472aa9409"
-dependencies = [
- "async-trait",
- "base64",
- "futures",
- "linkme",
- "nafka-macro 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nametrics-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nasecret 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naws-proto 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "rdkafka",
- "reqwest",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "url",
- "zeroize",
-]
-
-[[package]]
 name = "nafka-macro"
 version = "2.0.4"
 dependencies = [
@@ -2745,41 +2628,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc-runtime 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "prost",
- "prost-types",
- "rustls",
- "sha2 0.10.9",
- "socket2",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tonic",
- "tonic-health",
- "tonic-prost",
- "tonic-reflection",
- "tower-service",
- "tracing",
- "x509-parser",
- "zeroize",
-]
-
-[[package]]
-name = "nagrpc"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92c3a77438aab2673649b5d984ae56de4282082e382374f6f2b11eb6a9bc6dfa"
-dependencies = [
- "bytes",
- "futures-util",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc-runtime 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadisc",
+ "nadisc-runtime",
  "prost",
  "prost-types",
  "rustls",
@@ -2850,7 +2700,7 @@ version = "2.0.1"
 dependencies = [
  "async-trait",
  "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "serde_json",
  "sqlx",
 ]
@@ -2863,7 +2713,7 @@ checksum = "8571a43ce021865fac3f4faa548c9ba823e9c10aabe71be44518b0f6d122df70"
 dependencies = [
  "async-trait",
  "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "serde_json",
  "sqlx",
 ]
@@ -2874,7 +2724,7 @@ version = "2.0.1"
 dependencies = [
  "async-trait",
  "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "serde_json",
  "sqlx",
 ]
@@ -2887,7 +2737,7 @@ checksum = "e177dd782cb279119623d0b87ff05b848494afe1800523f62ce737c37ec16a19"
 dependencies = [
  "async-trait",
  "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "serde_json",
  "sqlx",
 ]
@@ -2897,7 +2747,7 @@ name = "naidempotency-redis"
 version = "2.0.1"
 dependencies = [
  "async-trait",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
  "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "redis",
  "serde_json",
@@ -2911,7 +2761,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da4f2b14f3633e0b93106eaf6e910bb2eebfd7f746cb2c3bae3ece19361d7dc4"
 dependencies = [
  "async-trait",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
  "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "redis",
  "serde_json",
@@ -2957,7 +2807,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "sqlx",
  "tokio",
  "tracing",
@@ -2972,7 +2822,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "sqlx",
  "tokio",
  "tracing",
@@ -2985,7 +2835,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "sqlx",
  "tokio",
  "tracing",
@@ -3000,7 +2850,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "sqlx",
  "tokio",
  "tracing",
@@ -3046,30 +2896,8 @@ dependencies = [
  "futures-util",
  "linkme",
  "namapper-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
- "serde_json",
- "sqlx",
- "tracing",
-]
-
-[[package]]
-name = "namapper"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ffa099be47b794ae9f35118ac5789e07ef0d59fd0fc52f60ac24b3b18eef6266"
-dependencies = [
- "anyhow",
- "async-stream",
- "async-trait",
- "cacheable 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "futures-core",
- "futures-util",
- "linkme",
- "namapper-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "namapper-macro",
+ "natx",
  "serde",
  "serde_json",
  "sqlx",
@@ -3125,18 +2953,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "namapper-macro"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3c6c4f3fae0d39dd956d8a5616ce2204f0827889e58628065aac24f3e1cd2aa"
-dependencies = [
- "macro-support 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "namapper-pgsql"
 version = "2.0.1"
 dependencies = [
@@ -3148,30 +2964,8 @@ dependencies = [
  "futures-util",
  "linkme",
  "namapper-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
- "serde_json",
- "sqlx",
- "tracing",
-]
-
-[[package]]
-name = "namapper-pgsql"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47231adf3204ed3293facfd3e2decf44dda00111fc6f2ae587580eb79869620d"
-dependencies = [
- "anyhow",
- "async-stream",
- "async-trait",
- "cacheable 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "futures-core",
- "futures-util",
- "linkme",
- "namapper-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "namapper-macro",
+ "natx-pgsql",
  "serde",
  "serde_json",
  "sqlx",
@@ -3190,7 +2984,7 @@ dependencies = [
  "futures-util",
  "linkme",
  "namapper-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "namapper-macro",
  "natx-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
@@ -3212,7 +3006,7 @@ dependencies = [
  "futures-util",
  "linkme",
  "namapper-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "namapper-macro",
  "natx-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
@@ -3364,23 +3158,7 @@ version = "2.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos-sdk 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "nanacos"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2574a93f4c27691edf3e3f0354f7f8e5ebbdde6ca5642de53b360101b3898a15"
-dependencies = [
- "anyhow",
- "async-trait",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadisc",
  "nanacos-sdk 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
@@ -3569,7 +3347,7 @@ version = "2.0.1"
 dependencies = [
  "async-trait",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "sqlx",
  "tokio",
 ]
@@ -3582,7 +3360,7 @@ checksum = "9f5e6c47232fa33a57aa2a3e415f3506871fbc765844d94603e681629c29aa2c"
 dependencies = [
  "async-trait",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "sqlx",
  "tokio",
 ]
@@ -3593,7 +3371,7 @@ version = "2.0.1"
 dependencies = [
  "async-trait",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "sqlx",
  "tokio",
  "uuid",
@@ -3607,7 +3385,7 @@ checksum = "309ee15decf4cfc64c27f1c4a99e2747f282d88b813e2426f831e6d218f2e523"
 dependencies = [
  "async-trait",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "sqlx",
  "tokio",
  "uuid",
@@ -3665,12 +3443,12 @@ dependencies = [
  "naaudit-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naauthz 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc-runtime 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
+ "nadisc",
+ "nadisc-runtime",
  "nafana 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "nafka 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nagrpc 2.0.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nafka",
+ "nagrpc",
  "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naidempotency-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naidempotency-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3679,7 +3457,7 @@ dependencies = [
  "nainbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nainbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nalog 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "namapper",
  "namapper-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nametrics-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "namigrate 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3687,7 +3465,7 @@ dependencies = [
  "namigrate-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "namigrate-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "naml 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nanacos",
  "nanotify-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naobject 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naopenapi 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3702,9 +3480,9 @@ dependencies = [
  "nasecret-http 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasecret-vault 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "natx-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "natx-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "nauth-oauth 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naweb 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3713,101 +3491,7 @@ dependencies = [
  "prost",
  "rand 0.8.6",
  "reqwest",
- "rest-discovery 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "rest-discovery-nacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
- "tokio",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "unicode-normalization",
- "unicode-properties",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "napp"
-version = "2.0.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1be812d6113e0226d1003793e9a3ae56077b8ce4ee7ebfa0dd2b9192ee971f38"
-dependencies = [
- "anyhow",
- "arc-swap",
- "async-trait",
- "axum",
- "base64",
- "cacheable 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "config-boot 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "futures",
- "futures-util",
- "hex",
- "http-body",
- "hyper",
- "hyper-util",
- "hystrix 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "ipnet",
- "linkme",
- "matchit",
- "naaudit 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naaudit-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naaudit-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naauthz 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc-runtime 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nafana 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "nafka 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nagrpc 2.0.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naidempotency-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naidempotency-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naidempotency-redis 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nainbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nainbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nalog 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nametrics-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namigrate 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namigrate-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namigrate-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namigrate-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "naml 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanotify-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naobject 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naopenapi 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "napart 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nasaga-runtime 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nasaga-runtime-pgsql 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nasched 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nasecret 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nasecret-http 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nasecret-vault 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
- "nauth-oauth 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naweb 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naws 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "ncrypto 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "prost",
- "rand 0.8.6",
- "reqwest",
- "rest-discovery 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rest-discovery",
  "rest-discovery-nacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
  "serde_json",
@@ -3828,18 +3512,6 @@ dependencies = [
 [[package]]
 name = "napp-macro"
 version = "2.0.4"
-dependencies = [
- "macro-support 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
-name = "napp-macro"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1da90759d2d62a9fd3c9406c17f4cb1d8ad784dff5b9b3f2dd24351cd4f232b4"
 dependencies = [
  "macro-support 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "proc-macro2",
@@ -3861,13 +3533,13 @@ dependencies = [
  "naaudit-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nabase 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nacache-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc-runtime 1.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
+ "nadisc",
+ "nadisc-runtime",
  "nafana 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "nafana-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nafka 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nagrpc 2.0.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nafka",
+ "nagrpc",
  "naidempotency 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naidempotency-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naidempotency-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3877,14 +3549,14 @@ dependencies = [
  "nainbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nainbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nalog 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "namapper-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "namapper",
+ "namapper-macro",
+ "namapper-pgsql",
  "namapper-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "namigrate-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "namigrate-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "naml 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nanacos",
  "nanum 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naobject 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naopenapi 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3892,8 +3564,8 @@ dependencies = [
  "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "napart 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "napp 2.0.8 (registry+https://github.com/rust-lang/crates.io-index)",
- "napp-macro 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "napp",
+ "napp-macro",
  "nasaga-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-runtime 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3902,17 +3574,17 @@ dependencies = [
  "nasecret 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasecret-http 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasecret-vault 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "natx-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "natx-sqlite 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "nauth-oauth 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naweb 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naweb-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naws 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "ncrypto 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
- "rest-client-macro 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "rest-discovery 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rest-client-macro",
+ "rest-discovery",
  "rest-discovery-nacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
@@ -3994,7 +3666,7 @@ dependencies = [
  "async-trait",
  "nasaga-backend 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "sqlx",
  "uuid",
 ]
@@ -4009,7 +3681,7 @@ dependencies = [
  "async-trait",
  "nasaga-backend 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "sqlx",
  "uuid",
 ]
@@ -4022,7 +3694,7 @@ dependencies = [
  "async-trait",
  "nasaga-backend 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "sqlx",
  "uuid",
 ]
@@ -4037,7 +3709,7 @@ dependencies = [
  "async-trait",
  "nasaga-backend 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "sqlx",
  "uuid",
 ]
@@ -4058,7 +3730,7 @@ dependencies = [
  "nasaga-mysql 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-runtime-core 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "serde",
  "serde_json",
  "sqlx",
@@ -4084,7 +3756,7 @@ dependencies = [
  "nasaga-mysql 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-runtime-core 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx",
  "serde",
  "serde_json",
  "sqlx",
@@ -4101,9 +3773,9 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "linkme",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nafka 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nagrpc 2.0.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
+ "nafka",
+ "nagrpc",
  "nagrpc-build 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -4132,9 +3804,9 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "linkme",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
- "nafka 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nagrpc 2.0.5 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
+ "nafka",
+ "nagrpc",
  "nagrpc-build 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -4165,7 +3837,7 @@ dependencies = [
  "nasaga-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-runtime-core 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "serde_json",
  "sqlx",
 ]
@@ -4185,7 +3857,7 @@ dependencies = [
  "nasaga-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-runtime-core 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "natx-pgsql",
  "serde_json",
  "sqlx",
 ]
@@ -4200,7 +3872,7 @@ dependencies = [
  "chrono-tz",
  "croner",
  "linkme",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
  "napart 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "tokio",
@@ -4220,7 +3892,7 @@ dependencies = [
  "chrono-tz",
  "croner",
  "linkme",
- "nadis 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadis",
  "napart 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "tokio",
@@ -4359,23 +4031,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "natx"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37ae449032333b212127b39fce35902d35025ccd4e42e0db78bbdd7794bce396"
-dependencies = [
- "anyhow",
- "log",
- "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
- "sqlx",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "natx-core"
 version = "2.0.1"
 dependencies = [
@@ -4428,23 +4083,6 @@ dependencies = [
 [[package]]
 name = "natx-pgsql"
 version = "2.0.1"
-dependencies = [
- "anyhow",
- "log",
- "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx-macro 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde",
- "sqlx",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "natx-pgsql"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a015935e6bddb09edf1d02d0bf9114b6c376ef9eda4483b76433e6651f399e9f"
 dependencies = [
  "anyhow",
  "log",
@@ -4601,7 +4239,7 @@ dependencies = [
  "bytes",
  "dashmap",
  "futures",
- "nafka 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nafka",
  "naws-proto 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "redis",
  "serde_json",
@@ -4624,7 +4262,7 @@ dependencies = [
  "bytes",
  "dashmap",
  "futures",
- "nafka 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nafka",
  "naws-proto 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "redis",
  "serde_json",
@@ -5697,18 +5335,7 @@ dependencies = [
 name = "rest-client-macro"
 version = "2.0.4"
 dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
-name = "rest-client-macro"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c851de25ab18d5665ddb47ad838483157cd3f322a21e802fcd5abe79641826cd"
-dependencies = [
+ "macro-support 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
@@ -5726,35 +5353,8 @@ dependencies = [
  "dashmap",
  "httpdate",
  "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "percent-encoding",
- "reqwest",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "rest-discovery"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eee95d68c3d3f891c4f18b2f2f61a487030061320b55f5d28fb2eb1c46b2a637"
-dependencies = [
- "anyhow",
- "arc-swap",
- "async-trait",
- "bytes",
- "dashmap",
- "httpdate",
- "nabudget 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "nadisc 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nadisc",
+ "nanacos",
  "natelemetry 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "percent-encoding",
  "reqwest",
@@ -5773,8 +5373,8 @@ name = "rest-discovery-nacos"
 version = "2.0.4"
 dependencies = [
  "anyhow",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "rest-discovery 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nanacos",
+ "rest-discovery",
  "serde",
  "tokio",
  "tracing",
@@ -5787,8 +5387,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86532055e35b7be3bff5a8f4822810348b30d16a80c62d09d467138912d20902"
 dependencies = [
  "anyhow",
- "nanacos 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
- "rest-discovery 2.0.4 (registry+https://github.com/rust-lang/crates.io-index)",
+ "nanacos",
+ "rest-discovery",
  "serde",
  "tokio",
  "tracing",

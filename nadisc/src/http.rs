@@ -9,7 +9,7 @@ use std::{sync::Mutex, time::Duration};
 
 /// 具有请求超时、响应大小与 TLS 约束的后端 HTTP 传输。
 pub struct HttpTransport {
-    client: Mutex<Option<reqwest::Client>>,
+    client: Mutex<Option<(reqwest::Client, reqwest::Client)>>,
     max_bytes: usize,
 }
 /// 完成有限读取后的 HTTP 响应头与正文。
@@ -54,39 +54,44 @@ impl HttpTransport {
                 "invalid HTTP transport limits",
             ));
         }
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(timeout)
-            .connect_timeout(timeout)
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(Duration::from_secs(15));
-        if let Some(pem) = ca_pem {
-            let roots = reqwest::Certificate::from_pem_bundle(pem)
-                .map_err(|_| error(ErrorCode::InvalidConfig, "invalid CA certificate"))?;
-            if roots.is_empty() {
-                return Err(error(
-                    ErrorCode::InvalidConfig,
-                    "CA certificate bundle is empty",
-                ));
+        let build = |write: bool| {
+            let mut builder = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(timeout)
+                .connect_timeout(timeout)
+                .pool_max_idle_per_host(4)
+                .pool_idle_timeout(Duration::from_secs(15));
+            if write {
+                builder = builder.retry(reqwest::retry::never());
             }
-            // 显式 CA 定义本连接完整信任边界，不能另行接受环境或系统中的其他根。
-            builder = builder.tls_built_in_root_certs(false);
-            for root in roots {
-                builder = builder.add_root_certificate(root);
+            if let Some(pem) = ca_pem {
+                let roots = reqwest::Certificate::from_pem_bundle(pem)
+                    .map_err(|_| error(ErrorCode::InvalidConfig, "invalid CA certificate"))?;
+                if roots.is_empty() {
+                    return Err(error(
+                        ErrorCode::InvalidConfig,
+                        "CA certificate bundle is empty",
+                    ));
+                }
+                // 显式 CA 定义本连接完整信任边界。
+                builder = builder.tls_built_in_root_certs(false);
+                for root in roots {
+                    builder = builder.add_root_certificate(root);
+                }
             }
-        }
-        if let Some(pem) = identity_pem {
-            builder = builder.identity(
-                reqwest::Identity::from_pem(pem)
-                    .map_err(|_| error(ErrorCode::InvalidConfig, "invalid TLS client identity"))?,
-            );
-        }
-        let client = builder
-            .build()
-            .map_err(|_| error(ErrorCode::InvalidConfig, "cannot create HTTP transport"))?;
+            if let Some(pem) = identity_pem {
+                builder =
+                    builder.identity(reqwest::Identity::from_pem(pem).map_err(|_| {
+                        error(ErrorCode::InvalidConfig, "invalid TLS client identity")
+                    })?);
+            }
+            builder
+                .build()
+                .map_err(|_| error(ErrorCode::InvalidConfig, "cannot create HTTP transport"))
+        };
         Ok(Self {
-            client: Mutex::new(Some(client)),
+            client: Mutex::new(Some((build(false)?, build(true)?))),
             max_bytes,
         })
     }
@@ -106,6 +111,7 @@ impl HttpTransport {
         Ok(client
             .as_ref()
             .ok_or_else(|| error(ErrorCode::OwnerClosed, "HTTP transport is closed"))?
+            .0
             .request(method, url))
     }
 
@@ -176,7 +182,20 @@ impl HttpTransport {
         admission: Option<&dyn crate::managed::WriteAdmission>,
         evidence_status: Option<u16>,
     ) -> Result<(u16, HttpResponse)> {
-        let mut future = std::pin::pin!(request.send());
+        let (original, request) = request.build_split();
+        let request =
+            request.map_err(|_| error(ErrorCode::InvalidConfig, "invalid HTTP request"))?;
+        let client = if admission.is_some() {
+            self.client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|(_, write)| write.clone())
+                .ok_or_else(|| error(ErrorCode::OwnerClosed, "HTTP transport is closed"))?
+        } else {
+            original
+        };
+        let mut future = std::pin::pin!(client.execute(request));
         let mut submitted = false;
         let response = std::future::poll_fn(|cx| {
             use std::future::Future;

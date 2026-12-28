@@ -520,15 +520,15 @@ impl InitializerDescriptor {
 #[linkme::distributed_slice]
 pub static COLLECTED_INITIALIZERS: [InitializerDescriptor];
 
-/// 业务作用：判断静态 initializer 是否要求 Auto 模式保守选择 Service。
-///
-/// 参数说明: 无。
-///
-/// 返回：任一静态描述为 hosted 时返回 true；不调用条件工厂。
-pub(crate) fn has_hosted_static_initializer() -> bool {
-    COLLECTED_INITIALIZERS
-        .iter()
-        .any(InitializerDescriptor::is_hosted)
+/// Read the static initializer slice before mode selection or startup side effects.
+pub(crate) fn checked_initializers() -> ApplicationResult<&'static [InitializerDescriptor]> {
+    std::panic::catch_unwind(|| COLLECTED_INITIALIZERS.static_slice()).map_err(|payload| {
+        crate::shutdown::release_shutdown_panic_payload(payload);
+        crate::di::error(
+            ApplicationPhase::Bootstrap,
+            "unable to read initializer slice; check linked runtime versions",
+        )
+    })
 }
 
 /// UserHook 期间动态登记、尚未进入冻结计划的 initializer。
@@ -663,7 +663,7 @@ impl InitializerRegistry {
     pub(crate) fn register(
         &self,
         spec: InitializerSpec,
-        initializer: InitializerOwner,
+        initializer: &mut Option<InitializerOwner>,
     ) -> ApplicationResult<()> {
         if !self.open.load(Ordering::Acquire) {
             return Err(initialization_error(
@@ -683,9 +683,12 @@ impl InitializerRegistry {
                 "initializer count cannot exceed {MAX_INITIALIZERS}"
             )));
         }
+        entries
+            .try_reserve(1)
+            .map_err(|_| initialization_error("unable to reserve initializer entry"))?;
         entries.push(InitializerRegistration {
             spec,
-            initializer,
+            initializer: initializer.take().expect("pending initializer"),
         });
         Ok(())
     }
@@ -744,8 +747,9 @@ pub(crate) struct EnabledInitializer {
 pub(crate) fn freeze_plan(
     mode: ApplicationMode,
     runtime: Vec<InitializerRegistration>,
+    descriptors: &'static [InitializerDescriptor],
 ) -> ApplicationResult<FrozenInitializerPlan> {
-    let total = COLLECTED_INITIALIZERS.len().saturating_add(runtime.len());
+    let total = descriptors.len().saturating_add(runtime.len());
     if total > MAX_INITIALIZERS {
         return Err(initialization_error(format!(
             "initializer count {total} exceeds the limit {MAX_INITIALIZERS}"
@@ -754,7 +758,7 @@ pub(crate) fn freeze_plan(
 
     let mut names = HashMap::<Arc<str>, &'static str>::new();
     let mut entries = Vec::with_capacity(total);
-    for descriptor in COLLECTED_INITIALIZERS {
+    for descriptor in descriptors {
         let spec = descriptor.to_spec();
         validate_spec(&spec)?;
         if mode == ApplicationMode::Batch && spec.kind == InitializerKind::Hosted {

@@ -42,8 +42,6 @@ pub(crate) struct NacosDiscoveryComponent {
     /// 入站服务的就绪贡献句柄：Start 登记，全应用放行后注册实例成功才 observe Ready；
     /// 纯消费者(只出站)不注册,为 None。
     readiness: Option<ReadinessContributor>,
-    /// Ready 准备、等待 Runner 放行的注册及后续回查任务，只移交一次。
-    critical_task: Option<ApplicationFuture<'static>>,
 }
 
 impl NacosDiscoveryComponent {
@@ -56,7 +54,6 @@ impl NacosDiscoveryComponent {
         Self {
             session: None,
             readiness: None,
-            critical_task: None,
         }
     }
 }
@@ -196,9 +193,12 @@ impl ApplicationComponent for NacosDiscoveryComponent {
             let application = context.application().clone();
             let deadline = context.deadline();
             let contributor = self.readiness.take();
-            self.critical_task = Some(Box::pin(async move {
-                // 此主体与 listener 共用放行屏障；注册依旧受原启动截止时刻约束，不从此处重置预算。
-                tokio::time::timeout_at(deadline.into(), async {
+            if context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "nacos-discovery-registration",
+                    Box::pin(async move {
+                        // 此主体与 listener 共用放行屏障；注册依旧受原启动截止时刻约束，不从此处重置预算。
+                        tokio::time::timeout_at(deadline.into(), async {
                     #[cfg(feature = "grpc")]
                     if let Ok(observer) = application.grpc() {
                         loop {
@@ -240,38 +240,29 @@ impl ApplicationComponent for NacosDiscoveryComponent {
                         "instance registration exceeded its startup budget",
                     )
                 })??;
-                if let Some(contributor) = contributor {
-                    if !cancel.is_cancelled() {
-                        contributor.observe(
-                            DependencyState::Ready,
-                            reason::HEALTHY,
-                            Instant::now(),
-                        );
-                    }
-                    run_discovery_monitor(
-                        application,
-                        session,
-                        contributor,
-                        config.registration.readiness_critical,
-                        cancel,
-                    )
-                    .await;
-                }
-                Ok(())
-            }));
+                        if let Some(contributor) = contributor {
+                            if !cancel.is_cancelled() {
+                                contributor.observe(
+                                    DependencyState::Ready,
+                                    reason::HEALTHY,
+                                    Instant::now(),
+                                );
+                            }
+                            run_discovery_monitor(
+                                application,
+                                session,
+                                contributor,
+                                config.registration.readiness_critical,
+                                cancel,
+                            )
+                            .await;
+                        }
+                        Ok(())
+                    }),
+                )?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：将外部注册与健康回查交给统一放行和停机监督，避免 Ready 内部自行产生可发现实例。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：一次性注册/monitor 任务；纯消费者或已经移交时返回 None。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("nacos-discovery-registration", task))
     }
 }
 

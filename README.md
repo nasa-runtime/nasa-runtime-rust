@@ -203,6 +203,10 @@ Application 不提供跨数据库原子事务，也不会替业务推断租户�
 
 ## 受管资源装配与配置生效
 
+业务组件用 `#[nasa::compoment]` 声明，字段通过 `#[resource]` 引用容器已发布的连接或使用句柄。
+手动资源在 Service UserHook 用 `app.register` 或 `app.register_named` 提交，框架在 Prepare 后装配字段。
+[容器使用示例](napp/README.md#资源注入) · [资源类型与配置清单](napp-macro/src/resource.md)
+
 feature 决定编译期能力，组件声明决定连接与任务的生命周期，命名计划以 `enabled: true` 显式启用。
 Service 在 UserHook 登记计划，标准命名资源在 Prepare 装配，供 initializer 和 Ready 后的业务使用；
 Batch 在工作负载前完成装配。名称、来源和容量在启动时校验，显式错源不会回退到默认实例。

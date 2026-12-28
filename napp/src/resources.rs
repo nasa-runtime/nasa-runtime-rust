@@ -1,6 +1,6 @@
 use std::{
     any::{type_name, Any, TypeId},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     marker::PhantomData,
     ops::Deref,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -19,9 +19,9 @@ use crate::{
 };
 
 /// 由析构隔离守卫持有的擦除类型资源值。
-type ErasedResource = ResourceCleanup<Box<dyn Any + Send + Sync>>;
+pub(crate) type ErasedResource = ResourceCleanup<Box<dyn Any + Send + Sync>>;
 /// 在资源独占锁与当前清理期限下创建受管清理 future 的类型化适配函数。
-type ErasedShutdown =
+pub(crate) type ErasedShutdown =
     for<'a> fn(&'a mut ErasedResource, &'a ShutdownContext) -> ApplicationFuture<'a>;
 
 /// 需要异步释放的业务资源。同步回调与 `Drop` 必须有限时间返回；需要等待的清理由可让出执行权的 future 完成。
@@ -58,15 +58,17 @@ pub(crate) enum ResourceOwner {
     Initializer(Arc<str>),
     /// 由业务直接登记，在业务资源清理步骤统一撤销。
     Business,
+    /// Resources atomically published by the startup dependency graph.
+    Di,
 }
 
 /// 由 Rust TypeId 和可选 qualifier 组成的唯一资源 key。
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct ResourceKey {
+pub(crate) struct ResourceKey {
     /// Rust 具体类型身份，不把所有者或清理方式计入键。
-    type_id: TypeId,
+    pub(crate) type_id: TypeId,
     /// 规范化的可选名称，None 表示该类型的无名实例。
-    qualifier: Option<Arc<str>>,
+    pub(crate) qualifier: Option<Arc<str>>,
 }
 
 impl ResourceKey {
@@ -101,7 +103,7 @@ struct ResourceEntry {
 }
 
 /// 隔离资源值与清理 future 的析构，覆盖显式释放、外层取消和最后一个借用归还。
-struct ResourceCleanup<T> {
+pub(crate) struct ResourceCleanup<T> {
     /// 待释放的一次性所有权，释放前取走以避免展开后重复析构。
     value: Option<T>,
     /// 析构告警使用的固定类型身份。
@@ -154,6 +156,72 @@ impl<T> Drop for ResourceCleanup<T> {
     fn drop(&mut self) {
         if self.release() {
             crate::report::report_shutdown(&resource_panic_error(self.type_name, self.operation));
+        }
+    }
+}
+
+/// Holds a resource until its directory entry has been accepted.
+pub(crate) struct PendingResource {
+    type_id: TypeId,
+    entry: Option<ResourceEntry>,
+}
+
+impl PendingResource {
+    pub(crate) fn new<T: Send + Sync + 'static>(
+        value: T,
+        owner: ResourceOwner,
+        shutdown: Option<ErasedShutdown>,
+    ) -> Self {
+        let type_name = type_name::<T>();
+        Self {
+            type_id: TypeId::of::<T>(),
+            entry: Some(ResourceEntry {
+                type_name,
+                value: Arc::new(AsyncRwLock::new(ResourceCleanup::new(
+                    Box::new(value),
+                    type_name,
+                    "releasing its value",
+                ))),
+                registration_order: 0,
+                owner,
+                shutdown,
+            }),
+        }
+    }
+}
+
+pub(crate) fn prepare_resource_name(
+    name: Option<impl AsRef<str>>,
+    read: bool,
+) -> ApplicationResult<Option<Arc<str>>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let mut name = crate::future::StartupCleanup::new(
+        name,
+        ComponentId::Resources,
+        ApplicationPhase::UserHook,
+        "releasing a resource qualifier",
+    );
+    let result = if read {
+        catch_unwind(AssertUnwindSafe(|| {
+            normalize_qualifier(name.value().as_ref())
+        }))
+        .unwrap_or_else(|payload| {
+            crate::shutdown::release_shutdown_panic_payload(payload);
+            Err(resource_error("resource qualifier conversion panicked"))
+        })
+        .map(Some)
+    } else {
+        Ok(None)
+    };
+    match (result, name.release()) {
+        (Ok(_), Some(error)) if read => Err(error),
+        (result, release) => {
+            if let Some(error) = release {
+                crate::report::report_shutdown(&error);
+            }
+            result
         }
     }
 }
@@ -235,6 +303,16 @@ impl Default for ResourceRegistry {
     }
 }
 
+struct ShutdownEntries(VecDeque<ResourceEntry>);
+
+impl Drop for ShutdownEntries {
+    fn drop(&mut self) {
+        while let Some(entry) = self.0.pop_front() {
+            drop(entry);
+        }
+    }
+}
+
 impl ResourceRegistry {
     /// 业务作用：创建处于 Open 阶段的空资源注册表。
     ///
@@ -288,12 +366,8 @@ impl ResourceRegistry {
     where
         T: Send + Sync + 'static,
     {
-        self.register_inner(
-            Some(normalize_qualifier(qualifier.as_ref())?),
-            value,
-            ResourceOwner::Business,
-            None,
-        )
+        let mut pending = PendingResource::new(value, ResourceOwner::Business, None);
+        self.commit_resource(&mut pending, prepare_resource_name(Some(qualifier), true)?)
     }
 
     /// 业务作用：登记一个无 qualifier 的受管业务资源。
@@ -333,12 +407,9 @@ impl ResourceRegistry {
     where
         T: ManagedResource,
     {
-        self.register_inner(
-            Some(normalize_qualifier(qualifier.as_ref())?),
-            value,
-            ResourceOwner::Business,
-            Some(shutdown_managed::<T>),
-        )
+        let mut pending =
+            PendingResource::new(value, ResourceOwner::Business, Some(shutdown_managed::<T>));
+        self.commit_resource(&mut pending, prepare_resource_name(Some(qualifier), true)?)
     }
 
     /// 业务作用：按类型借用无名资源，并在借用期间阻止容器取得该值的独占清理权。
@@ -634,7 +705,7 @@ impl ResourceRegistry {
     /// - `shutdown`：受管资源的类型擦除清理函数，普通资源为 `None`。
     ///
     /// 返回：成功时发布携带析构隔离守卫的资源；阶段关闭或 key 重复时不插入，传入值按普通析构释放。
-    /// 失败路径尚未建立资源值的析构隔离守卫，不调用异步清理，也不把传入值交还调用方。
+    /// 拒绝的值在目录锁外析构，异步清理只适用于已经登记的资源。
     fn register_inner<T>(
         &self,
         qualifier: Option<Arc<str>>,
@@ -645,6 +716,15 @@ impl ResourceRegistry {
     where
         T: Send + Sync + 'static,
     {
+        let mut pending = PendingResource::new(value, owner, shutdown);
+        self.commit_resource(&mut pending, qualifier)
+    }
+
+    pub(crate) fn commit_resource(
+        &self,
+        pending: &mut PendingResource,
+        qualifier: Option<Arc<str>>,
+    ) -> ApplicationResult<()> {
         let mut state = write_unpoisoned(&self.state);
         if state.phase != ResourcePhase::Open {
             return Err(resource_error(format!(
@@ -652,31 +732,32 @@ impl ResourceRegistry {
                 state.phase
             )));
         }
-
-        let key = ResourceKey::of::<T>(qualifier);
+        let key = ResourceKey {
+            type_id: pending.type_id,
+            qualifier,
+        };
         if state.entries.contains_key(&key) {
+            let name = pending
+                .entry
+                .as_ref()
+                .expect("pending registration")
+                .type_name;
             return Err(resource_error(format!(
-                "resource `{}` is already registered",
-                type_name::<T>()
+                "resource `{name}` is already registered"
             )));
         }
-
-        let registration_order = state.next_order;
-        state.next_order = state.next_order.saturating_add(1);
-        state.entries.insert(
-            key,
-            ResourceEntry {
-                type_name: type_name::<T>(),
-                value: Arc::new(AsyncRwLock::new(ResourceCleanup::new(
-                    Box::new(value),
-                    type_name::<T>(),
-                    "releasing its value",
-                ))),
-                registration_order,
-                owner,
-                shutdown,
-            },
-        );
+        state
+            .entries
+            .try_reserve(1)
+            .map_err(|_| resource_error("unable to reserve a resource entry"))?;
+        let order = state.next_order;
+        let next = order
+            .checked_add(1)
+            .ok_or_else(|| resource_error("resource registration order exhausted"))?;
+        let mut entry = pending.entry.take().expect("pending registration");
+        entry.registration_order = order;
+        state.entries.insert(key, entry);
+        state.next_order = next;
         Ok(())
     }
 
@@ -789,19 +870,32 @@ impl ResourceRegistry {
     /// - `context`：所有条目共享的绝对清理预算。
     ///
     /// 返回：按逆序收集锁等待、显式清理失败、单项超时与展开式 panic；单项异常不截断同批次后续清理。
+    pub(crate) fn shutdown_di(
+        &self,
+        context: &ShutdownContext,
+    ) -> impl std::future::Future<Output = Vec<ApplicationError>> + '_ {
+        let entries = self.take_matching(ResourceOwner::Di);
+        Self::shutdown_entries(entries, context.clone())
+    }
+
     async fn shutdown_matching(
         &self,
         owner: ResourceOwner,
         context: &ShutdownContext,
     ) -> Vec<ApplicationError> {
-        let entries = self.take_matching(owner);
+        Self::shutdown_entries(self.take_matching(owner), context.clone()).await
+    }
 
-        let entry_count = entries.len();
+    async fn shutdown_entries(
+        entries: Vec<ResourceEntry>,
+        context: ShutdownContext,
+    ) -> Vec<ApplicationError> {
+        let mut entries = ShutdownEntries(entries.into());
         let mut failures = Vec::new();
-        for (index, entry) in entries.into_iter().enumerate() {
+        while let Some(entry) = entries.0.pop_front() {
             // 每个资源都是公开扩展点；锁等待与显式清理必须共用提前截止的子上下文，
             // 公平份额同时为同批次后续条目与后续 active step 保留实际执行机会。
-            let remaining_entries = entry_count.saturating_sub(index).max(1);
+            let remaining_entries = entries.0.len() + 1;
             let fair_share =
                 context.remaining() / u32::try_from(remaining_entries).unwrap_or(u32::MAX);
             let entry_context = context.child_context(fair_share);
@@ -946,7 +1040,7 @@ impl<T: ?Sized> Deref for ResourceRef<'_, T> {
 /// - `context`：当前全局清理上下文。
 ///
 /// 返回：资源仍存在且类型匹配时返回其清理 future；否则返回稳定的内部类型错误。
-fn shutdown_managed<'a, T>(
+pub(crate) fn shutdown_managed<'a, T>(
     erased: &'a mut ErasedResource,
     context: &'a ShutdownContext,
 ) -> ApplicationFuture<'a>
@@ -975,7 +1069,7 @@ where
 ///
 /// 返回：去除首尾 Unicode 空白后非空的共享名称；全空白输入返回资源错误。
 /// 不限制长度或字符集，不校验凭据内容；登记与查询使用同一规范化结果匹配。
-fn normalize_qualifier(value: &str) -> ApplicationResult<Arc<str>> {
+pub(crate) fn normalize_qualifier(value: &str) -> ApplicationResult<Arc<str>> {
     let value = value.trim();
     if value.is_empty() {
         return Err(resource_error("resource qualifier cannot be empty"));
@@ -1019,3 +1113,6 @@ fn write_unpoisoned<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+mod di;
+pub(crate) use di::{DiBatch, DiExternal, DiIdentity, DiSnapshot, DiValue};

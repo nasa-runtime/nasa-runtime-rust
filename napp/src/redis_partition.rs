@@ -1,27 +1,65 @@
 //! Redis 来源独立的分区计划、启动屏障与聚合排干责任。
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use crate::future::StartupCleanup;
 use crate::readiness::{reason, DependencyState, ReadinessContributor, ReadinessPolicy};
 use crate::{
-    ApplicationError, ApplicationFuture, ApplicationPhase, ApplicationResult, ComponentId,
-    PrepareContext, ShutdownAction, ShutdownContext,
+    ApplicationError, ApplicationFuture, ApplicationPhase, ApplicationResult, ApplicationState,
+    ComponentId, PrepareContext, ShutdownAction, ShutdownContext, WeakApplication,
 };
 use nadis::partition::{
     PartitionShutdownReport, PartitionSnapshot, PreparedPartition, RunningPartition,
 };
 
-type Register = Box<dyn FnOnce(&mut PreparedPartition) -> Result<(), nadis::NasaRedisError> + Send>;
+pub(crate) type Register =
+    Box<dyn FnOnce(&mut PreparedPartition) -> Result<(), nadis::NasaRedisError> + Send>;
 
 struct Plan {
-    register: Register,
+    register: StartupCleanup<Register>,
     critical: bool,
+}
+
+/// Publishes to a named Redis partition source prepared by this application.
+#[derive(Clone)]
+pub struct ManagedRedisPartitionPublisher {
+    application: WeakApplication,
+    runtime: Weak<RunningPartition>,
+}
+
+impl ManagedRedisPartitionPublisher {
+    pub async fn publish<T: serde::Serialize>(
+        &self,
+        topic: &str,
+        event: &str,
+        key: &str,
+        data: &T,
+    ) -> Result<String, nadis::NasaRedisError> {
+        let unavailable = || {
+            nadis::NasaRedisError::NotExecuted("Redis partition publisher is unavailable".into())
+        };
+        let state = self
+            .application
+            .upgrade()
+            .ok_or_else(unavailable)?
+            .state_cell();
+        let admit = || state.load() == ApplicationState::Ready;
+        if !admit() {
+            return Err(unavailable());
+        }
+        self.runtime
+            .upgrade()
+            .ok_or_else(unavailable)?
+            .__publish_admitted(topic, event, key, data, &admit)
+            .await
+    }
 }
 
 struct Source {
     runtime: Arc<RunningPartition>,
+    cleanup: Weak<crate::runner::PartitionCleanupSlot>,
     health: ReadinessContributor,
     critical: bool,
 }
@@ -60,24 +98,22 @@ impl RedisPartitionState {
     /// 参数说明：
     /// - `source`：`source` 为 Redis qualifier。
     /// - `critical`：`critical` 控制运行健康失败。
-    /// - `register`：`register` 冻结路由。
+    /// - `pending`：调用方保留的处理器装配闭包，只有成功入队时转移释放责任。
     ///
     /// 返回：首次合法登记成功；封口、重复或容量不足时拒绝。
-    pub(crate) fn configure<F>(
+    pub(crate) fn configure(
         &self,
         source: &str,
         critical: bool,
-        register: F,
-    ) -> ApplicationResult<()>
-    where
-        F: FnOnce(&mut PreparedPartition) -> Result<(), nadis::NasaRedisError> + Send + 'static,
-    {
+        pending: &mut Option<StartupCleanup<Register>>,
+    ) -> ApplicationResult<()> {
         let source = if source == "default" {
             "primary"
         } else {
             source
         };
         let mut plans = self.plans.lock().expect("redis partition plans");
+        // 无法进入 Prepare 的计划不接管闭包，调用方解锁后负责释放捕获值。
         if plans.0
             || plans.1.len() >= 64
             || source.is_empty()
@@ -93,11 +129,34 @@ impl RedisPartitionState {
         plans.1.insert(
             source.to_owned(),
             Plan {
-                register: Box::new(register),
+                register: pending.take().expect("pending Redis partition plan"),
                 critical,
             },
         );
         Ok(())
+    }
+
+    /// 业务作用：封口分区计划并转交闭包所有权，防止退出或 Prepare 与晚到登记交错。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：尚未移交的计划；再次调用返回空表，运行态仍由来源目录管理。
+    fn take_plans(&self) -> BTreeMap<String, Plan> {
+        let mut state = self.plans.lock().expect("redis partition plans");
+        state.0 = true;
+        std::mem::take(&mut state.1)
+    }
+
+    /// 业务作用：退出时释放尚未交给 Prepare 的分区计划，避免其捕获值保留应用或依赖。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：锁外逐项释放产生的次要错误；这里不停止已经启动的消费域。
+    pub(crate) fn release_pending_plans(&self) -> Vec<ApplicationError> {
+        self.take_plans()
+            .into_values()
+            .filter_map(|mut plan| plan.register.release())
+            .collect()
     }
 
     /// 业务作用：准备已声明来源的独立消费运行态，全部保持消费屏障关闭。
@@ -111,11 +170,7 @@ impl RedisPartitionState {
         context: &mut PrepareContext<'_>,
     ) -> ApplicationResult<()> {
         let app = context.application().clone();
-        let mut plans = {
-            let mut state = self.plans.lock().expect("redis partition plans");
-            state.0 = true;
-            std::mem::take(&mut state.1)
-        };
+        let mut plans = self.take_plans();
         let configs = crate::redis::read_redis_configs(&app)?;
         let enabled = configs
             .into_iter()
@@ -133,7 +188,7 @@ impl RedisPartitionState {
         // 在首次可取消的领域启动之前登记唯一聚合 owner，部分成功也有相同收口路径。
         context.activate(Box::new(PartitionShutdown(self.clone())));
         for (source, _) in enabled {
-            let plan = plans.remove(&source).ok_or_else(|| {
+            let mut plan = plans.remove(&source).ok_or_else(|| {
                 error(
                     ApplicationPhase::Prepare,
                     "enabled Redis partition source requires a handler plan",
@@ -155,20 +210,34 @@ impl RedisPartitionState {
             let mut prepared = PreparedPartition::prepare(client, lock)
                 .await
                 .map_err(domain_error)?;
-            (plan.register)(&mut prepared).map_err(domain_error)?;
-            let runtime = Arc::new(prepared.start_suspended().await.map_err(domain_error)?);
+            // 外部准备成功后才执行本项，提前退出时未运行的处理器均由守卫隔离释放。
+            plan.register.take()(&mut prepared).map_err(domain_error)?;
+            let slot = Arc::new(crate::runner::PartitionCleanupSlot::default());
+            let cleanup = Arc::downgrade(&slot);
+            let runtime = Arc::new(
+                prepared
+                    .__start_suspended_with_host_guard(slot)
+                    .await
+                    .map_err(domain_error)?,
+            );
             health.observe(DependencyState::Ready, reason::HEALTHY, Instant::now());
+            let publisher = ManagedRedisPartitionPublisher {
+                application: app.downgrade(),
+                runtime: Arc::downgrade(&runtime),
+            };
             self.sources
                 .lock()
                 .expect("redis partition sources")
                 .insert(
-                    source,
+                    source.clone(),
                     Source {
                         runtime,
+                        cleanup,
                         health,
                         critical: plan.critical,
                     },
                 );
+            context.register_resource(Some(&source), publisher)?;
         }
         if !plans.is_empty() {
             return Err(error(
@@ -320,13 +389,13 @@ impl RedisPartitionState {
     /// 参数说明：无。
     ///
     /// 返回：具有在途工作或尚未停止执行域的来源，不把停止请求当成完成。
-    pub(crate) fn unfinished(&self) -> Vec<Arc<RunningPartition>> {
+    pub(crate) fn unfinished(&self) -> Vec<Weak<crate::runner::PartitionCleanupSlot>> {
         self.sources
             .lock()
             .expect("redis partition sources")
             .values()
             .filter(|source| !source.runtime.shutdown_report().converged)
-            .map(|source| source.runtime.clone())
+            .map(|source| source.cleanup.clone())
             .collect()
     }
 

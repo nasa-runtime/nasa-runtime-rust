@@ -118,6 +118,8 @@ discovery:
 
 `listener_ref` 选择 `web`、`grpc` 或 `Application::configure_discovery_endpoint` 登记的端点；只有一个 listener 时可省略。`eligibility_ref` 默认使用对应 listener 的本地资格。独立资格探针 `/discovery/eligible/{registration}` 返回真实 200/503，与业务 JSON 状态包装分离；只在 `eligibility_probe: true` 时开放，须限定网络访问。
 
+`startup_required: true` 要求必需注册的本地资格和远端健康证据共同有效。多个必需项可以使用同一个 `Eligibility::from_check` 信号的克隆；内置 Web、gRPC 和 Saga 恢复入口由宿主联合确认。必需项使用独立布尔闭包，或将独立闭包与必需内置资格混用，都会在冻结时得到 `InvalidConfig`，此时尚未执行远端注册。为保持各端点的独立撤权能力，请把原闭包改为各自的 `Eligibility::channel()`，并由端点生命周期任务以新鲜本地证据续期、撤销或释放控制端。连续续期沿用同一代次，达到远端截止点仍须新回查；到期或撤销后重开需要本代的远端健康证据。`startup_required: false` 的注册不参与联合启动确认。
+
 只有明确选择 `grpc` 或唯一 listener 为 `grpc` 的注册计划才自动生成 `nasa.grpc.*` 协议元数据。自定义端点保留自身协议边界，不继承同进程另一 listener 的 TLS 声明；使用受管 gRPC 客户端访问无协议元数据的自定义端点时，显式设置 `DiscoveryProtocol`。
 
 旧 `rest_discovery` 与 `nacos-discovery` 宏入口仍保留原合同。新旧根节点同时出现即拒绝，即使其中一个 disabled；迁移时删除旧根。新根 disabled 时不能同时携带连接、注册、默认引用或资格探针配置。零连接只允许外部 URL，内部查询立即拒绝。

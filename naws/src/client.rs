@@ -436,6 +436,17 @@ impl Client {
             .insert(event.into(), Arc::new(f));
     }
 
+    /// 业务作用：让永久关闭的受管客户端交还事件登记，保留客户端观测与已在执行的回调。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：事件表原有的回调所有权，调用方在锁外释放；已取得独立引用的派发可继续。
+    #[doc(hidden)]
+    pub fn __take_event_callbacks(&self) -> Vec<EventCallback> {
+        let callbacks = std::mem::take(&mut *self.inner.handlers.lock().unwrap());
+        callbacks.into_values().collect()
+    }
+
     /// 业务作用：注册断开连接回调；用于连接关闭后通知调用方清理状态。
     ///
     /// 参数说明：

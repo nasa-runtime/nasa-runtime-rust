@@ -5,15 +5,15 @@ pub(crate) use super::group::GroupHandle;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::oneshot;
 
 use crate::consumer::erased::ErasedConsumer;
 use crate::consumer::registry::RegisteredPassthrough;
 use crate::error::{NafkaError, Result};
 use crate::health::{GroupHealth, GroupState};
+use crate::thread_exit::ThreadExit;
 use crate::types::Tp;
 
 /// 命令仍在队列中，允许调用端超时取消。
@@ -264,10 +264,8 @@ pub(crate) struct OwnerHandle {
     stopped: AtomicBool,
     /// 停止意图与实际退出分离，仍执行的业务或交付不能被提前释放。
     stop_requested: Arc<AtomicBool>,
-    /// owner 退出通知。
-    stopped_notify: Notify,
     /// 只允许取走一次的线程 join handle。
-    join: Mutex<Option<JoinHandle<()>>>,
+    join: Arc<ThreadExit>,
     /// librdkafka 后台线程 broker 级错误单槽:consumer context 覆盖写,`health()` 读侧合并。
     global_error: Arc<Mutex<Option<String>>>,
 }
@@ -323,8 +321,7 @@ impl OwnerHandle {
             stopped: AtomicBool::new(false),
             records: Arc::clone(&runtime.records),
             stop_requested: Arc::clone(&runtime.stop_requested),
-            stopped_notify: Notify::new(),
-            join: Mutex::new(None),
+            join: Arc::new(ThreadExit::default()),
             global_error: Arc::clone(&global_error),
         });
         let weak_handle = Arc::downgrade(&handle);
@@ -366,7 +363,6 @@ impl OwnerHandle {
                 runtime.records.clear(None);
                 if let Some(handle) = weak_handle.upgrade() {
                     handle.stopped.store(true, Ordering::Release);
-                    handle.stopped_notify.notify_waiters();
                 }
             })
             .map_err(|error| {
@@ -375,10 +371,7 @@ impl OwnerHandle {
                     handle.group
                 ))
             })?;
-        *handle
-            .join
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(join);
+        handle.join.attach(join);
         Ok((handle, startup_result))
     }
 
@@ -476,16 +469,10 @@ impl OwnerHandle {
     /// 返回：纯数值快照；线程未结束即使 stopped 已发布也继续报告活动资源。
     pub(crate) fn close_report(&self) -> crate::CloseConsumers {
         let health = self.health();
-        let running = !self.stopped.load(Ordering::Acquire)
-            || self
-                .join
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .is_some_and(|thread| !thread.is_finished());
+        let running = !self.exited();
         crate::CloseConsumers {
             active_owners: usize::from(running),
-            active_handlers: if self.stopped.load(Ordering::Acquire) {
+            active_handlers: if !running || self.stopped.load(Ordering::Acquire) {
                 0
             } else {
                 health.active_handlers
@@ -495,6 +482,28 @@ impl OwnerHandle {
             released_unverified_records: self.records.released_unverified(),
             returned_for_redelivery: 0,
         }
+    }
+
+    pub(crate) fn exited(&self) -> bool {
+        match self.join.result() {
+            Some(true) => true,
+            Some(false) => self.stopped.load(Ordering::Acquire),
+            None => false,
+        }
+    }
+
+    pub(crate) fn join_blocking(&self) {
+        self.join.join_blocking();
+        if self.join.result() == Some(false) {
+            self.finish_failed_exit();
+        }
+    }
+
+    fn finish_failed_exit(&self) {
+        // 一旦记录停止，组表和候选表都可以封存本槽的计数。先清理尚未确认的输入。
+        self.records.begin_closing();
+        self.records.clear(None);
+        self.stopped.store(true, Ordering::Release);
     }
 
     /// 业务作用：在调用方给定的等待预算内提交一条 fenced 命令。
@@ -627,42 +636,21 @@ impl OwnerHandle {
                 }
             }
         }
-        while !self.stopped.load(Ordering::Acquire) {
-            // notified() 必须先于 double-check 创建：它在**构造那一刻**就快照了 notify_waiters
-            // 调用计数，首次 poll 时比对计数即可发现"通知发生在构造之后"。因此 owner 线程恰好在
-            // double-check 与 .await 之间退出并 notify_waiters 时通知不会丢失，已退出的 owner
-            // 不会被误报成 ShutdownTimeout。调整这两行的顺序会引入真实竞态。
-            let notified = self.stopped_notify.notified();
-            if self.stopped.load(Ordering::Acquire) {
-                break;
+        // 线程可能在写入 stopped 前展开，退出证明不能依赖业务停止标志。
+        match self.join.wait(deadline).await {
+            Some(true) => Ok(()),
+            Some(false) => {
+                self.finish_failed_exit();
+                Err(NafkaError::GroupFatal {
+                    group: self.group.to_string(),
+                    message: "consumer owner thread panicked".to_owned(),
+                })
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
-                return Err(NafkaError::ShutdownTimeout {
-                    groups: vec![self.group.to_string()],
-                    producer_lanes: Vec::new(),
-                });
-            }
+            None => Err(NafkaError::ShutdownTimeout {
+                groups: vec![self.group.to_string()],
+                producer_lanes: Vec::new(),
+            }),
         }
-        let join = self
-            .join
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(join) = join {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero()
-                || tokio::time::timeout(remaining, tokio::task::spawn_blocking(move || join.join()))
-                    .await
-                    .is_err()
-            {
-                return Err(NafkaError::ShutdownTimeout {
-                    groups: vec![self.group.to_string()],
-                    producer_lanes: Vec::new(),
-                });
-            }
-        }
-        Ok(())
     }
 
     /// 业务作用：取得排队命令的执行权，并为已受理 Stop 发布实际责任的停止意图。

@@ -159,7 +159,7 @@ pub(crate) struct KafkaClientCapability {
     /// 动态就绪聚合项；更新顺序为先写快照、后发布该原子结论。
     contributor: crate::readiness::ReadinessContributor,
     /// 供管理面读取的最近一次脱敏快照。
-    readiness: std::sync::RwLock<KafkaReadinessSnapshot>,
+    readiness: std::sync::RwLock<(bool, KafkaReadinessSnapshot)>,
     /// Start 注入 proxy、UserHook 安装真实 sink 的内部时序桥。
     metrics: Arc<crate::kafka::KafkaMetricsBridge>,
     #[cfg(feature = "ws-kafka")]
@@ -193,11 +193,14 @@ impl KafkaClientCapability {
         _ws_consumer_owner: bool,
     ) -> Self {
         Self {
-            readiness: std::sync::RwLock::new(KafkaReadinessSnapshot {
-                client_name: client_name.to_string(),
-                ready: false,
-                groups: Vec::new(),
-            }),
+            readiness: std::sync::RwLock::new((
+                false,
+                KafkaReadinessSnapshot {
+                    client_name: client_name.to_string(),
+                    ready: false,
+                    groups: Vec::new(),
+                },
+            )),
             client_name,
             proxy,
             access_scope,
@@ -229,16 +232,30 @@ impl KafkaClientCapability {
     /// 两个对象不是一次原子更新，独立读取快照和聚合就绪时可能跨越两次发布。
     pub(crate) fn publish_readiness(&self, ready: bool, mut groups: Vec<nafka::GroupHealth>) {
         groups.sort_by(|left, right| left.group.cmp(&right.group));
-        *self
+        let mut snapshot = self
             .readiness
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = KafkaReadinessSnapshot {
-            client_name: self.client_name.to_string(),
-            ready,
-            groups,
-        };
-        // 先保存对应的健康证据，再改变对外就绪贡献，避免先开放就绪却只留下上一轮快照。
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if snapshot.0 {
+            return;
+        }
+        snapshot.1.ready = ready;
+        snapshot.1.groups = groups;
         self.contributor.set_ready(ready);
+    }
+
+    pub(crate) fn revoke_readiness(&self) {
+        let mut snapshot = self
+            .readiness
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.0 = true;
+        snapshot.1.ready = false;
+        self.contributor.set_ready(false);
+    }
+
+    pub(crate) fn request_consumer_stop(&self) {
+        self.proxy.request_consumer_stop();
     }
 
     /// 业务作用：返回最近一次完整发布的脱敏就绪快照。
@@ -251,6 +268,7 @@ impl KafkaClientCapability {
         self.readiness
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
             .clone()
     }
 
@@ -258,11 +276,14 @@ impl KafkaClientCapability {
     ///
     /// 参数说明：
     ///
-    /// - `sink`：业务提供的无阻塞共享指标出口。
+    /// - `pending`：等待指标桥接纳的无阻塞业务出口。
     ///
     /// 返回：首次安装且 bridge 尚未封口时返回 true；重复安装或 Ready 已封口返回 false。
-    pub(crate) fn install_metrics(&self, sink: Arc<dyn nafka::MetricsSink>) -> bool {
-        self.metrics.install(sink)
+    pub(crate) fn install_metrics(
+        &self,
+        pending: &mut crate::future::StartupCleanup<Arc<dyn nafka::MetricsSink>>,
+    ) -> bool {
+        self.metrics.install(pending)
     }
 
     /// 业务作用：在 Ready 取走全部 UserHook 定制后封口指标安装入口。

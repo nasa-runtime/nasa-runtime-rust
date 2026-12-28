@@ -150,6 +150,7 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let mut prefix: Option<String> = None;
     let mut data_type = "hash".to_string();
     let mut bucket_count: u32 = 0;
+    let mut resource = None;
     let mut struct_attributes = std::collections::HashSet::new();
     for attr in &input.attrs {
         if !attr.path().is_ident("rs") {
@@ -170,10 +171,40 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
                 data_type = meta.value()?.parse::<LitStr>()?.value();
             } else if meta.path.is_ident("bucket_count") {
                 bucket_count = meta.value()?.parse::<LitInt>()?.base10_parse()?;
+            } else if meta.path.is_ident("resource") {
+                let mut redis_ref = None;
+                let mut name = None;
+                meta.parse_nested_meta(|argument| {
+                    let target = if argument.path.is_ident("redis_ref") {
+                        &mut redis_ref
+                    } else if argument.path.is_ident("name") {
+                        &mut name
+                    } else {
+                        return Err(argument.error("resource 仅接受 redis_ref 和 name"));
+                    };
+                    if target.is_some() {
+                        return Err(argument.error("重复的 resource 参数"));
+                    }
+                    let literal: LitStr = argument.value()?.parse()?;
+                    let value = literal.value();
+                    let normalized = value.trim();
+                    if normalized.is_empty() || normalized.chars().any(char::is_control) {
+                        return Err(syn::Error::new_spanned(
+                            literal,
+                            "resource 名称不能为空或含控制字符",
+                        ));
+                    }
+                    *target = Some(LitStr::new(normalized, literal.span()));
+                    Ok(())
+                })?;
+                resource = Some((
+                    redis_ref.ok_or_else(|| meta.error("resource 需要 redis_ref"))?,
+                    name,
+                ));
             } else {
-                return Err(
-                    meta.error("未知的 rs 结构体属性(可用:index/prefix/data_type/bucket_count)")
-                );
+                return Err(meta.error(
+                    "未知的 rs 结构体属性(可用:index/prefix/data_type/bucket_count/resource)",
+                ));
             }
             Ok(())
         })?;
@@ -482,7 +513,50 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
         })
         .collect();
 
+    let registration = if let Some((redis_ref, name)) = resource {
+        let runtime = nasa_macro_support::runtime_root("application", "napp")
+            .map_err(|message| syn::Error::new_spanned(input, message))?;
+        let output_name = name.map_or_else(|| quote!(None), |name| quote!(Some(#name)));
+        let executor = match data_type.as_str() {
+            "hash" | "json" => quote!(#root::SearchActuator<#struct_name>),
+            _ => quote!(#root::JsonArrayOps<#struct_name>),
+        };
+        quote! {
+            const _: () = {
+                fn build(args: #runtime::DiInputs<'_>) -> #runtime::ApplicationFuture<'_, #runtime::DiOutput> {
+                    Box::pin(async move {
+                        let client = args.required::<::std::sync::Arc<#root::RedisClient>>("redis").await?;
+                        let executor = <#executor>::bind(client).await.map_err(|_| {
+                            #runtime::ApplicationError::new(
+                                #runtime::ComponentId::Redis,
+                                #runtime::ApplicationPhase::Initialization,
+                                concat!("Redis DI executor binding failed for ", stringify!(#struct_name)),
+                            )
+                        })?;
+                        Ok(#runtime::DiOutput::new(::std::sync::Arc::new(executor)))
+                    })
+                }
+
+                #[#runtime::__private::linkme::distributed_slice(#runtime::COLLECTED_COMPONENTS)]
+                #[linkme(crate = #runtime::__private::linkme)]
+                static DESCRIPTOR: #runtime::DiDescriptor = #runtime::DiDescriptor::__new(
+                    concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION"), "::", module_path!(), "::", stringify!(#struct_name)),
+                    concat!(file!(), ":", line!(), ":", column!()),
+                    #runtime::DiKeySpec::of::<::std::sync::Arc<#executor>>(#output_name),
+                    &[#runtime::DiField::required::<::std::sync::Arc<#root::RedisClient>>("redis", Some(#redis_ref))
+                        .__from_component(#runtime::ComponentId::Redis)],
+                    None,
+                    build,
+                );
+            };
+        }
+    } else {
+        quote!()
+    };
+
     Ok(quote! {
+        #registration
+
         impl #root::RedisDocument for #struct_name {
             /// 业务作用：提供此文档类型的静态键布局与索引字段定义，供执行器绑定和路由使用。
             ///

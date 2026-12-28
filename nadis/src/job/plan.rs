@@ -57,6 +57,38 @@ impl RedisJobPlan {
         Ok(sources.into_keys().collect())
     }
 
+    /// 业务作用：取消尚未准备的计划，向生命周期管理器逐项移交处理器的释放权。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：计划拥有的处理器，不访问 Redis、不运行任务。
+    #[doc(hidden)]
+    pub fn __into_handlers(self) -> impl Iterator<Item = Arc<dyn JobHandler>> {
+        self.registrations.into_iter().map(|entry| entry.handler)
+    }
+
+    /// 业务作用：在受管组件接管计划时为原处理器安装生命周期边界，保持定义和路由原样。
+    ///
+    /// 参数说明：
+    /// - `wrap`：为每个处理器移交所有权的包装函数。
+    ///
+    /// 返回：包含原有定义及对应处理器的计划，不访问 Redis 或执行处理器。
+    #[doc(hidden)]
+    pub fn __map_handlers(
+        mut self,
+        mut wrap: impl FnMut(Arc<dyn JobHandler>) -> Arc<dyn JobHandler>,
+    ) -> Self {
+        self.registrations = self
+            .registrations
+            .into_iter()
+            .map(|entry| Registration {
+                definition: entry.definition,
+                handler: wrap(entry.handler),
+            })
+            .collect();
+        self
+    }
+
     /// 业务作用：登记定义与异步 Handler，在本地拒绝同一 source 的任务重名及 Fanout Worker 歧义。
     ///
     /// 参数说明：

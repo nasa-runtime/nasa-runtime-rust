@@ -342,7 +342,6 @@ impl LegacyMetricsSource for SqlMetricsSource {
 /// 在受管 DB 前初始化、在业务入口前激活通知的 SQL 观测节点。
 pub(crate) struct SqlObservabilityComponent {
     runtime: Option<Arc<SqlObservabilityRuntime>>,
-    task: Option<ApplicationFuture<'static>>,
 }
 
 impl SqlObservabilityComponent {
@@ -354,7 +353,6 @@ impl SqlObservabilityComponent {
     pub(crate) fn new() -> Self {
         Self {
             runtime: None,
-            task: None,
         }
     }
 }
@@ -620,32 +618,26 @@ impl ApplicationComponent for SqlObservabilityComponent {
                     completed: Some(completed),
                 }));
                 let application = context.application().clone();
-                self.task = Some(Box::pin(async move {
-                    // 组件 Ready 先于全应用 Ready；后续组件失败时不能把 UserHook 候选提前发往外部。
-                    if wait_application_ready(&application, &stop, &force).await {
-                        tokio::select! {
-                            biased;
-                            _ = force.cancelled() => {},
-                            _ = dispatcher.run(stop) => {},
-                        }
-                    }
-                    let _ = done.send(());
-                    Ok(())
-                }));
+                if context.stages_critical_tasks() {
+                    context.stage_critical_task(
+                        "sql-notification-dispatcher",
+                        Box::pin(async move {
+                            // 组件 Ready 先于全应用 Ready；后续组件失败时不能把 UserHook 候选提前发往外部。
+                            if wait_application_ready(&application, &stop, &force).await {
+                                tokio::select! {
+                                    biased;
+                                    _ = force.cancelled() => {},
+                                    _ = dispatcher.run(stop) => {},
+                                }
+                            }
+                            let _ = done.send(());
+                            Ok(())
+                        }),
+                    )?;
+                }
             }
             Ok(())
         })
-    }
-
-    /// 业务作用：让 Runner 持有唯一后台任务，禁止通知脱离 Application 生命周期。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：只移交一次通知任务；未启用通知时为 None。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.task
-            .take()
-            .map(|task| ("sql-notification-dispatcher", task))
     }
 }
 

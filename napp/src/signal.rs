@@ -92,6 +92,24 @@ impl SignalBroker {
         }
     }
 
+    pub(crate) fn try_next(&mut self) -> Option<SignalEvent> {
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        match self.receiver.as_mut()?.try_recv() {
+            Ok(signal) => Some(SignalEvent::Received(signal)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(SignalEvent::BrokerClosed),
+        }
+    }
+
+    /// Lets other tasks run and gives the I/O driver a chance to forward process signals.
+    pub(crate) async fn drive_pending(&self) {
+        if self.receiver.is_some() {
+            tokio::time::sleep(std::time::Duration::ZERO).await;
+        }
+        tokio::task::yield_now().await;
+    }
+
     /// 业务作用：在最终状态和退出码已经确定后停止信号控制面。
     ///
     /// 该步骤必须位于异步退出路径最后，尽量缩短信号 handler 已注册但无人消费的同步尾窗。

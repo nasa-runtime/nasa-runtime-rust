@@ -557,28 +557,39 @@ impl ConnectionConfig {
     ///
     /// 返回：静态、DNS 或已配置 provider 服务表包含该精确别名时为 true。
     pub fn has_service(&self, service: &str) -> bool {
+        self.service_aliases().any(|alias| alias == service)
+    }
+
+    /// Returns the local aliases of the selected provider without exposing its configuration.
+    pub fn service_aliases(&self) -> Box<dyn Iterator<Item = &str> + '_> {
         match self.provider.as_str() {
-            "static" => self
-                .static_config
-                .as_ref()
-                .is_some_and(|config| config.services.contains_key(service)),
-            "dns" => self
-                .dns
-                .as_ref()
-                .is_some_and(|config| config.services.contains_key(service)),
+            "static" => Box::new(
+                self.static_config
+                    .iter()
+                    .flat_map(|config| config.services.keys())
+                    .map(String::as_str),
+            ),
+            "dns" => Box::new(
+                self.dns
+                    .iter()
+                    .flat_map(|config| config.services.keys())
+                    .map(String::as_str),
+            ),
             "nacos" | "consul" | "kubernetes" => {
-                let value = match self.provider.as_str() {
+                let provider = match self.provider.as_str() {
                     "nacos" => &self.nacos,
                     "consul" => &self.consul,
                     _ => &self.kubernetes,
                 };
-                value
-                    .as_ref()
-                    .and_then(|value| value.get("services"))
-                    .and_then(serde_json::Value::as_object)
-                    .is_some_and(|services| services.contains_key(service))
+                Box::new(
+                    provider
+                        .iter()
+                        .filter_map(|value| value.get("services")?.as_object())
+                        .flat_map(|services| services.keys())
+                        .map(String::as_str),
+                )
             }
-            _ => false,
+            _ => Box::new(std::iter::empty()),
         }
     }
 

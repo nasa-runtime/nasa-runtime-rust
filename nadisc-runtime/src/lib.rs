@@ -20,8 +20,11 @@ pub use owner::{
     CloseReport, CloseTicket, ConnectionSpec, DiscoveryOwner, OwnerBuilder, OwnerPhase,
     QuiesceTicket,
 };
+#[doc(hidden)]
+pub use registration::StartupEligibility;
 pub use registration::{
-    Eligibility, EligibilityController, RegistrationSpec, RegistrationState, RegistrationStatus,
+    Eligibility, EligibilityController, ManualEligibility, RegistrationSpec, RegistrationState,
+    RegistrationStatus,
 };
 
 use nadisc::managed::{DiscoveryError, ErrorCode, ManagedProvider, Result};
@@ -51,24 +54,28 @@ pub(crate) struct Core {
     pub watches: Semaphore,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
     pub registration_tasks: Mutex<Vec<JoinHandle<()>>>,
-    pub withdrawal_task: Mutex<Option<JoinHandle<()>>>,
-    pub close_task: Mutex<Option<JoinHandle<()>>>,
     pub bridges: Arc<Semaphore>,
     pub transports: Arc<Semaphore>,
     pub stop: CancellationToken,
     pub registrations_stop: CancellationToken,
     pub changes: watch::Sender<u64>,
-    pub close: watch::Sender<Option<CloseReport>>,
-    pub withdrawn: watch::Sender<Option<Vec<RegistrationStatus>>>,
+    pub close: owner::StageResult<CloseReport>,
+    pub withdrawn: owner::StageResult<Vec<RegistrationStatus>>,
 }
 
 pub(crate) struct Gate {
+    pub registrations_revoked: bool,
     pub phase: OwnerPhase,
     pub registrations: BTreeMap<String, Arc<registration::Record>>,
     pub frozen: bool,
     pub close_started: bool,
     pub failed: bool,
     pub shutdown_deadline: Option<Instant>,
+    pub close_deadline: Option<Instant>,
+    pub withdrawal_task: Option<tokio::task::AbortHandle>,
+    pub close_task: Option<tokio::task::AbortHandle>,
+    pub pending_providers: std::collections::BTreeSet<String>,
+    pub provider_errors: BTreeMap<String, DiscoveryError>,
 }
 
 pub(crate) struct Connection {
@@ -127,11 +134,11 @@ pub(crate) fn changed(core: &Core) {
 /// 业务作用：限制单次操作的排队与执行总时间，并响应最终关闭。
 ///
 /// 参数说明：
-/// - `core`：提供并发额度
-/// - `deadline`：是总截止点
-/// - `operation`：是一次后端操作。
+/// - `core`：提供后端操作的并发额度和停机信号。
+/// - `deadline`：排队前计算的绝对截止点。
+/// - `operation`：要执行的后端操作。
 ///
-/// 返回：额度等待和网络操作共享期限；关闭或超时返回稳定错误。
+/// 返回：额度等待和后端操作共享期限；关闭或超时返回稳定错误，逾期结果不作为本轮证据。
 pub(crate) async fn operation<T>(
     core: &Core,
     deadline: Instant,
@@ -143,16 +150,47 @@ pub(crate) async fn operation<T>(
     tokio::select! {
         biased;
         _ = core.stop.cancelled() => Err(closed()),
-        result = tokio::time::timeout_at(deadline, async {
-            let _permit = core.operations.acquire().await.map_err(|_| closed())?;
-            tokio::pin!(operation);
-            // 排队和后端挂起都可能跨过期限，不能让恰好 Ready 的迟到操作绕过超时裁决。
-            futures_util::future::poll_fn(|context| {
-                if Instant::now() >= deadline { std::task::Poll::Ready(Err(timeout())) }
-                else { operation.as_mut().poll(context) }
-            }).await
-        }) => result.unwrap_or_else(|_| Err(timeout())),
+        result = async {
+            let _permit = tokio::time::timeout_at(deadline, core.operations.acquire())
+                .await
+                .map_err(|_| timeout())?
+                .map_err(|_| closed())?;
+            // 取得额度后继续使用排队前的截止点，防止迟到的额度打开额外请求窗口。
+            bounded_operation(deadline, operation).await
+        } => result,
     }
+}
+
+/// 业务作用：按同一绝对期限约束 provider 调用和结果采信，供运行期和关闭路径共用。
+///
+/// 参数说明：
+/// - `deadline`：本次远端操作可使用的绝对截止时间。
+/// - `future`：在预算内轮询的 provider 操作。
+///
+/// 返回：期限内完成时返回原结果；轮询前或返回时已超期则返回超时。
+async fn bounded_operation<T>(
+    deadline: Instant,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(future);
+    tokio::time::timeout_at(
+        deadline,
+        std::future::poll_fn(|cx| {
+            // 到期时禁止启动或继续派发请求，即使 future 可以立即完成。
+            if Instant::now() >= deadline {
+                return std::task::Poll::Ready(Err(timeout()));
+            }
+            let result = future.as_mut().poll(cx);
+            // 同步轮询可能越过期限，不能用迟到结果更新健康证据或确认清理完成。
+            if Instant::now() >= deadline {
+                std::task::Poll::Ready(Err(timeout()))
+            } else {
+                result
+            }
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| Err(timeout()))
 }
 
 /// 业务作用：在监督边界捕获后台任务异常并同步撤销所有发现资格。
@@ -207,7 +245,9 @@ fn spawn_task(
             // 监督失效后不能继续根据最后成功值发布路由。
             let mut gate = lock(&shared.gate);
             gate.failed = true;
-            gate.phase = OwnerPhase::Quiescing;
+            if gate.phase != OwnerPhase::Closed {
+                gate.phase = OwnerPhase::Quiescing;
+            }
             shared.stop.cancel();
             shared.registrations_stop.cancel();
             drop(gate);

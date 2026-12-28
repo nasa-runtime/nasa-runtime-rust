@@ -45,6 +45,7 @@ async executor, database or message broker.
 | --- | --- | --- |
 | Run a complete HTTP service | [Quickstart](docs/quickstart.en.md) | [快速开始](docs/quickstart.md#最小可运行服务) |
 | Understand ownership and consistency | [Architecture](docs/architecture.en.md) | [架构说明](docs/architecture.md) |
+| Inject application resources | [Resource injection](nasa/README.en.md#resource-injection) | [资源注入与手动登记](napp/README.md#资源注入) |
 | Integrate or upgrade an application | [Integration and upgrades](docs/migration.en.md) | [接入与升级](docs/migration.md) |
 | Contribute to a component | [Contributing](CONTRIBUTING.en.md) | [贡献指南](CONTRIBUTING.md) |
 

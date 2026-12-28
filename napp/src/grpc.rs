@@ -1281,6 +1281,23 @@ enum GrpcRegistryState {
     Taken,
 }
 
+/// 业务作用：在进入登记门前接管 generated service，以隔离拒绝和回滚时的业务析构。
+///
+/// 参数说明：
+/// - `service`：尚未挂载到 Router 的 generated server。
+///
+/// 返回：可由 registry 验证后线性取走的服务守卫。
+pub(crate) fn pending_service(
+    service: Box<dyn nagrpc::ManagedGrpcService>,
+) -> crate::future::StartupCleanup<Option<Box<dyn nagrpc::ManagedGrpcService>>> {
+    crate::future::StartupCleanup::new(
+        Some(service),
+        ComponentId::Grpc,
+        ApplicationPhase::UserHook,
+        "releasing an unmounted gRPC service",
+    )
+}
+
 impl GrpcRuntimeState {
     /// 业务作用：创建 service 登记入口开放、listener 尚未发布的状态。
     ///
@@ -1296,28 +1313,30 @@ impl GrpcRuntimeState {
         }
     }
 
-    /// 业务作用：在 UserHook 把 generated server 登记到 Application 唯一 gRPC registry。
+    /// 业务作用：在 UserHook 验证并接管 generated service，拒绝项保留给持有登记门的调用方。
     ///
     /// 参数说明：
-    /// - `service`: 统一 codegen 生成且尚未加入任何 Router 的 server。
+    /// - `pending`：尚未加入任何 Router 的待登记服务；调用方负责在登记门外释放拒绝项。
     ///
-    /// 返回：入口开放且 service 合同唯一、合法时成功；晚到或冲突登记返回 UserHook 错误。
-    pub(crate) fn register<S>(&self, service: S) -> ApplicationResult<()>
-    where
-        S: nagrpc::ManagedGrpcService,
-    {
+    /// 返回：入口开放且服务合同唯一、合法时取得服务；晚到或冲突时保留待登记服务。
+    pub(crate) fn register(
+        &self,
+        pending: &mut Option<Box<dyn nagrpc::ManagedGrpcService>>,
+    ) -> ApplicationResult<()> {
         let mut state = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
-            GrpcRegistryState::Open(registry) => registry.register(service).map_err(|error| {
-                grpc_error_src(
-                    ApplicationPhase::UserHook,
-                    "gRPC service does not satisfy the managed registry contract",
-                    error,
-                )
-            }),
+            GrpcRegistryState::Open(registry) => registry
+                .__register_pending_service(pending)
+                .map_err(|error| {
+                    grpc_error_src(
+                        ApplicationPhase::UserHook,
+                        "gRPC service does not satisfy the managed registry contract",
+                        error,
+                    )
+                }),
             GrpcRegistryState::Taken => Err(grpc_error(
                 ApplicationPhase::Prepare,
                 "gRPC service registration is closed",
@@ -1325,36 +1344,43 @@ impl GrpcRuntimeState {
         }
     }
 
-    /// 业务作用：接收组合计划已经类型擦除的 generated service，使 Saga 等组件复用同一 registry。
+    /// 业务作用：让 Saga 在 Start 自动登记已擦除的 generated service，与业务服务共用同一登记合同。
     ///
     /// 参数说明：
-    /// - `service`: 仍由 UserHook 独占、尚未加入 Router 的 boxed managed service。
+    /// - `service`：还未加入 Router 的 Saga 服务；调用方不持有公共登记门。
     ///
-    /// 返回：登记窗口开放且 service 身份唯一时成功；晚到、重复或 descriptor 不合法时返回阶段错误。
+    /// 返回：合同合法且登记成功时移交服务；拒绝时在 registry 锁外隔离释放。
     #[cfg(any(feature = "saga-grpc", feature = "saga-grpc-pgsql"))]
     pub(crate) fn register_boxed(
         &self,
         service: Box<dyn nagrpc::ManagedGrpcService>,
     ) -> ApplicationResult<()> {
-        let mut state = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &mut *state {
-            GrpcRegistryState::Open(registry) => {
-                registry.register_boxed(service).map_err(|error| {
-                    grpc_error_src(
-                        ApplicationPhase::UserHook,
-                        "gRPC service does not satisfy the managed registry contract",
-                        error,
-                    )
-                })
-            }
-            GrpcRegistryState::Taken => Err(grpc_error(
-                ApplicationPhase::Prepare,
-                "gRPC service registration is closed",
-            )),
-        }
+        let mut pending = pending_service(service);
+        self.register(pending.value_mut())
+    }
+
+    /// 业务作用：启动中止时关闭并收回尚未移交给 Prepare 的服务登记。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：逐项释放的次要错误；已移交的 registry 继续由接管者负责。
+    pub(crate) fn release_pending(&self) -> Vec<ApplicationError> {
+        let previous = std::mem::replace(
+            &mut *self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            GrpcRegistryState::Taken,
+        );
+        let GrpcRegistryState::Open(registry) = previous else {
+            return Vec::new();
+        };
+        // registry 锁与公共登记门均已退出，业务析构可重入并观察到入口已关闭。
+        registry
+            .__into_services()
+            .into_iter()
+            .filter_map(|service| pending_service(service).release())
+            .collect()
     }
 
     /// 业务作用：在 Prepare 永久关闭 service 登记入口并取得唯一 registry。
@@ -1504,8 +1530,6 @@ pub(crate) struct GrpcComponent {
     contributor: Option<ReadinessContributor>,
     /// TLS 开启时登记的证书 readiness 贡献句柄。
     tls_contributor: Option<ReadinessContributor>,
-    /// 等待 Runner 统一放行的激活与持续监督任务，仅移交一次。
-    critical_task: Option<ApplicationFuture<'static>>,
 }
 
 impl GrpcComponent {
@@ -1526,7 +1550,6 @@ impl GrpcComponent {
             authority: None,
             contributor: None,
             tls_contributor: None,
-            critical_task: None,
         }
     }
 }
@@ -1739,7 +1762,7 @@ impl ApplicationComponent for GrpcComponent {
             let application = context.application().clone();
             let monitor_contributor = contributor.clone();
             let monitor_tls = tls_runtime.clone();
-            self.critical_task = Some(Box::pin(async move {
+            let staged_task = Box::pin(async move {
                 // 此主体只在 Application Ready 与统一执行许可发布后 poll；monitor 不再绕过其监督对象的准入门禁。
                 activation.activate().await.map_err(|error| {
                     grpc_error_src(
@@ -1749,7 +1772,7 @@ impl ApplicationComponent for GrpcComponent {
                     )
                 })?;
                 run_health_monitor(application, observer, monitor_contributor, monitor_tls).await
-            }));
+            });
             // 地址和观察面成功发布后才压入 shutdown owner；此后任一失败都先停止 gRPC 准入，
             // 再按反向顺序释放 handler 依赖的数据库、消息 transport 与业务资源。
             context.activate(Box::new(GrpcShutdown {
@@ -1757,19 +1780,11 @@ impl ApplicationComponent for GrpcComponent {
                 contributor,
                 tls_contributor: tls_runtime.map(|runtime| runtime.contributor),
             }));
+            if context.stages_critical_tasks() {
+                context.stage_critical_task("grpc-listener-monitor", staged_task)?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：把 listener 激活权与状态 monitor 一起移交 Runner，放行前不 accept，运行失败统一停机。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：Ready 已建立 listener 时返回一次性关键任务，否则返回 `None`。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("grpc-listener-monitor", task))
     }
 }
 

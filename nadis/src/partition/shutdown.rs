@@ -41,7 +41,13 @@ pub(super) struct ShutdownOperation {
     done: AtomicBool,
     forced: AtomicBool,
     changed: Notify,
-    dependency: Mutex<(bool, Option<Box<dyn Send>>)>,
+    dependency: Mutex<Dependencies>,
+}
+
+struct Dependencies {
+    public_registered: bool,
+    public: Option<Box<dyn Send>>,
+    host: Option<Box<dyn Send>>,
 }
 
 /// 保留排干任务的启动责任，区分尚未进入收口与已经可能产生副作用的退出。
@@ -81,6 +87,7 @@ impl ShutdownOperation {
         core: Arc<RedisPartitionRuntime>,
         publisher: Arc<PublisherCoordinator>,
         groups: Vec<Arc<GroupRuntime>>,
+        host: Option<Box<dyn Send>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             core,
@@ -91,7 +98,11 @@ impl ShutdownOperation {
             done: AtomicBool::new(false),
             forced: AtomicBool::new(false),
             changed: Notify::new(),
-            dependency: Mutex::new((false, None)),
+            dependency: Mutex::new(Dependencies {
+                public_registered: false,
+                public: None,
+                host,
+            }),
         })
     }
 
@@ -128,13 +139,24 @@ impl ShutdownOperation {
             owner.done.store(true, Ordering::Release);
             // 只有完整排干之后才释放宿主依赖；超时等待者退出不会让数据库或 Redis 提前关闭。
             if owner.report().converged {
-                let dependency = owner
-                    .dependency
-                    .lock()
-                    .expect("shutdown dependency")
-                    .1
-                    .take();
-                drop(dependency);
+                let (public, host) = {
+                    let mut dependency = owner.dependency.lock().expect("shutdown dependency");
+                    (dependency.public.take(), dependency.host.take())
+                };
+                for guard in [public, host].into_iter().flatten() {
+                    if let Err(payload) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(guard)))
+                    {
+                        tracing::error!(
+                            "Redis partition shutdown dependency panicked during release"
+                        );
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                        {
+                            std::mem::forget(payload);
+                        }
+                    }
+                }
             }
             owner.changed.notify_waiters();
         });
@@ -153,15 +175,15 @@ impl ShutdownOperation {
     ) -> std::result::Result<(), T> {
         let mut dependency = self.dependency.lock().expect("shutdown dependency");
         // 只允许一位宿主登记依赖，重复调用不能替换仍受排干责任保护的原守卫。
-        if dependency.0 {
+        if dependency.public_registered {
             return Err(guard);
         }
-        dependency.0 = true;
+        dependency.public_registered = true;
         if self.report().converged {
             drop(dependency);
             drop(guard);
         } else {
-            dependency.1 = Some(Box::new(guard));
+            dependency.public = Some(Box::new(guard));
         }
         Ok(())
     }

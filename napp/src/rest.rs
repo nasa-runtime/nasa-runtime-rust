@@ -1,8 +1,8 @@
 //! 不依赖注册中心的命名出站客户端装配。
 
 use crate::{
-    Application, ApplicationError, ApplicationFuture, ApplicationPhase, ApplicationResult,
-    ComponentId, PrepareContext, ShutdownAction, ShutdownContext,
+    di::DiRestMethod, Application, ApplicationError, ApplicationFuture, ApplicationPhase,
+    ApplicationResult, ComponentId, PrepareContext, ShutdownAction, ShutdownContext,
 };
 use rest_discovery::{RemoteRuntime, RestDiscovery, RestDiscoveryClient, RestDiscoveryOptions};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -28,6 +28,73 @@ struct Plan {
 struct Endpoint {
     host: String,
     port: u16,
+}
+
+/// 业务作用：在构造命名 REST 客户端前核对方法引用，避免服务调用绑定到错误来源。
+///
+/// 参数说明：
+/// - `tree`：本轮启动的配置快照。
+/// - `name`：`rest_ref` 选中的计划名。
+/// - `methods`：宏生成的有效方法及其服务选择。
+///
+/// 返回：计划通过预检时返回其后端类型；拒绝时说明配置原因或失败方法与后端。
+pub(crate) fn validate_di_client(
+    tree: &serde_json::Value,
+    name: &str,
+    methods: &[DiRestMethod],
+) -> Result<String, String> {
+    let value = tree
+        .get("rest_clients")
+        .and_then(|plans| plans.get(name))
+        .ok_or("rest_ref does not name a configured REST client")?;
+    let plan: Plan =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid REST client plan")?;
+    if !plan.enabled {
+        return Err("rest_ref is disabled".into());
+    }
+    let provider = plan.provider.as_deref().unwrap_or("external");
+    // 在创建客户端前拒绝选不出服务的引用，避免继续装配后才暴露绑定错误。
+    for method in methods {
+        let reason = if method.qualifier.is_some() {
+            "rest_ref does not support a connection qualifier".into()
+        } else {
+            match (provider, method.service) {
+                ("external", Some(_)) => "external REST client cannot resolve services".into(),
+                ("static" | "dns", Some(service)) if !plan.services.contains_key(service) => {
+                    format!(
+                        "REST client has no configured service alias '{}'",
+                        diagnostic_name(service),
+                    )
+                }
+                _ => continue,
+            }
+        };
+        return Err(format!(
+            "method {} (provider '{}'): {reason}",
+            method.name,
+            diagnostic_name(provider),
+        ));
+    }
+    Ok(plan.provider.unwrap_or_else(|| "external".into()))
+}
+
+/// 业务作用：限制 REST 预检可展示的逻辑标识，避免把误填的 URL、凭据赋值或长文本带入错误。
+///
+/// 参数说明：
+/// - `name`：待展示的计划名、连接名、后端类型或服务别名。
+///
+/// 返回：有界的逻辑标识原文；超出展示范围时使用固定占位文本，实际绑定仍按原值匹配。
+pub(crate) fn diagnostic_name(name: &str) -> &str {
+    if !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        name
+    } else {
+        "<invalid logical name>"
+    }
 }
 
 struct RestOwner(Arc<RemoteRuntime>);
@@ -185,7 +252,15 @@ pub(crate) async fn prepare(context: &mut PrepareContext<'_>) -> ApplicationResu
                         .ok_or_else(|| error("custom discovery requires provider_ref"))?;
                     Some(
                         app.named_resource::<Arc<dyn nadisc::DiscoveryClient>>(qualifier)
-                            .await?
+                            .await
+                            .map_err(|source| {
+                                ApplicationError::with_source(
+                                    ComponentId::Application,
+                                    ApplicationPhase::Prepare,
+                                    "custom REST discovery provider is unavailable",
+                                    source,
+                                )
+                            })?
                             .clone(),
                     )
                 }

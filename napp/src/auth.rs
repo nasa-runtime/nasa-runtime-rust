@@ -328,8 +328,6 @@ pub(crate) struct AuthComponent {
     config: Option<AuthConfig>,
     /// 远程来源在 Start 封口前登记、Ready 首次观测并交给刷新任务的就绪贡献句柄。
     jwks_contributor: Option<ReadinessContributor>,
-    /// 远程来源在 Ready 创建并交由 Runner 监督的刷新任务；静态来源为 None。
-    critical_task: Option<ApplicationFuture<'static>>,
 }
 
 impl AuthComponent {
@@ -342,7 +340,6 @@ impl AuthComponent {
         Self {
             config: None,
             jwks_contributor: None,
-            critical_task: None,
         }
     }
 }
@@ -501,16 +498,21 @@ impl ApplicationComponent for AuthComponent {
                 })?;
                 contributor.observe(DependencyState::Ready, reason::HEALTHY, Instant::now());
 
-                self.critical_task = Some(Box::pin(run_jwks_refresh(JwksRefreshContext {
-                    application,
-                    registry,
-                    contributor,
-                    uri,
-                    interval: Duration::from_secs(config.jwks_refresh_secs),
-                    timeout_ms: config.jwks_timeout_ms,
-                    max_bytes: config.jwks_max_bytes,
-                    max_keys: config.jwks_max_keys,
-                })));
+                if context.stages_critical_tasks() {
+                    context.stage_critical_task(
+                        "auth-jwks-refresh",
+                        Box::pin(run_jwks_refresh(JwksRefreshContext {
+                            application,
+                            registry,
+                            contributor,
+                            uri,
+                            interval: Duration::from_secs(config.jwks_refresh_secs),
+                            timeout_ms: config.jwks_timeout_ms,
+                            max_bytes: config.jwks_max_bytes,
+                            max_keys: config.jwks_max_keys,
+                        })),
+                    )?;
+                }
                 tracing::info!(
                     "auth component published JWT authenticator from {source} ({key_count} JWK(s), refresh every {}s)",
                     config.jwks_refresh_secs,
@@ -535,17 +537,6 @@ impl ApplicationComponent for AuthComponent {
             }
             Ok(())
         })
-    }
-
-    /// 业务作用：取出远程 JWKS 刷新任务,交由 Runner 按关键任务监督。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：远程来源 Ready 已完成时首次移交带固定名称的刷新任务；静态模式、尚未准备或已移交时为 None，不在此执行任务。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("auth-jwks-refresh", task))
     }
 }
 

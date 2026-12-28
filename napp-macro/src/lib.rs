@@ -1,4 +1,4 @@
-//! 应用入口与业务 initializer 属性宏。
+//! 应用入口、启动期业务组件与 initializer 属性宏。
 //! discovery 声明公共多注册中心生命周期；连接 qualifier 由运行期目录及 REST Mapping 解释。
 //!
 //! `#[application]` 在业务二进制内生成静态组件描述、路由收集工厂和同步进程入口；
@@ -23,6 +23,24 @@ use syn::{
     parse_macro_input, punctuated::Punctuated, Expr, FnArg, GenericArgument, ItemFn, ItemImpl, Lit,
     LitStr, Meta, Path, PathArguments, ReturnType, Token, Type,
 };
+
+mod compoment;
+
+/// 业务作用：将业务结构体登记为启动期依赖图中的组件，并解析其字段资源。
+///
+/// 参数说明：
+/// - `args`：可选的输出名称、异步构造工厂和启动启用条件。
+/// - `item`：声明字段依赖的非泛型具名结构体。
+///
+/// 返回：组件及其资源构造描述；声明无效时给出编译诊断，资源由宿主在启动时解析。
+#[doc = include_str!("resource.md")]
+#[proc_macro_attribute]
+pub fn compoment(args: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as syn::ItemStruct);
+    compoment::expand(args.into(), item)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// 业务作用：把业务异步 `main` 转换为统一生命周期进程入口。
 ///

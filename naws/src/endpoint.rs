@@ -207,6 +207,24 @@ impl EndpointBuilder {
     }
 }
 
+/// 业务作用：隔离未发布扩展的析构，不让它替换服务拒绝原因或中断其它扩展清理。
+///
+/// 参数说明：
+/// - `extension`：已经离开构造器或登记表的独立扩展。
+///
+/// 返回：正常释放时无副作用；析构展开时记录固定告警，不公开业务异常内容。
+pub(crate) fn release_unpublished_extension<T>(extension: T) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(extension)))
+    {
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+        {
+            std::mem::forget(payload);
+        }
+        tracing::error!("WebSocket extension panicked while releasing an unpublished server");
+    }
+}
+
 /// endpoint path / socket.io namespace 的最大字节数:CONNECT ok =
 /// `40<ns>,{"sid":"<id>"}` 必须装进 `MIN_MAX_FRAME`(512)——256 之外给固定开销 +
 /// sessionId(`s{seq}-{32hex}` ≤ ~60B)预留充足空间。注册期与 CONNECT 期都按此校验,
@@ -272,6 +290,24 @@ impl EndpointRegistry {
     /// 返回：无端点、代际计数从零开始且尚未安装变更回调的注册表；不会自动监听或接入连接。
     pub fn new() -> Arc<EndpointRegistry> {
         Arc::new(EndpointRegistry::default())
+    }
+
+    /// 业务作用：释放未发布端点目录中的回调，单个回调析构失败时仍释放其它端点。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：逐项释放本目录独占的回调，外部仍持有的端点快照继续有效。
+    pub(crate) fn release_unpublished(self) {
+        // 消费目录后不再持有分片锁，回调析构可自由访问外部资源。
+        for (_, slot) in self.endpoints {
+            if let Some(endpoint) = Arc::into_inner(slot.endpoint) {
+                release_unpublished_extension(endpoint.on_connect);
+                release_unpublished_extension(endpoint.on_disconnect);
+                for handler in endpoint.events.into_values() {
+                    release_unpublished_extension(handler);
+                }
+            }
+        }
     }
 
     /// 业务作用：为注册或替换分配本注册表内的代际，区分同一路径的不同端点定义。

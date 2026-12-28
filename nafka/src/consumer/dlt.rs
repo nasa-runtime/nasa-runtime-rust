@@ -292,22 +292,41 @@ impl DltDispatcher {
     ///
     /// 返回：任务与信封全部归还才成功；超时保留责任并报告当前占用。
     pub(crate) async fn await_idle(&self, deadline: std::time::Instant) -> Result<()> {
-        loop {
-            let active_tasks = self.workers.load(std::sync::atomic::Ordering::Acquire);
-            let (retained_records, retained_bytes) = self.queue_usage();
-            if active_tasks == 0 && retained_records == 0 {
-                return Ok(());
-            }
+        while let Some(pending) = self.pending_shutdown() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                return Err(NafkaError::DltShutdownTimeout {
-                    active_tasks,
-                    retained_records,
-                    retained_bytes,
-                });
+                return Err(pending);
             }
             tokio::time::sleep(remaining.min(std::time::Duration::from_millis(10))).await;
         }
+        Ok(())
+    }
+
+    /// 业务作用：由原生收割线程等待旧分配留下的死信责任，供静态占位归还使用。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：在任务与记录、字节额度全部归还后结束；调用方须已确认消费线程退出。
+    pub(crate) fn wait_idle_blocking(&self) {
+        while self.pending_shutdown().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// 业务作用：为显式停机和析构收割提供同一项 DLT 结算判据。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：任务、记录和字节均归零时返回空值，否则返回当前尚未结算的占用。
+    fn pending_shutdown(&self) -> Option<NafkaError> {
+        let (active_tasks, retained_records, retained_bytes) = self.close_usage();
+        (active_tasks != 0 || retained_records != 0 || retained_bytes != 0).then_some(
+            NafkaError::DltShutdownTimeout {
+                active_tasks,
+                retained_records,
+                retained_bytes,
+            },
+        )
     }
 
     /// 业务作用：返回源 DLT pipeline 已准入的记录数与完整信封字节。

@@ -1,12 +1,20 @@
 //! 具名多注册中心的应用装配。监听器放行、本地资格与远端注册确认分别管理。
 
-use crate::readiness::{reason, DependencyState, ReadinessContributor, ReadinessPolicy};
 #[cfg(any(feature = "web", feature = "grpc"))]
+use crate::readiness::DependencyState;
+use crate::readiness::{ReadinessContributor, ReadinessPolicy};
 use crate::Application;
 use crate::{
     ApplicationComponent, ApplicationError, ApplicationFuture, ApplicationPhase, ApplicationResult,
     ApplicationState, ComponentId, ReadyContext, ShutdownAction, ShutdownContext, StartContext,
 };
+#[cfg(any(
+    feature = "web",
+    feature = "grpc",
+    feature = "saga",
+    feature = "saga-pgsql"
+))]
+use nadisc_runtime::StartupEligibility;
 use nadisc_runtime::{
     assembly::{DiscoveryConfig, ListenerEndpoint},
     DiscoveryHandle, DiscoveryOwner, Eligibility, OwnerPhase, RegistrationState,
@@ -19,11 +27,32 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[cfg(any(
+    feature = "web",
+    feature = "grpc",
+    feature = "saga",
+    feature = "saga-pgsql"
+))]
+const WEB_STARTUP: u8 = 1;
+#[cfg(any(
+    feature = "web",
+    feature = "grpc",
+    feature = "saga",
+    feature = "saga-pgsql"
+))]
+const GRPC_STARTUP: u8 = 2;
+#[cfg(any(feature = "saga", feature = "saga-pgsql"))]
+const SAGA_RECOVERY_STARTUP: u8 = 4;
+
 /// 应用多注册中心的只读能力。目录不延长 owner 生命周期，也不授予关闭权限。
 #[derive(Clone)]
 pub struct DiscoveryDirectory {
     /// 发现 owner 的弱引用；目录本身不延长其生命周期。
     owner: Weak<DiscoveryOwner>,
+    #[cfg(feature = "grpc-discovery")]
+    grpc_aliases: Arc<BTreeMap<String, std::collections::BTreeSet<String>>>,
+    #[cfg(feature = "grpc-discovery")]
+    grpc_default: Option<Arc<str>>,
     /// 各具名连接共用的 REST 客户端；空名称仅表示纯外部 URL 默认入口。
     #[cfg(feature = "rest")]
     rest: Arc<Mutex<BTreeMap<String, Arc<rest_discovery::RestDiscoveryClient>>>>,
@@ -78,6 +107,41 @@ impl DiscoveryDirectory {
         options: nagrpc::discovery::DiscoveryClientOptions,
     ) -> ApplicationResult<nagrpc::discovery::DiscoveryGrpcService> {
         nagrpc::discovery::DiscoveryGrpcService::new(self.client(qualifier)?, service, options)
+            .map_err(|_| {
+                error(
+                    ApplicationPhase::Running,
+                    "invalid gRPC discovery client configuration",
+                )
+            })
+    }
+
+    /// 业务作用：按本轮冻结的连接与服务别名构造可共享的出站 gRPC 传输工厂。
+    ///
+    /// 参数说明：
+    /// - `qualifier`：指定连接逻辑名，省略时采用本轮默认连接。
+    /// - `service`：所选连接声明的本地服务别名。
+    /// - `options`：工厂共享的传输容量和 TLS 配置。
+    ///
+    /// 返回：绑定本轮连接且可跨调用共享的工厂；连接、别名或配置无效，或 owner 已关闭时返回错误。
+    #[cfg(feature = "grpc-discovery")]
+    pub fn grpc_factory(
+        &self,
+        qualifier: Option<&str>,
+        service: &str,
+        options: nagrpc::discovery::DiscoveryClientOptions,
+    ) -> ApplicationResult<nagrpc::discovery::DiscoveryGrpcFactory> {
+        let selected = qualifier.or(self.grpc_default.as_deref());
+        // 别名只在选定连接的冻结目录内有效，不能因配置缺失而改用另一环境。
+        if !selected
+            .and_then(|name| self.grpc_aliases.get(name))
+            .is_some_and(|aliases| aliases.contains(service))
+        {
+            return Err(error(
+                ApplicationPhase::Running,
+                "gRPC discovery connection or alias is unavailable",
+            ));
+        }
+        nagrpc::discovery::DiscoveryGrpcFactory::new(self.client(selected)?, service, options)
             .map_err(|_| {
                 error(
                     ApplicationPhase::Running,
@@ -178,6 +242,13 @@ struct Endpoints {
     eligibility: BTreeMap<String, Eligibility>,
 }
 
+#[derive(Default)]
+struct RegistrationReadiness {
+    stopped: bool,
+    startup: Option<ReadinessContributor>,
+    contributors: BTreeMap<String, ReadinessContributor>,
+}
+
 pub(crate) struct RuntimeState {
     /// Start 阶段一次性安装的只读目录。
     directory: OnceLock<DiscoveryDirectory>,
@@ -187,6 +258,8 @@ pub(crate) struct RuntimeState {
     pub(crate) startup: watch::Sender<bool>,
     /// 注册名称对应的本地资格，供独立探针查询，不读取远端注册状态。
     qualification: Mutex<BTreeMap<String, Eligibility>>,
+    registration_readiness: Mutex<RegistrationReadiness>,
+    shutdown_deadline: Arc<OnceLock<tokio::time::Instant>>,
 }
 
 impl RuntimeState {
@@ -205,7 +278,13 @@ impl RuntimeState {
             }),
             startup: watch::channel(true).0,
             qualification: Mutex::new(BTreeMap::new()),
+            registration_readiness: Mutex::new(RegistrationReadiness::default()),
+            shutdown_deadline: Arc::default(),
         }
+    }
+
+    pub(crate) fn record_shutdown_deadline(&self, deadline: std::time::Instant) {
+        let _ = self.shutdown_deadline.set(deadline.into());
     }
 
     /// 业务作用：读取已经安装的受管目录。
@@ -231,8 +310,54 @@ impl RuntimeState {
     ///
     /// 返回：发现目录已安装且尚未封存、名称及端口符合约束时同步登记两项；否则不修改目录。
     /// 登记成功不等于远端注册成功，也不会直接开放监听器。
+    pub(crate) fn begin_stopping(&self) {
+        {
+            let mut gate = self
+                .registration_readiness
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gate.stopped {
+                return;
+            }
+            gate.stopped = true;
+            if let Some(startup) = &gate.startup {
+                startup.set_ready(false);
+            }
+            for contributor in gate.contributors.values() {
+                contributor.set_ready(false);
+            }
+            self.startup.send_replace(false);
+        }
+
+        if let Some(owner) = self
+            .directory
+            .get()
+            .and_then(|directory| directory.owner.upgrade())
+        {
+            owner.revoke_registrations();
+        }
+        let retired = {
+            let mut endpoints = self
+                .endpoints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            endpoints.sealed = true;
+            endpoints.listeners.clear();
+            std::mem::take(&mut endpoints.eligibility)
+        };
+        drop(retired);
+        let retired = std::mem::take(
+            &mut *self
+                .qualification
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        drop(retired);
+    }
+
     pub(crate) fn endpoint(
         &self,
+        application: &Application,
         name: &str,
         endpoint: ListenerEndpoint,
         eligibility: Eligibility,
@@ -241,7 +366,8 @@ impl RuntimeState {
             .endpoints
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.directory.get().is_none()
+        if application.state() != ApplicationState::Starting
+            || self.directory.get().is_none()
             || endpoints.sealed
             || name.is_empty()
             || name.len() > 64
@@ -270,11 +396,13 @@ impl RuntimeState {
     /// 返回：目标存在且本地业务可接流才返回 true，不读取远端注册状态。
     #[cfg(feature = "web")]
     pub(crate) fn qualified(&self, registration: &str) -> bool {
-        self.qualification
+        let eligibility = self
+            .qualification
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(registration)
-            .is_some_and(Eligibility::is_ready)
+            .cloned();
+        eligibility.is_some_and(|eligibility| eligibility.is_ready())
     }
 }
 
@@ -289,8 +417,6 @@ pub(crate) struct DiscoveryComponent {
     startup: Option<ReadinessContributor>,
     /// 各注册目标的就绪贡献项，影响范围由 readiness_critical 决定。
     contributors: BTreeMap<String, ReadinessContributor>,
-    /// Ready 创建并向 Runner 一次性移交的持续监督任务。
-    task: Option<ApplicationFuture<'static>>,
 }
 
 impl DiscoveryComponent {
@@ -305,7 +431,6 @@ impl DiscoveryComponent {
             config: None,
             startup: None,
             contributors: BTreeMap::new(),
-            task: None,
         }
     }
 }
@@ -352,7 +477,9 @@ impl ApplicationComponent for DiscoveryComponent {
             #[cfg(feature = "rest")]
             let global = Arc::new(Mutex::new(None));
             context.activate(Box::new(RuntimeShutdown {
+                state: Arc::downgrade(&state),
                 owner: owner.clone(),
+                shutdown_deadline: state.shutdown_deadline.clone(),
                 #[cfg(feature = "rest")]
                 rest: rest.clone(),
                 #[cfg(feature = "rest")]
@@ -362,6 +489,30 @@ impl ApplicationComponent for DiscoveryComponent {
                 .directory
                 .set(DiscoveryDirectory {
                     owner: Arc::downgrade(&owner),
+                    #[cfg(feature = "grpc-discovery")]
+                    grpc_aliases: Arc::new(
+                        config
+                            .connections
+                            .iter()
+                            .map(|(name, connection)| {
+                                (
+                                    name.clone(),
+                                    connection.service_aliases().map(str::to_owned).collect(),
+                                )
+                            })
+                            .collect(),
+                    ),
+                    #[cfg(feature = "grpc-discovery")]
+                    grpc_default: config
+                        .default_connection
+                        .as_deref()
+                        .or_else(|| {
+                            config
+                                .connections
+                                .contains_key("primary")
+                                .then_some("primary")
+                        })
+                        .map(Arc::from),
                     #[cfg(feature = "rest")]
                     rest: rest.clone(),
                 })
@@ -401,6 +552,14 @@ impl ApplicationComponent for DiscoveryComponent {
                         policy,
                     )?;
                     self.contributors.insert(name.clone(), contributor);
+                }
+                {
+                    let mut gate = state
+                        .registration_readiness
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    gate.startup = self.startup.clone();
+                    gate.contributors.clone_from(&self.contributors);
                 }
                 #[cfg(feature = "rest")]
                 for name in config.connections.keys() {
@@ -501,6 +660,21 @@ impl ApplicationComponent for DiscoveryComponent {
             })?;
             let application = context.application().clone();
             let runtime = application.discovery_runtime();
+            #[cfg(any(
+                feature = "web",
+                feature = "grpc",
+                feature = "saga",
+                feature = "saga-pgsql"
+            ))]
+            let startup_eligibility = {
+                let app = application.downgrade();
+                let readiness = application.local_discovery_readiness();
+                StartupEligibility::new(move |scope, confirm| {
+                    if let Some(app) = app.upgrade() {
+                        confirm_local_discovery_startup(&app, &readiness, scope, confirm);
+                    }
+                })
+            };
             let mut endpoints = runtime
                 .endpoints
                 .lock()
@@ -514,10 +688,12 @@ impl ApplicationComponent for DiscoveryComponent {
                         port: address.port(),
                     },
                 );
-                let app = application.clone();
+                let app = application.downgrade();
                 endpoints.eligibility.insert(
                     "web".into(),
-                    Eligibility::from_check(move || local_ready(&app)),
+                    startup_eligibility.bind(WEB_STARTUP, move || {
+                        app.upgrade().is_some_and(|app| local_ready(&app))
+                    }),
                 );
             }
             #[cfg(feature = "grpc")]
@@ -529,14 +705,16 @@ impl ApplicationComponent for DiscoveryComponent {
                         port: endpoint.port,
                     },
                 );
-                let app = application.clone();
+                let app = application.downgrade();
                 endpoints.eligibility.insert(
                     "grpc".into(),
-                    Eligibility::from_check(move || {
-                        local_ready(&app)
-                            && app.grpc_runtime().observer().is_ok_and(|observer| {
-                                matches!(observer.state(), nagrpc::GrpcServerState::Running)
-                            })
+                    startup_eligibility.bind(GRPC_STARTUP, move || {
+                        app.upgrade().is_some_and(|app| {
+                            local_ready(&app)
+                                && app.grpc_runtime().observer().is_ok_and(|observer| {
+                                    matches!(observer.state(), nagrpc::GrpcServerState::Running)
+                                })
+                        })
                     }),
                 );
             }
@@ -544,13 +722,15 @@ impl ApplicationComponent for DiscoveryComponent {
             if config.registrations.values().any(|registration| {
                 registration.eligibility_ref.as_deref() == Some("saga-recovery")
             }) {
-                let app = application.clone();
+                let app = application.downgrade();
                 // 恢复入口不等待待续租的业务目录，但全局停机与 Saga 生命周期仍同步撤销资格。
                 endpoints.eligibility.insert(
                     "saga-recovery".into(),
-                    Eligibility::from_check(move || {
-                        app.state() == ApplicationState::Ready
-                            && app.saga_runtime().ensure_running().is_ok()
+                    startup_eligibility.bind(SAGA_RECOVERY_STARTUP, move || {
+                        app.upgrade().is_some_and(|app| {
+                            app.state() == ApplicationState::Ready
+                                && app.saga_runtime().ensure_running().is_ok()
+                        })
                     }),
                 );
             }
@@ -660,21 +840,23 @@ impl ApplicationComponent for DiscoveryComponent {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(plan.plan.id.clone(), plan.eligibility.clone());
             }
-            owner.freeze_registrations(plans).map_err(|_| {
-                error(
+            owner.freeze_registrations(plans).map_err(|source| {
+                ApplicationError::with_source(
+                    ComponentId::Discovery,
                     ApplicationPhase::Ready,
                     "discovery registration plans failed preflight",
+                    source,
                 )
             })?;
             let cancel = tokio_util::sync::CancellationToken::new();
             context.activate(Box::new(RegistrationShutdown {
                 owner: owner.clone(),
                 cancel: cancel.clone(),
+                shutdown_deadline: runtime.shutdown_deadline.clone(),
             }));
             let deadline = tokio::time::Instant::from_std(context.deadline());
-            let startup = self.startup.take();
-            let contributors = std::mem::take(&mut self.contributors);
-            self.task = Some(Box::pin(async move {
+            if context.stages_critical_tasks() {
+                context.stage_critical_task("discovery-supervision", Box::pin(async move {
                 let mut phase = application.subscribe_state();
                 while application.state() == ApplicationState::Starting {
                     phase.changed().await.map_err(|_| {
@@ -686,15 +868,18 @@ impl ApplicationComponent for DiscoveryComponent {
                     return Ok(());
                 }
                 // listener 已放行，但普通就绪仍由启动确认贡献项阻断；沿用原期限等待远端确认。
-                owner.publish(deadline).await.map_err(|_| error(ApplicationPhase::Ready, "required discovery registrations were not confirmed before the startup deadline"))?;
-                if let Some(startup) = startup {
-                    startup.observe(
-                        DependencyState::Ready,
-                        reason::HEALTHY,
-                        std::time::Instant::now(),
-                    );
+                let published = owner.publish(deadline).await;
+                {
+                    let gate = runtime.registration_readiness.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if gate.stopped || application.state() != ApplicationState::Ready {
+                        return Ok(());
+                    }
+                    published.map_err(|_| error(ApplicationPhase::Ready, "required discovery registrations were not confirmed before the startup deadline"))?;
+                    if let Some(startup) = &gate.startup {
+                        startup.set_ready(true);
+                    }
+                    runtime.startup.send_replace(true);
                 }
-                runtime.startup.send_replace(true);
                 let mut changes = owner.changes();
                 let cancellation = cancel;
                 loop {
@@ -713,18 +898,20 @@ impl ApplicationComponent for DiscoveryComponent {
                             "discovery supervision is unavailable",
                         ));
                     }
-                    for status in owner.registrations() {
-                        if let Some(contributor) = contributors.get(&status.id) {
-                            if status.is_ready() {
-                                if let Some(until) = status.valid_until {
-                                    contributor.observe_ready_until(until.into_std());
+                    let observations = owner.registration_observations();
+                    {
+                        let gate = runtime.registration_readiness.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if gate.stopped {
+                            return Ok(());
+                        }
+                        for (status, evidence) in observations {
+                            if let Some(contributor) = gate.contributors.get(&status.id) {
+                                // 在贡献项写入时复验期限，避免用采样后已续期的旧本地截止点撤下同代证据。
+                                if let Some(until) = status.valid_until.filter(|_| status.state == RegistrationState::Active) {
+                                    contributor.observe_discovery_ready(until.into_std(), evidence);
+                                } else {
+                                    contributor.set_ready(false);
                                 }
-                            } else {
-                                contributor.observe(
-                                    DependencyState::NotReady,
-                                    reason::NOT_READY,
-                                    std::time::Instant::now(),
-                                );
                             }
                         }
                     }
@@ -734,18 +921,10 @@ impl ApplicationComponent for DiscoveryComponent {
                         _ = tokio::time::sleep(Duration::from_millis(100)) => {},
                     }
                 }
-            }));
+            }))?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：移交持续监督任务，使异常进入 Runner 的统一停机流程。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：只移交一次的任务，未装配时为空。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.task.take().map(|task| ("discovery-supervision", task))
     }
 }
 
@@ -754,6 +933,7 @@ struct RegistrationShutdown {
     owner: Arc<DiscoveryOwner>,
     /// 结束宿主注册监督任务的信号，不代替远端注销确认。
     cancel: tokio_util::sync::CancellationToken,
+    shutdown_deadline: Arc<OnceLock<tokio::time::Instant>>,
 }
 impl ShutdownAction for RegistrationShutdown {
     /// 业务作用：提供固定的注册摘流动作名称。
@@ -795,8 +975,10 @@ impl ShutdownAction for RegistrationShutdown {
 }
 
 struct RuntimeShutdown {
+    state: Weak<RuntimeState>,
     /// 业务排空后关闭发现连接与残留注册的 owner。
     owner: Arc<DiscoveryOwner>,
+    shutdown_deadline: Arc<OnceLock<tokio::time::Instant>>,
     /// 同步关闭准入后按共享截止点等待的 REST 客户端集合。
     #[cfg(feature = "rest")]
     rest: Arc<Mutex<BTreeMap<String, Arc<rest_discovery::RestDiscoveryClient>>>>,
@@ -879,6 +1061,10 @@ impl ShutdownAction for RuntimeShutdown {
     }
 }
 
+fn drop_deadline(recorded: &OnceLock<tokio::time::Instant>) -> tokio::time::Instant {
+    *recorded.get_or_init(|| tokio::time::Instant::now() + Duration::from_secs(3))
+}
+
 impl Drop for RegistrationShutdown {
     /// 业务作用：宿主提前释放清理动作时同步关闭注册监督许可。
     ///
@@ -888,7 +1074,7 @@ impl Drop for RegistrationShutdown {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.owner
-            .begin_quiesce(tokio::time::Instant::now() + Duration::from_secs(3));
+            .begin_quiesce(drop_deadline(&self.shutdown_deadline));
     }
 }
 
@@ -899,6 +1085,9 @@ impl Drop for RuntimeShutdown {
     ///
     /// 返回：旧 action 不会关闭另一个 owner 的默认门面，清理任务由 owner 保留。
     fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            state.begin_stopping();
+        }
         #[cfg(feature = "rest")]
         {
             if let Some(runtime) = self
@@ -919,8 +1108,59 @@ impl Drop for RuntimeShutdown {
             }
         }
         self.owner
-            .begin_close(tokio::time::Instant::now() + Duration::from_secs(3));
+            .begin_close(drop_deadline(&self.shutdown_deadline));
     }
+}
+
+/// 业务作用：在应用、关键业务依赖及必需协议入口的资格边界内确认发现启动。
+///
+/// 参数说明：
+/// - `application`：持有本轮启动的宿主和协议状态。
+/// - `readiness`：启动前已封存的本地关键业务贡献项。
+/// - `scope`：已冻结计划选中的必需内置入口。
+/// - `confirm`：宿主证据同时有效时同步提交 owner 状态的动作。
+///
+/// 返回：全部所需资格仍成立时交付最早业务证据期限；缺少任一资格时不提交。
+#[cfg(any(
+    feature = "web",
+    feature = "grpc",
+    feature = "saga",
+    feature = "saga-pgsql"
+))]
+fn confirm_local_discovery_startup(
+    application: &Application,
+    readiness: &crate::readiness::LocalDiscoveryReadiness,
+    scope: u8,
+    confirm: &mut dyn FnMut(Option<tokio::time::Instant>),
+) {
+    // 固定按应用、业务依赖、gRPC、Saga 的顺序取得证据，只对实际参与启动的入口持锁。
+    application.with_discovery_startup(|| {
+        let confirm_endpoints = move |until: Option<std::time::Instant>| {
+            let confirm_recovery = move || {
+                let confirm = confirm;
+                let mut commit = || confirm(until.map(tokio::time::Instant::from_std));
+                #[cfg(any(feature = "saga", feature = "saga-pgsql"))]
+                if scope & SAGA_RECOVERY_STARTUP != 0 {
+                    application.saga_runtime().with_discovery_running(commit);
+                    return;
+                }
+                commit();
+            };
+            #[cfg(feature = "grpc")]
+            if scope & GRPC_STARTUP != 0 {
+                if let Ok(listener) = application.grpc_runtime().observer() {
+                    listener.with_discovery_running(confirm_recovery);
+                }
+                return;
+            }
+            confirm_recovery();
+        };
+        if scope & (WEB_STARTUP | GRPC_STARTUP) != 0 {
+            readiness.with_ready(confirm_endpoints);
+        } else {
+            confirm_endpoints(None);
+        }
+    });
 }
 
 /// 业务作用：判断普通 listener 的本地业务资格，排除远端注册结果以避免健康检查循环。
@@ -969,7 +1209,7 @@ pub(crate) fn validate_section(
 /// - `tree`：`tree` 已完成占位符与导入处理。
 ///
 /// 返回：缺省时禁用，未知字段或非法结构返回稳定错误。
-fn read_config(tree: &serde_json::Value) -> ApplicationResult<DiscoveryConfig> {
+pub(crate) fn read_config(tree: &serde_json::Value) -> ApplicationResult<DiscoveryConfig> {
     tree.get("discovery").map_or_else(
         || Ok(DiscoveryConfig::default()),
         |value| {

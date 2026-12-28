@@ -31,11 +31,11 @@ pub trait MetricsSink: Send + Sync + 'static {
     fn gauge(&self, name: &'static str, value: i64, labels: MetricLabels<'_>);
 }
 
+use crate::thread_exit::ThreadExit;
 use crate::{NafkaError, Result};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
-use std::thread::JoinHandle;
 use std::time::Instant;
 
 /// 指标导出容量，独立于业务、DLT 和 producer 的责任额度。
@@ -139,7 +139,7 @@ pub(crate) struct AsyncMetrics {
     /// 在出口与实际导出线程之间共享的状态。
     shared: Arc<Shared>,
     /// 用于判定实际退出并最终回收的唯一线程句柄。
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Arc<ThreadExit>,
     /// 自动添加到每个事件中的受管源身份。
     source: String,
     /// 冻结的事件数量和字节预算。
@@ -184,9 +184,13 @@ impl AsyncMetrics {
         } else {
             None
         };
+        let exit = Arc::new(ThreadExit::default());
+        if let Some(worker) = worker {
+            exit.attach(worker);
+        }
         Ok(Arc::new(Self {
             shared,
-            worker: Mutex::new(worker),
+            worker: exit,
             source,
             options,
             enabled,
@@ -328,12 +332,7 @@ impl AsyncMetrics {
             dropped: self.shared.dropped.load(Ordering::Relaxed),
             failed: self.shared.failed.load(Ordering::Relaxed),
             accepting: self.enabled && !self.shared.closing.load(Ordering::Acquire),
-            worker_exited: self
-                .worker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .is_none_or(JoinHandle::is_finished),
+            worker_exited: self.worker.exited(),
         }
     }
 
@@ -342,28 +341,14 @@ impl AsyncMetrics {
     /// 参数说明：
     /// - `deadline`：deadline 为单调绝对期限。
     ///
-    /// 返回：线程真正退出才成功；超时保留活动诊断，后续可继续等待。
-    pub(crate) async fn await_closed(&self, deadline: Instant) -> bool {
-        loop {
-            if self.stats().worker_exited {
-                if let Some(worker) = self
-                    .worker
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    let _ = worker.join();
-                }
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(
-                std::time::Duration::from_millis(10)
-                    .min(deadline.saturating_duration_since(Instant::now())),
-            )
-            .await;
+    /// 返回：线程真正退出才成功；线程异常保持固定错误，超时保留活动诊断。
+    pub(crate) async fn await_closed(&self, deadline: Instant) -> Result<()> {
+        match self.worker.wait(deadline).await {
+            Some(true) => Ok(()),
+            Some(false) => Err(NafkaError::Lifecycle("指标导出线程异常退出".into())),
+            None => Err(NafkaError::MetricsShutdownTimeout {
+                active: self.stats().active,
+            }),
         }
     }
 }

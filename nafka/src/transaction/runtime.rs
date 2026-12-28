@@ -251,6 +251,10 @@ impl KafkaProxy {
         let _lifecycle = self.inner.consumer_lifecycle_gate.lock().await;
         let mut directory = lock(&self.inner.transactions.state);
         if directory.closed
+            || self
+                .inner
+                .consumers_stop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
             || matches!(
                 self.inner.lifecycle(),
                 crate::Lifecycle::ShuttingDown | crate::Lifecycle::Stopped
@@ -265,6 +269,13 @@ impl KafkaProxy {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .contains_key(&plan.group)
+            || self
+                .inner
+                .pending_starts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|attempt| attempt.owns_group(&plan.group))
         {
             return Err(Error::Busy);
         }

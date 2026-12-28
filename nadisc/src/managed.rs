@@ -387,6 +387,18 @@ pub trait ManagedProvider: Send + Sync + 'static {
         ))
     }
 
+    /// Delete under a distinct admission decision. Legacy providers are admitted when
+    /// first polled. Transport-aware providers can defer admission until actual submission.
+    async fn deregister_admitted(
+        &self,
+        plan: &RegistrationPlan,
+        admission: &dyn WriteAdmission,
+    ) -> Result<()> {
+        // 默认适配器只能保守登记可能提交的责任；业务实现的首次 poll 也必须在许可锁外执行。
+        admission.submit(&mut || {})?;
+        self.deregister(plan).await
+    }
+
     /// 业务作用：停止该适配器的受管会话并禁止后续操作。
     ///
     /// 参数说明：无。

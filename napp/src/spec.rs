@@ -296,8 +296,8 @@ impl ApplicationSpec {
     /// 参数说明: 无。
     ///
     /// 返回：声明长驻组件或存在静态 hosted initializer 时返回 Service，否则返回 Batch。
-    pub(crate) fn resolve_auto_mode(&self) -> ApplicationMode {
-        if crate::initialization::has_hosted_static_initializer()
+    pub(crate) fn resolve_auto_mode(&self, has_hosted_initializer: bool) -> ApplicationMode {
+        if has_hosted_initializer
             || self.components.iter().any(|component| {
                 matches!(
                     component,
@@ -327,9 +327,13 @@ impl ApplicationSpec {
     /// - `mode`：ApplicationSettings 已解析的最终 Service 或 Batch 模式。
     ///
     /// 返回：模式与组件相容时成功；Batch 包含任一长生命周期组件时返回配置错误。
-    pub(crate) fn validate_mode(&self, mode: ApplicationMode) -> ApplicationResult<()> {
+    pub(crate) fn validate_mode(
+        &self,
+        mode: ApplicationMode,
+        has_hosted_initializer: bool,
+    ) -> ApplicationResult<()> {
         if mode == ApplicationMode::Batch {
-            if crate::initialization::has_hosted_static_initializer() {
+            if has_hosted_initializer {
                 return Err(spec_error(
                     "batch mode cannot activate a hosted initializer",
                 ));

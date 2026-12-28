@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
@@ -232,7 +233,20 @@ pub struct DnsService {
 /// 使用 Tokio resolver 的 DNS/static-host provider；watch 以有界轮询发布变化并在错误时保 last-good。
 #[derive(Clone)]
 pub struct DnsDiscovery {
-    services: Arc<BTreeMap<String, DnsService>>,
+    services: Arc<BTreeMap<String, DnsTarget>>,
+}
+
+#[derive(Clone)]
+struct DnsTarget {
+    host: DnsHost,
+    port: u16,
+}
+
+#[derive(Clone)]
+enum DnsHost {
+    Ip(IpAddr),
+    Localhost,
+    Name(String),
 }
 
 impl DnsDiscovery {
@@ -241,22 +255,68 @@ impl DnsDiscovery {
     /// 参数说明：
     /// - `services`：非空服务表，每项提供主机名及非零服务端口。
     ///
-    /// 返回：名称和目标基本字段合法时返回后端；空表或非法字段返回错误，不提前执行 DNS 查询。
+    /// 返回：全部绑定通过主机及端口校验后返回后端。非法绑定拒绝整张服务表，构造期间不发起查询。
     pub fn new(services: BTreeMap<String, DnsService>) -> anyhow::Result<Self> {
         anyhow::ensure!(!services.is_empty(), "dns discovery requires services");
-        for (service, target) in &services {
-            validate_service_name(service)?;
-            anyhow::ensure!(
-                !target.host.is_empty()
-                    && target.host == target.host.trim()
-                    && target.host.len() <= 253
-                    && target.port != 0,
-                "dns discovery target is invalid"
+        let mut frozen = BTreeMap::new();
+        for (service, target) in services {
+            validate_service_name(&service)?;
+            anyhow::ensure!(target.port != 0, "dns discovery target is invalid");
+            frozen.insert(
+                service,
+                DnsTarget {
+                    host: Self::classify_host(target.host)?,
+                    port: target.port,
+                },
             );
         }
         Ok(Self {
-            services: Arc::new(services),
+            services: Arc::new(frozen),
         })
+    }
+
+    /// 业务作用：在当前服务表可用之前确定主机身份及其解析路径。
+    ///
+    /// 参数说明：
+    /// - `host`：配置中的 DNS 名称或 IP 地址字面量。
+    ///
+    /// 返回：交付规范 IP、本机保留名称或已校验的系统查询目标。未指定地址、组播、区域标识及非法名称返回错误。
+    fn classify_host(host: String) -> anyhow::Result<DnsHost> {
+        let name = host.strip_suffix('.').unwrap_or(&host);
+        anyhow::ensure!(
+            !name.is_empty() && name.len() <= 253,
+            "dns discovery target is invalid"
+        );
+        if let Some(ip) = name
+            .parse::<IpAddr>()
+            .ok()
+            .filter(|ip| name == host || ip.is_ipv4())
+        {
+            // IPv4 映射地址和原 IPv4 使用同一身份，并在映射后检查地址是否可作为连接目标。
+            let ip = ip.to_canonical();
+            anyhow::ensure!(
+                !ip.is_unspecified() && !ip.is_multicast(),
+                "dns discovery address is invalid"
+            );
+            return Ok(DnsHost::Ip(ip));
+        }
+        anyhow::ensure!(
+            name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }),
+            "dns discovery target is invalid"
+        );
+        let lower = name.to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            return Ok(DnsHost::Localhost);
+        }
+        Ok(DnsHost::Name(host))
     }
 
     /// 业务作用：解析 DNS 目标并生成按地址和端口排序去重的实例。
@@ -264,12 +324,20 @@ impl DnsDiscovery {
     /// 参数说明：
     /// - `target`：待解析的主机名和服务端口。
     ///
-    /// 返回：解析得到非空地址时返回带 source=dns 元数据的实例；解析失败或无地址返回错误，不提供后端健康证据。
-    async fn resolve(target: &DnsService) -> anyhow::Result<Vec<Instance>> {
-        let addresses = tokio::net::lookup_host((target.host.as_str(), target.port)).await?;
-        let mut endpoints = addresses
-            .map(|address| (address.ip().to_string(), address.port()))
-            .collect::<Vec<_>>();
+    /// 返回：数字地址直接交付，localhost 及其子域交付双栈回环。其它名称使用系统解析，失败或无地址时返回错误。
+    async fn resolve(target: &DnsTarget) -> anyhow::Result<Vec<Instance>> {
+        let mut endpoints = match &target.host {
+            DnsHost::Ip(ip) => vec![(ip.to_string(), target.port)],
+            // 保留名称直接绑定本机，避免系统解析器因尾点或子域把回环目标送入网络 DNS。
+            DnsHost::Localhost => vec![
+                (Ipv4Addr::LOCALHOST.to_string(), target.port),
+                (Ipv6Addr::LOCALHOST.to_string(), target.port),
+            ],
+            DnsHost::Name(host) => tokio::net::lookup_host((host.as_str(), target.port))
+                .await?
+                .map(|address| (address.ip().to_string(), address.port()))
+                .collect(),
+        };
         endpoints.sort();
         endpoints.dedup();
         anyhow::ensure!(!endpoints.is_empty(), "DNS returned no addresses");

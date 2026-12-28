@@ -315,6 +315,12 @@ impl RestDiscoveryClient {
         self.source.is_none()
     }
 
+    /// Check the local runtime admission gate without reserving an operation.
+    #[doc(hidden)]
+    pub fn check_open(&self) -> Result<()> {
+        self.background.with_open(|| Ok(()))
+    }
+
     /// 业务作用：取得当前分流及发现运行计数的快照。
     ///
     /// 参数说明: 无。

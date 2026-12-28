@@ -96,3 +96,20 @@ keywords = ["runtime", "backend", "microservices", "async"]
 categories = ["asynchronous", "web-programming"]
 
 [patch.crates-io]
+nagrpc = { path = "nagrpc" }
+nadis = { path = "nadis" }
+nadis-derive = { path = "nadis-derive" }
+napp = { path = "napp" }
+napp-macro = { path = "napp-macro" }
+rest-discovery = { path = "rest-discovery" }
+rest-client-macro = { path = "rest-client-macro" }
+natx = { path = "natx" }
+natx-pgsql = { path = "natx-pgsql" }
+namapper = { path = "namapper" }
+namapper-pgsql = { path = "namapper-pgsql" }
+namapper-macro = { path = "namapper-macro" }
+nafka = { path = "nafka" }
+nadisc-runtime = { path = "nadisc-runtime" }
+nadisc = { path = "nadisc" }
+nadisc-consul = { path = "nadisc-consul" }
+nanacos = { path = "nanacos" }

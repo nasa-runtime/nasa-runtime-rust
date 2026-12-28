@@ -53,6 +53,9 @@ pub enum ApplicationMode {
 pub(crate) struct StateCell {
     /// Runner 提交的原始状态，公开 Ready 还受 activation 约束。
     value: AtomicU8,
+    /// 发现启动提交与公开生命周期变更共用的短临界区。
+    #[cfg(feature = "discovery-runtime")]
+    discovery_gate: std::sync::Mutex<()>,
     /// 仅保留最新状态的通知通道，不是完整状态迁移日志。
     changes: watch::Sender<ApplicationState>,
     /// Ready 提交后开放的单次执行许可，停机拒绝由其它生命周期门禁承担。
@@ -70,6 +73,8 @@ impl StateCell {
         let (changes, _receiver) = watch::channel(ApplicationState::Starting);
         Self {
             value: AtomicU8::new(ApplicationState::Starting as u8),
+            #[cfg(feature = "discovery-runtime")]
+            discovery_gate: std::sync::Mutex::new(()),
             changes,
             activation,
         }
@@ -102,6 +107,11 @@ impl StateCell {
         expected: ApplicationState,
         next: ApplicationState,
     ) -> ApplicationResult<()> {
+        #[cfg(feature = "discovery-runtime")]
+        let discovery_gate = self
+            .discovery_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.value
             .compare_exchange(
                 expected as u8,
@@ -119,12 +129,31 @@ impl StateCell {
                     ),
                 )
             })?;
-        // 状态先提交、统一许可随后开放；被唤醒的终端可立即读取 Ready 和使用领域入口。
+        // 生命周期已提交，释放资格锁后再开放单向启动许可并通知观察者。
+        #[cfg(feature = "discovery-runtime")]
+        drop(discovery_gate);
         if next == ApplicationState::Ready {
             self.activation.cancel();
         }
         self.changes.send_replace(next);
         Ok(())
+    }
+
+    /// 业务作用：只在应用处于 Ready 的保护范围内提交发现启动结果。
+    ///
+    /// 参数说明：
+    /// - `confirm`：同步复验其它宿主资格并提交的动作。
+    ///
+    /// 返回：Ready 时执行动作；其它状态直接拒绝，停机转换与动作串行。
+    #[cfg(feature = "discovery-runtime")]
+    pub(crate) fn with_discovery_ready(&self, confirm: impl FnOnce()) {
+        let _gate = self
+            .discovery_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.load() == ApplicationState::Ready {
+            confirm();
+        }
     }
 
     /// 业务作用：订阅应用状态转换，供受管任务等待 Ready 或立即响应停机，而不是按固定周期猜测。

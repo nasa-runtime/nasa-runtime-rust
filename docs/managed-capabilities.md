@@ -53,6 +53,17 @@ Service 的 UserHook 只登记计划；标准资源在 Prepare 装配，供 init
 Batch 先装配所选资源，再进入工作负载。
 普通 Stream、Proxy、RedisPartition、独立 Leader/Subscription、WS 入站消费要求 Service；Batch 在工作负载前拒绝这些计划。
 
+## 业务字段注入
+
+`#[nasa::compoment]` 在完整 Prepare 后构造业务组件。字段写 `#[resource]` 读取无名资源，
+或写 `#[resource(name = "...")]` 按名称读取可克隆的共享句柄。字段的 Rust 类型须和登记值一致。
+Redis Proxy、Pipeline、出站 WS 等内置组件按命名配置自动发布。Kafka 的生产 lane 由业务在 Service
+UserHook 中选取并调用 `app.register_named`。Service 的手动资源须在 UserHook 返回前登记；Batch
+工作负载与 initializer 均在本轮字段装配之后运行。
+
+完整类型与配置对照见 [`#[resource]` 属性说明](../napp-macro/src/resource.md)，手动登记与生命周期示例见
+[napp 应用容器](../napp/README.md#资源注入)。
+
 ## Kafka 业务权限与任务责任
 
 每源业务句柄绑定固定 client，普通组共用 registry 和实际 owner，发布 lane 独立拥有交付额度。`admin()` 默认只读，管理写入须由该源 `container.admin_write` 授权并通过 broker ACL；句柄不返回原始 proxy 或整源关闭权。

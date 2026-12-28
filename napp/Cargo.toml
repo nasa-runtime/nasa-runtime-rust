@@ -200,3 +200,6 @@ naidempotency-redis = { version = "2.0.1", optional = true }
 naaudit = { version = "2.0.1", optional = true }
 naaudit-mysql = { version = "2.0.1", optional = true }
 naaudit-pgsql = { version = "2.0.1", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }

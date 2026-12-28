@@ -160,7 +160,13 @@ impl Drop for DiscoveryGrpcService {
     }
 }
 
-impl DiscoveryGrpcService {
+/// Shared connection pool and capacity for one discovery connection and service.
+#[derive(Clone)]
+pub struct DiscoveryGrpcFactory {
+    shared: Arc<Shared>,
+}
+
+impl DiscoveryGrpcFactory {
     /// 业务作用：绑定精确发现连接与服务，避免不同环境共用连接池。
     ///
     /// 参数说明：
@@ -209,12 +215,30 @@ impl DiscoveryGrpcService {
                 pool: Mutex::new(pool::Pool::default()),
                 cursor: std::sync::atomic::AtomicUsize::new(0),
             }),
+        })
+    }
+
+    /// Creates a request service with no budget, selected instance, or reservation.
+    pub fn service(&self) -> DiscoveryGrpcService {
+        DiscoveryGrpcService {
+            shared: self.shared.clone(),
             budget: None,
             selected: None,
             admission: None,
             ready: None,
             waiting: None,
-        })
+        }
+    }
+}
+
+impl DiscoveryGrpcService {
+    /// Creates a managed transport with its own connection pool.
+    pub fn new(
+        discovery: DiscoveryHandle,
+        service: impl Into<String>,
+        options: DiscoveryClientOptions,
+    ) -> Result<Self, Status> {
+        Ok(DiscoveryGrpcFactory::new(discovery, service, options)?.service())
     }
 
     /// 业务作用：在 poll_ready 前绑定原调用链预算，让排队也计入同一期限。

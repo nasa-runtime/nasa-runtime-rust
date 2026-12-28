@@ -44,7 +44,7 @@ pub(crate) struct AdminClose {
     /// 原生资源的其它持有者数量，不等同于 Kafka 逻辑请求数。
     holders: std::sync::atomic::AtomicUsize,
     /// 实际关闭线程，确认完成时只回收一次。
-    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: Arc<crate::thread_exit::ThreadExit>,
 }
 
 impl AdminClose {
@@ -54,13 +54,7 @@ impl AdminClose {
     ///
     /// 返回：完整本地资源退出才为 true；仍被其它请求借用时保持 false。
     pub(crate) fn is_closed(&self) -> bool {
-        self.finished.load(std::sync::atomic::Ordering::Acquire)
-            && self
-                .worker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .is_none_or(|thread| thread.is_finished())
+        self.finished.load(std::sync::atomic::Ordering::Acquire) && self.worker.exited()
     }
     /// 业务作用：为已关闭准入的 Admin 建立唯一关闭责任，等待已接纳操作归还原生资源。
     ///
@@ -68,13 +62,13 @@ impl AdminClose {
     /// - `client`：client 为旧资源。
     ///
     /// 返回：与调用方 future 无关的关闭状态；线程创建失败保留源槽位供再次关闭。
-    pub(crate) fn start(client: Arc<AdminHandle>) -> Result<Arc<Self>> {
+    pub(crate) fn start(client: Arc<impl Send + Sync + 'static>) -> Result<Arc<Self>> {
         let state = Arc::new(Self {
             finished: std::sync::atomic::AtomicBool::new(false),
             holders: std::sync::atomic::AtomicUsize::new(
                 Arc::strong_count(&client).saturating_sub(1),
             ),
-            worker: std::sync::Mutex::new(None),
+            worker: Arc::new(crate::thread_exit::ThreadExit::default()),
         });
         let progress = Arc::clone(&state);
         let worker = std::thread::Builder::new()
@@ -97,10 +91,7 @@ impl AdminClose {
                     .store(true, std::sync::atomic::Ordering::Release);
             })
             .map_err(|_| NafkaError::Lifecycle("无法建立 Admin 关闭线程".into()))?;
-        *state
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
+        state.worker.attach(worker);
         Ok(state)
     }
 
@@ -109,21 +100,15 @@ impl AdminClose {
     /// 参数说明：
     /// - `deadline`：deadline 为整个停机共用的绝对期限。
     ///
-    /// 返回：实际销毁和关闭线程均退出才为 true，超时保留责任供重试。
-    pub(crate) async fn await_closed(&self, deadline: Instant) -> bool {
-        while !self.finished.load(std::sync::atomic::Ordering::Acquire) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            tokio::time::sleep(left.min(Duration::from_millis(5))).await;
+    /// 返回：实际销毁和关闭线程均退出后成功；线程异常保持固定错误，超时保留责任供重试。
+    pub(crate) async fn await_closed(&self, deadline: Instant) -> Result<()> {
+        match self.worker.wait(deadline).await {
+            Some(true) if self.is_closed() => Ok(()),
+            Some(_) => Err(NafkaError::Lifecycle("Admin 关闭线程异常退出".into())),
+            None => Err(NafkaError::AdminShutdownTimeout {
+                resource_holders: self.resource_holders(),
+            }),
         }
-        let worker = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        worker.is_none_or(|worker| worker.join().is_ok())
     }
 
     /// 业务作用：为停机期限耗尽提供当前资源责任证据。

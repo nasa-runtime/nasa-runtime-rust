@@ -128,6 +128,9 @@ struct TraitArgs {
     context_path: Option<String>,
     scheme: Option<String>,
     client: Option<Ident>,
+    resource: bool,
+    name: Option<LitStr>,
+    rest_ref: Option<LitStr>,
 }
 
 /// 业务作用：解析 trait 的服务别名、默认 qualifier、路径、scheme 与生成类型配置。
@@ -141,13 +144,31 @@ fn parse_trait_args(attr: TokenStream2) -> syn::Result<TraitArgs> {
     if attr.is_empty() {
         return Ok(a);
     }
+    let mut seen = std::collections::HashSet::new();
     let parser = syn::meta::parser(|meta| {
         let key = meta
             .path
             .get_ident()
             .map(|i| i.to_string())
             .unwrap_or_default();
+        if !seen.insert(key.clone()) {
+            return Err(meta.error("重复的 rest_client 参数"));
+        }
         match key.as_str() {
+            "resource" => a.resource = true,
+            "name" | "rest_ref" => {
+                let value = meta.value()?.parse::<LitStr>()?;
+                let name = value.value();
+                if name.trim().is_empty() || (key == "rest_ref" && name.trim() != name) {
+                    return Err(syn::Error::new_spanned(value, "无效的 REST 资源名称"));
+                }
+                let value = LitStr::new(name.trim(), value.span());
+                if key == "name" {
+                    a.name = Some(value);
+                } else {
+                    a.rest_ref = Some(value);
+                }
+            }
             "service" => a.service = Some(meta.value()?.parse::<LitStr>()?.value()),
             "qualifier" => parse_qualifier(&meta, &mut a.qualifier)?,
             "context_path" => a.context_path = Some(meta.value()?.parse::<LitStr>()?.value()),
@@ -167,6 +188,18 @@ fn parse_trait_args(attr: TokenStream2) -> syn::Result<TraitArgs> {
         Ok(())
     });
     syn::parse::Parser::parse2(parser, attr)?;
+    if !a.resource && (a.name.is_some() || a.rest_ref.is_some()) {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "name 和 rest_ref 仅适用于 resource 模式",
+        ));
+    }
+    if a.rest_ref.is_some() && a.qualifier.is_some() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "rest_ref 与 qualifier 互斥",
+        ));
+    }
     Ok(a)
 }
 
@@ -229,7 +262,11 @@ struct MappingArgs {
 ///
 /// 返回：单段属性名精确匹配五种 mapping 时返回大写 HTTP 动词标识符；多段路径或其它属性返回 None。
 fn http_method_of(attr: &Attribute) -> Option<Ident> {
-    let id = attr.path().get_ident()?;
+    http_method_of_path(attr.path())
+}
+
+fn http_method_of_path(path: &syn::Path) -> Option<Ident> {
+    let id = path.get_ident()?;
     let m = match id.to_string().as_str() {
         "GetMapping" => "GET",
         "PostMapping" => "POST",
@@ -783,11 +820,56 @@ fn rest_client_impl(attr: TokenStream2, item: TokenStream2) -> syn::Result<Token
     // 外层宏必须先消费方法映射与参数 helper 属性,再把它们从 trait 输出中删除。
     // 这些 helper 不是独立属性宏;如果留在输出里,编译器会把它们当未知属性处理。
     let mut impl_methods = Vec::new();
-    for it in item_trait.items.iter_mut() {
-        if let TraitItem::Fn(m) = it {
-            impl_methods.push(gen_method(m, &trait_args, &root)?);
+    let mut requirements = Vec::new();
+    let runtime = if trait_args.resource {
+        if !item_trait.generics.params.is_empty() || item_trait.generics.where_clause.is_some() {
+            return Err(syn::Error::new_spanned(
+                &item_trait.generics,
+                "REST resource 需要非泛型 trait",
+            ));
+        }
+        Some(
+            nasa_macro_support::runtime_root("application", "napp")
+                .map_err(|error| syn::Error::new(trait_ident.span(), error))?,
+        )
+    } else {
+        None
+    };
+    for item in &mut item_trait.items {
+        if let TraitItem::Fn(method) = item {
+            let (implementation, requirement) =
+                gen_method(method, &trait_args, &root, runtime.as_ref())?;
+            impl_methods.push(implementation);
+            requirements.extend(requirement);
         }
     }
+
+    let descriptor = runtime.map(|runtime| {
+        let name = optional_literal(trait_args.name.as_ref());
+        let source = optional_literal(trait_args.rest_ref.as_ref());
+        let arc = quote!(::std::sync::Arc);
+        quote! {
+            const _: () = {
+                fn build(args: #runtime::DiInputs<'_>) -> #runtime::ApplicationFuture<'_, #runtime::DiOutput> {
+                    ::std::boxed::Box::pin(async move {
+                        let client = #arc::new(#client_ident::with_clients(args.rest_clients()?));
+                        let api: #arc<dyn #trait_ident> = client.clone();
+                        ::core::result::Result::Ok(#runtime::DiOutput::new(client).__with_alias(api))
+                    })
+                }
+                #[#runtime::__private::linkme::distributed_slice(#runtime::COLLECTED_COMPONENTS)]
+                #[linkme(crate = #runtime::__private::linkme)]
+                static DESCRIPTOR: #runtime::DiDescriptor = #runtime::DiDescriptor::__new(
+                    ::core::concat!(::core::env!("CARGO_PKG_NAME"), "@", ::core::env!("CARGO_PKG_VERSION"),
+                        "::", ::core::module_path!(), "::", ::core::stringify!(#trait_ident)),
+                    ::core::concat!(::core::file!(), ":", ::core::line!(), ":", ::core::column!()),
+                    #runtime::DiKeySpec::of::<#arc<#client_ident>>(#name),
+                    &[], None, build,
+                ).__with_alias(#runtime::DiKeySpec::of::<#arc<dyn #trait_ident>>(#name))
+                    .__with_rest(#source, &[#(#requirements),*]);
+            };
+        }
+    });
 
     let async_trait_attr = quote!(#[#root::__private::async_trait::async_trait]);
     let rest_ty = quote!(#root::RestDiscoveryClient);
@@ -826,7 +908,59 @@ fn rest_client_impl(attr: TokenStream2, item: TokenStream2) -> syn::Result<Token
         impl #trait_ident for #client_ident {
             #(#impl_methods)*
         }
+        #descriptor
     })
+}
+
+fn optional_literal(value: Option<impl quote::ToTokens>) -> TokenStream2 {
+    value.map_or_else(
+        || quote!(::core::option::Option::None),
+        |value| quote!(::core::option::Option::Some(#value)),
+    )
+}
+
+fn method_cfg(attrs: &[syn::Attribute]) -> syn::Result<Vec<syn::Attribute>> {
+    fn collect(
+        meta: &syn::Meta,
+        conditions: &mut Vec<TokenStream2>,
+        guards: &mut Vec<syn::Attribute>,
+    ) -> syn::Result<()> {
+        if !conditions.is_empty() && http_method_of_path(meta.path()).is_some() {
+            return Err(syn::Error::new_spanned(
+                meta,
+                "请在方法上直接声明 Mapping 并使用 #[cfg]",
+            ));
+        }
+        if let syn::Meta::List(list) = meta {
+            if list.path.is_ident("cfg") {
+                let predicate = &list.tokens;
+                let guard = if conditions.is_empty() {
+                    quote!(#predicate)
+                } else {
+                    quote!(any(not(all(#(#conditions),*)), #predicate))
+                };
+                guards.push(syn::parse_quote!(#[cfg(#guard)]));
+            } else if list.path.is_ident("cfg_attr") {
+                let parts = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                let mut parts = parts.into_iter();
+                if let Some(condition) = parts.next() {
+                    conditions.push(quote!(#condition));
+                    for inner in parts {
+                        collect(&inner, conditions, guards)?;
+                    }
+                    conditions.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut guards = Vec::new();
+    for attr in attrs {
+        collect(&attr.meta, &mut Vec::new(), &mut guards)?;
+    }
+    Ok(guards)
 }
 
 /// 业务作用：校验远程方法的选择规则、路径、参数和响应合同，再生成请求实现。
@@ -841,7 +975,21 @@ fn gen_method(
     m: &mut TraitItemFn,
     trait_args: &TraitArgs,
     root: &TokenStream2,
-) -> syn::Result<TokenStream2> {
+    runtime: Option<&TokenStream2>,
+) -> syn::Result<(TokenStream2, Option<TokenStream2>)> {
+    if runtime.is_some() {
+        let shared_self = m.sig.receiver().is_some_and(|receiver| {
+            receiver.reference.is_some()
+                && receiver.mutability.is_none()
+                && receiver.colon_token.is_none()
+        });
+        if !shared_self {
+            return Err(syn::Error::new_spanned(
+                &m.sig,
+                "REST resource 方法需要 &self",
+            ));
+        }
+    }
     // trait 方法会展开成 async_trait impl;非 async 方法没有统一的发送点,直接拒绝。
     if m.sig.asyncness.is_none() {
         return Err(syn::Error::new(
@@ -1201,7 +1349,28 @@ fn gen_method(
     // 恒被生成 → 当该 cfg 关闭时,impl 里会多出一个 trait 并未声明的方法 → 编译报错
     // 实现与声明的条件必须一致；文档和 lint 属性也需保留，当前 attrs 已移除被本宏消费的辅助属性。
     let attrs = &m.attrs;
-    Ok(quote! { #(#attrs)* #sig { #body } })
+    let requirement = if let Some(runtime) = runtime {
+        let attrs = method_cfg(attrs)?;
+        let name = sig.ident.to_string();
+        if url_mode {
+            Some(quote!(#(#attrs)* #runtime::DiRestMethod::url(#name)))
+        } else {
+            let service = mapping
+                .service
+                .as_ref()
+                .or(trait_args.service.as_ref())
+                .ok_or_else(|| syn::Error::new(sig.span(), "service 模式必须配置 service"))?;
+            let qualifier = mapping.qualifier.as_ref().or(trait_args.qualifier.as_ref());
+            if qualifier.is_some() && trait_args.rest_ref.is_some() {
+                return Err(syn::Error::new_spanned(sig, "rest_ref 与 qualifier 互斥"));
+            }
+            let qualifier = optional_literal(qualifier);
+            Some(quote!(#(#attrs)* #runtime::DiRestMethod::service(#name, #service, #qualifier)))
+        }
+    } else {
+        None
+    };
+    Ok((quote! { #(#attrs)* #sig { #body } }, requirement))
 }
 
 /// 业务作用：生成先选择 qualifier、再构造请求并解析响应的调用代码。

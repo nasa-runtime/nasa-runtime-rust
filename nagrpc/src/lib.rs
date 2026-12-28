@@ -1318,6 +1318,21 @@ impl ManagedServiceRegistry {
         &mut self,
         service: Box<dyn ManagedGrpcService>,
     ) -> Result<(), GrpcServerError> {
+        self.__register_pending_service(&mut Some(service))
+    }
+
+    /// 业务作用：验证登记合同后才接管服务，供持有登记锁的调用方在锁外释放拒绝项。
+    ///
+    /// 参数说明：
+    /// - `pending`：待登记且尚未加入 Router 的唯一服务所有权。
+    ///
+    /// 返回：成功时取走服务并提交元数据；拒绝时保留原登记与调用方的服务所有权。
+    #[doc(hidden)]
+    pub fn __register_pending_service(
+        &mut self,
+        pending: &mut Option<Box<dyn ManagedGrpcService>>,
+    ) -> Result<(), GrpcServerError> {
+        let service = pending.as_deref().expect("pending gRPC service");
         if service.codegen_abi() != CODEGEN_ABI {
             return Err(GrpcServerError::CodegenAbiMismatch);
         }
@@ -1332,7 +1347,7 @@ impl ManagedServiceRegistry {
         if self.names.contains(name) {
             return Err(GrpcServerError::DuplicateService);
         }
-        let descriptor = self.validate_descriptor(service.as_ref())?;
+        let descriptor = self.validate_descriptor(service)?;
         let next_methods = self
             .method_count
             .checked_add(service.methods().len())
@@ -1355,7 +1370,8 @@ impl ManagedServiceRegistry {
         self.descriptor_files.extend(descriptor.files);
         self.descriptor_symbols.extend(descriptor.symbols);
         self.method_count = next_methods;
-        self.services.push(service);
+        self.services
+            .push(pending.take().expect("validated gRPC service"));
         Ok(())
     }
 
@@ -1391,8 +1407,9 @@ impl ManagedServiceRegistry {
     /// 参数说明: 无。
     ///
     /// 返回：每个 service 仅能消费一次的路由输入，以及 health/reflection 使用的静态元数据。
-    fn into_services(self) -> Vec<Box<dyn ManagedGrpcService>> {
-        self.services
+    #[doc(hidden)]
+    pub fn __into_services(mut self) -> Vec<Box<dyn ManagedGrpcService>> {
+        std::mem::take(&mut self.services)
     }
 
     /// 业务作用：复验 descriptor 内确实存在本 service/method，并拒绝同文件或同 symbol 的不同定义。
@@ -1655,10 +1672,41 @@ impl MethodPolicyRuntime {
     }
 }
 
+/// 业务作用：隔离独立服务的析构，避免业务对象释放异常覆盖装配错误或阻断其它路由释放。
+///
+/// 参数说明：
+/// - `service`：已经移出 registry 或路由包装的唯一所有权。
+///
+/// 返回：正常释放时无返回值；析构异常仅记录稳定告警，不公开异常正文。
+fn release_managed_service<T>(service: T) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(service))) {
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+        {
+            std::mem::forget(payload);
+        }
+        tracing::error!("gRPC service extension panicked during release");
+    }
+}
+
+impl Drop for ManagedServiceRegistry {
+    /// 业务作用：在路由尚未取得服务时逐项撤销已登记的业务对象。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：释放剩余服务；已挂载的服务继续由各自的路由包装拥有。
+    fn drop(&mut self) {
+        for service in self.services.drain(..) {
+            release_managed_service(service);
+        }
+    }
+}
+
 /// generated server 的统一运行包装，保留 protobuf service name 并跨所有 service 共享资源门禁。
 #[doc(hidden)]
 pub struct ManagedService<S> {
-    inner: S,
+    /// 路由实例独立持有的服务；退出时从槽位取出后隔离释放。
+    inner: Option<S>,
     policy: GrpcServicePolicy,
     methods: &'static [GrpcMethodDescriptor],
 }
@@ -1678,10 +1726,21 @@ impl<S> ManagedService<S> {
         methods: &'static [GrpcMethodDescriptor],
     ) -> Self {
         Self {
-            inner,
+            inner: Some(inner),
             policy,
             methods,
         }
+    }
+}
+
+impl<S> Drop for ManagedService<S> {
+    /// 业务作用：在路由绑定失败或退出时保证本项服务析构不会截断其它路由的释放。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：正常释放当前路由实例；若业务析构展开则独立记录次要异常。
+    fn drop(&mut self) {
+        release_managed_service(self.inner.take());
     }
 }
 
@@ -2224,7 +2283,10 @@ where
     ///
     /// 返回：generated server 当前是否可受理下一条请求。
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(context)
+        self.inner
+            .as_mut()
+            .expect("routing service is owned")
+            .poll_ready(context)
     }
 
     /// 业务作用：按方法形态取得进程 RPC permit，并把 unary/streaming 全部运行边界包到请求与响应 body。
@@ -2357,7 +2419,11 @@ where
                 None,
             )
         });
-        let future = self.inner.call(request);
+        let future = self
+            .inner
+            .as_mut()
+            .expect("routing service is owned")
+            .call(request);
         Box::pin(async move {
             let completion = completion;
             let mut response = match tokio::time::timeout_at(deadline, future).await {
@@ -3085,7 +3151,7 @@ impl ServerPlan {
     /// 返回：成功得到唯一 shutdown owner 与一次性激活权；激活前仅为 Bound，丢弃激活权会关闭 listener。
     /// TCP backlog 可能完成连接建立，但未激活时不会 accept、处理协议或返回 health/RPC 响应。
     pub async fn bind(
-        self,
+        mut self,
         bind: SocketAddr,
     ) -> Result<(GrpcServerHandle, GrpcServerActivation), GrpcServerError> {
         // 所有部署边界必须在路由冻结与端口绑定前通过，防止部分可用的 listener 暴露业务。
@@ -3100,7 +3166,7 @@ impl ServerPlan {
             return Err(GrpcServerError::InvalidConfiguration);
         }
 
-        let services = self.registry.into_services();
+        let services = &self.registry.services;
         let service_names = services
             .iter()
             .map(|service| service.service_name())
@@ -3144,10 +3210,7 @@ impl ServerPlan {
             policy.clone(),
             &HEALTH_METHODS,
         ));
-        for service in services {
-            service.add_to_routes(&mut routes, limits, policy.clone());
-        }
-        if self.reflection_enabled {
+        let reflection = if self.reflection_enabled {
             // sealed registry 的 generated service name 是唯一 allowlist；业务无需再手工登记 descriptor，
             // descriptor 内未实际装配的相邻 service 会在 bind 前移除，不能通过 symbol 查询旁路暴露。
             let allowed_services = service_names.iter().copied().collect::<BTreeSet<_>>();
@@ -3169,11 +3232,18 @@ impl ServerPlan {
                 .map_err(|_| GrpcServerError::ReflectionBuildFailed)?
                 .max_decoding_message_size(limits.max_decoding_bytes)
                 .max_encoding_message_size(limits.max_encoding_bytes);
-            routes.add_service(ManagedService::new(
-                reflection,
-                policy.clone(),
-                &REFLECTION_METHODS,
-            ));
+            Some(reflection)
+        } else {
+            None
+        };
+
+        // 只有反射与方法门禁通过后才逐项移交路由；后续绑定失败时由路由隔离释放。
+        self.registry.services.reverse();
+        while let Some(service) = self.registry.services.pop() {
+            service.add_to_routes(&mut routes, limits, policy.clone());
+        }
+        if let Some(reflection) = reflection {
+            routes.add_service(ManagedService::new(reflection, policy, &REFLECTION_METHODS));
         }
 
         GrpcServerHandle::bind_managed(
@@ -3274,6 +3344,23 @@ impl GrpcServerObserver {
     /// 返回：Bound、Running、Draining、Closed 或 Failed 的原子快照。
     pub fn state(&self) -> GrpcServerState {
         GrpcServerState::decode(self.state.load(Ordering::Acquire))
+    }
+
+    /// 业务作用：在 listener 的接流状态锁内提交发现启动证据。
+    ///
+    /// 参数说明：
+    /// - `confirm`：运行态下执行的同步确认动作，不得重入 listener 状态锁。
+    ///
+    /// 返回：仅 Running 时执行动作；状态发布与本次确认串行。
+    #[doc(hidden)]
+    pub fn with_discovery_running(&self, confirm: impl FnOnce()) {
+        let _gate = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.state() == GrpcServerState::Running {
+            confirm();
+        }
     }
 
     /// 业务作用：一次取得受理、在途与失败的同时刻快照，供导出面生成互相自洽的指标样本。

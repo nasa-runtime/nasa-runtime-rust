@@ -52,6 +52,7 @@ mod health;
 mod metric_catalog;
 mod metrics;
 mod runtime_metrics;
+mod thread_exit;
 mod trace;
 pub use close_report::{
     CloseConsumers, CloseLane, CloseReport, CloseResourceState, CloseWaitOutcome,
@@ -231,9 +232,10 @@ pub(crate) struct KafkaProxyInner {
     pub(crate) groups: std::sync::RwLock<
         std::collections::BTreeMap<String, Arc<consumer::supervisor::GroupHandle>>,
     >,
+    pub(crate) pending_starts: std::sync::Mutex<Vec<Arc<consumer::registry::PendingStartup>>>,
     /// consumer 启动握手与 shutdown 初始快照的异步线性化门。
     pub(crate) consumer_lifecycle_gate: tokio::sync::Mutex<()>,
-    /// 本运行时持有的静态收集激活租约；shutdown 成功进入 Stopped 后释放。
+    /// 静态收集激活租约；只有消费线程和 DLT 责任均已结算的收割方可归还占位。
     pub(crate) collected_lease: std::sync::Mutex<Option<String>>,
     /// 业务可见 `KafkaProxy` 句柄数；owner 持有的内部 Arc 不计入。
     external_handles: AtomicUsize,
@@ -322,9 +324,33 @@ impl KafkaProxyInner {
             })
     }
 
+    /// 业务作用：将本次消费者启动尝试的退出统计归并到运行时关闭报告。
+    ///
+    /// 参数说明：
+    /// - `attempt`：要结算并移出待启动列表的本次尝试。
+    ///
+    /// 返回：找到同一个尝试时合并其退出统计并移除记录；重复结算没有副作用。
+    fn finish_pending_start(&self, attempt: &Arc<consumer::registry::PendingStartup>) {
+        let mut pending = self
+            .pending_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 在同一待启动列表锁内归并再移除，避免关闭观察者丢失或重复累计退出事实。
+        if let Some(index) = pending.iter().position(|item| Arc::ptr_eq(item, attempt)) {
+            let mut totals = self
+                .stopped_consumers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for owner in pending[index].snapshot().values().flatten() {
+                totals.add(&owner.close_report());
+            }
+            pending.remove(index);
+        }
+    }
+
     /// 业务作用：判断是否仍允许外部发布入口取得资格。
     ///
-    /// 参数说明：无。
+    /// 参数说明: 无。
     ///
     /// 返回：Created 或 Running 时通过本次检查，关闭中或已停止时返回生命周期错误；不预留 lane 额度，实际准入仍须由 lane 复验。
     ///
@@ -341,34 +367,38 @@ impl KafkaProxyInner {
     }
 }
 
-impl Drop for KafkaProxyInner {
-    /// 业务作用：外部句柄已全部离开且 owner 线程真正退出后兜底归还 collected lease。
-    ///
-    /// 正常 shutdown 会提前取走租约；这里覆盖调用方漏掉显式 shutdown 的 best-effort
-    /// 路径，释放时机仍晚于所有 owner 持有的内部 `Arc<KafkaProxyInner>`。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：取走并释放仍持有的静态收集激活租约；租约已被显式关闭取走时不重复释放，不承担交付排空。
-    fn drop(&mut self) {
-        let lease = self
-            .collected_lease
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(client) = lease {
-            consumer::registry::release_activation(&client);
+/// 业务作用：把消费组已不可继续等待的就绪状态转换为启动错误。
+///
+/// 参数说明：
+/// - `status`：按当前就绪条件计算的消费组状态及健康详情。
+///
+/// 返回：崩溃、降级或停止返回带组信息的错误；仍可继续观察就绪时成功。
+fn check_ready_terminal(status: &ReadyStatus) -> Result<()> {
+    match status.reason {
+        ReadyReason::Crashed => Err(NafkaError::GroupFatal {
+            group: status.health.group.clone(),
+            message: status
+                .health
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "owner 已崩溃".into()),
+        }),
+        ReadyReason::Degraded | ReadyReason::Stopping | ReadyReason::Stopped => {
+            Err(NafkaError::Lifecycle(format!(
+                "group `{}` 无法满足 Ready: {:?}",
+                status.health.group, status.reason
+            )))
         }
+        _ => Ok(()),
     }
 }
 
-/// 业务作用：将生命周期字节转换为稳定诊断文本。
+/// 业务作用：将 Kafka 运行时的生命周期状态转换为诊断名称。
 ///
 /// 参数说明：
+/// - `value`：从生命周期状态原子值读取的字节。
 ///
-/// - `value`: 原子状态中的整数值。
-///
-/// 返回：四个已定义生命周期的固定名称，其它值返回 Unknown；仅供诊断，不据此授予操作权限。
+/// 返回：已知状态的固定名称，未知值返回 `Unknown`。
 fn lifecycle_name(value: u8) -> &'static str {
     match value {
         0 => "Created",
@@ -426,10 +456,7 @@ impl Drop for KafkaProxy {
             if matches!(state, Lifecycle::Created | Lifecycle::Running) {
                 let _ = self.inner.transition(state, Lifecycle::ShuttingDown);
             }
-            let groups = managed
-                .iter()
-                .map(|(name, handle)| (name.clone(), Arc::clone(handle)))
-                .collect::<Vec<_>>();
+            let groups = managed.values().cloned().collect::<Vec<_>>();
             (state, groups)
         };
         if state == Lifecycle::Stopped {
@@ -442,15 +469,40 @@ impl Drop for KafkaProxy {
                 lane.begin_draining();
             }
         }
-        let failed: Vec<String> = groups
-            .into_iter()
-            .filter_map(|(name, handle)| (!handle.request_stop_best_effort()).then_some(name))
-            .collect();
-        tracing::warn!(
-            client = self.inner.config.client_name,
-            groups_with_full_stop_queue = ?failed,
-            "KafkaProxy 最后一个外部句柄已 Drop；仅发送 best-effort stop，未执行 producer flush"
-        );
+        self.request_consumer_stop();
+        let client = self
+            .inner
+            .collected_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(client) = client {
+            let dispatcher = self.inner.dlt_dispatcher.get().cloned();
+            let pending = self.pending_consumer_starts();
+            if std::thread::Builder::new()
+                .name("nafka-lease-reaper".into())
+                .spawn(move || {
+                    for handle in groups {
+                        handle.join_blocking();
+                    }
+                    // 最后公开句柄退出时启动入口均已结束，已回填的候选槽仍须提供真实 join 证明。
+                    for startup in pending {
+                        let slots = startup.snapshot();
+                        for owner in slots.values().flatten() {
+                            owner.join_blocking();
+                        }
+                    }
+                    // owner 退出后旧分配仍可能持有死信责任，等任务和信封归还后才开放同名激活。
+                    if let Some(dispatcher) = dispatcher {
+                        dispatcher.wait_idle_blocking();
+                    }
+                    consumer::registry::release_activation(&client);
+                })
+                .is_err()
+            {
+                tracing::error!("failed to start static consumer lease reaper");
+            }
+        }
     }
 }
 
@@ -568,6 +620,7 @@ impl KafkaProxy {
             transfers: transfer::dependencies::TransferRegistry::default(),
             dlt_dispatcher: OnceLock::new(),
             groups: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+            pending_starts: std::sync::Mutex::new(Vec::new()),
             consumer_lifecycle_gate: tokio::sync::Mutex::new(()),
             collected_lease: std::sync::Mutex::new(None),
             external_handles: AtomicUsize::new(1),
@@ -775,27 +828,8 @@ impl KafkaProxy {
                     missing.push(status);
                 }
             }
-            // 每轮完整采样；保护态优先退出，不能因另一组仍在 join 而拖到总期限。
             for status in &missing {
-                if status.reason == ReadyReason::Crashed {
-                    return Err(NafkaError::GroupFatal {
-                        group: status.health.group.clone(),
-                        message: status
-                            .health
-                            .last_error
-                            .clone()
-                            .unwrap_or_else(|| "owner 已崩溃".into()),
-                    });
-                }
-                if matches!(
-                    status.reason,
-                    ReadyReason::Degraded | ReadyReason::Stopping | ReadyReason::Stopped
-                ) {
-                    return Err(NafkaError::Lifecycle(format!(
-                        "group `{}` 无法满足 Ready: {:?}",
-                        status.health.group, status.reason
-                    )));
-                }
+                check_ready_terminal(status)?;
             }
             if missing.is_empty() {
                 for (group, _, _) in &handles {
@@ -831,21 +865,70 @@ impl KafkaProxy {
         }
     }
 
+    /// Samples the current group table and derives readiness from the same health values.
+    #[doc(hidden)]
+    pub fn snapshot_groups_readiness(
+        &self,
+        requirements: &[(String, ReadyRequirement)],
+    ) -> Result<Vec<ReadyStatus>> {
+        let groups = self
+            .inner
+            .groups
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self
+            .inner
+            .consumers_stop_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(NafkaError::Lifecycle("consumer admission is closed".into()));
+        }
+        if requirements.len() != groups.len() {
+            return Err(NafkaError::Lifecycle(
+                "consumer group table changed before Ready".into(),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let statuses = requirements
+            .iter()
+            .map(|(group, requirement)| {
+                requirement.validate()?;
+                if !seen.insert(group) {
+                    return Err(NafkaError::Config(
+                        "Ready group names must be unique".into(),
+                    ));
+                }
+                let handle = groups
+                    .get(group)
+                    .ok_or_else(|| NafkaError::NoSuchGroup(group.clone()))?;
+                Ok(ReadyStatus::evaluate(
+                    &self.config().client_name,
+                    requirement.clone(),
+                    handle.health(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for status in &statuses {
+            check_ready_terminal(status)?;
+        }
+        Ok(statuses)
+    }
+
     /// 业务作用：同步封闭消费登记并通知全部已接纳任务永久停止，保留收尾依赖。
     ///
     /// 参数说明: 无。
     ///
     /// 返回：发布停止意图，不等待退出、不释放租约或原文；调用 stop_consumers_until 或 shutdown_until 取得实际退出结论。
     pub fn request_consumer_stop(&self) {
-        self.inner
-            .consumers_stop_requested
-            .store(true, Ordering::Release);
         let groups = {
             let groups = self
                 .inner
                 .groups
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.inner
+                .consumers_stop_requested
+                .store(true, Ordering::Release);
             if self.inner.lifecycle() == Lifecycle::Stopped {
                 return;
             }
@@ -858,6 +941,15 @@ impl KafkaProxy {
             groups.values().cloned().collect::<Vec<_>>()
         };
         // 先撤销所有槽的派发和确认，再通知有限任务；等待预算为零也不能继续接纳业务。
+        for attempt in self
+            .inner
+            .pending_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            attempt.abort();
+        }
         for group in groups {
             group.request_permanent_stop();
         }
@@ -913,7 +1005,7 @@ impl KafkaProxy {
         let replays = self.inner.replays.stop();
         let transactions = self.inner.transactions.stop();
         let groups = self.managed_groups();
-        let failed_groups = stop_managed_groups(&groups, deadline).await;
+        let failed_groups = self.stop_group_snapshot(&groups, deadline).await;
         let mut failed_replays = replay::runtime::drain(&replays, deadline).await;
         failed_replays.extend(transfer::dependencies::drain(&transfers, deadline).await);
         failed_replays.extend(transaction::runtime::drain(&transactions, deadline).await);
@@ -982,7 +1074,7 @@ impl KafkaProxy {
         failed_replays.extend(transaction::runtime::drain(&transactions, deadline).await);
         if !failed_replays.is_empty() {
             let groups = self.managed_groups();
-            let failed_groups = stop_managed_groups(&groups, deadline).await;
+            let failed_groups = self.stop_group_snapshot(&groups, deadline).await;
             return Err(NafkaError::ReplayShutdownTimeout {
                 tasks: failed_replays,
                 groups: failed_groups,
@@ -1011,7 +1103,7 @@ impl KafkaProxy {
         }
 
         let groups = self.managed_groups();
-        let failed_groups = stop_managed_groups(&groups, deadline).await;
+        let failed_groups = self.stop_group_snapshot(&groups, deadline).await;
         if failed_groups.is_empty() {
             // 实际死信任务退出前不能释放消费身份或关闭其内部发布依赖。
             if let Some(dispatcher) = self.inner.dlt_dispatcher.get() {
@@ -1074,19 +1166,11 @@ impl KafkaProxy {
             closing.clone()
         };
         if let Some(closing) = admin_close {
-            if !closing.await_closed(deadline).await {
-                return Err(NafkaError::AdminShutdownTimeout {
-                    resource_holders: closing.resource_holders(),
-                });
-            }
+            closing.await_closed(deadline).await?;
         }
         // 业务资源已退出后再关闭观测；队列可丢弃，正在执行的用户代码仍需真实返回。
         self.inner.metrics.close();
-        if !self.inner.metrics.await_closed(deadline).await {
-            return Err(NafkaError::MetricsShutdownTimeout {
-                active: self.inner.metrics.stats().active,
-            });
-        }
+        self.inner.metrics.await_closed(deadline).await?;
         self.inner
             .transition(Lifecycle::ShuttingDown, Lifecycle::Stopped)?;
         Ok(())
@@ -1122,11 +1206,66 @@ impl KafkaProxy {
             .expect("connect 必须冻结 producer lane 表")
     }
 
-    /// 业务作用：快照当前受管 group，供持有生命周期门的停机路径并发等待。
+    /// 业务作用：并发停止正式组与候选启动，按实际退出证明结算候选责任。
+    ///
+    /// 参数说明：
+    /// - `groups`：持有生命周期门期间取得的正式消费组快照。
+    /// - `deadline`：候选和正式组共用的停机截止点。
+    ///
+    /// 返回：等待失败或缺少退出证明的组名，排序并去重；已证明退出的候选从待结算目录移除。
+    async fn stop_group_snapshot(
+        &self,
+        groups: &[(String, Arc<consumer::supervisor::GroupHandle>)],
+        deadline: Instant,
+    ) -> Vec<String> {
+        let pending = self.pending_consumer_starts();
+        let states = pending
+            .iter()
+            .map(|attempt| attempt.snapshot())
+            .collect::<Vec<_>>();
+        let pending_wait = futures::future::join_all(
+            states
+                .iter()
+                .flat_map(|group_map| group_map.iter())
+                .flat_map(|(name, owners)| {
+                    owners.iter().map(move |owner| async move {
+                        let result = owner.stop_until(deadline).await;
+                        pending_consumer_exit(name, result, owner.exited())
+                    })
+                }),
+        );
+        let (mut failed, pending_results) =
+            futures::future::join(stop_managed_groups(groups, deadline), pending_wait).await;
+        failed.extend(pending_results.into_iter().flatten());
+        failed.sort_unstable();
+        failed.dedup();
+        for (attempt, groups) in pending.iter().zip(states) {
+            // 所有候选线程均给出退出证明后才能清除原尝试，超时的责任留给后续收割。
+            if groups.values().flatten().all(|owner| owner.exited()) {
+                self.inner.finish_pending_start(attempt);
+            }
+        }
+        failed
+    }
+
+    /// 业务作用：让显式停机与最后句柄的收割线程观察同一候选启动目录。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：保留候选槽和退出凭据的副本；已结算的候选无需等待。
+    fn pending_consumer_starts(&self) -> Vec<Arc<consumer::registry::PendingStartup>> {
+        self.inner
+            .pending_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// 业务作用：快照当前正式消费组，供持有生命周期门的停机路径并发等待。
     ///
     /// 参数说明：无。
     ///
-    /// 返回：按 resolved group id 排序的句柄副本；句柄只延长 owner 观察期，不转移所有权。
+    /// 返回：按组标识排序的共享句柄；读取快照不转移停机责任。
     fn managed_groups(&self) -> Vec<(String, Arc<consumer::supervisor::GroupHandle>)> {
         self.inner
             .groups
@@ -1137,7 +1276,7 @@ impl KafkaProxy {
             .collect()
     }
 
-    /// 业务作用：在全部 owner 已确认退出后清理 consumer 侧可见状态。
+    /// 业务作用：在全部 owner 和 DLT 责任已结算后清理 consumer 侧可见状态。
     ///
     /// 参数说明：无。
     ///
@@ -1182,7 +1321,7 @@ impl KafkaProxy {
     ///
     /// 返回：只包含稳定 group/lane 或回放任务名称的超时类别，不包含 broker 或凭据。
     fn shutdown_timeout_snapshot(&self, include_lanes: bool) -> NafkaError {
-        let groups = self
+        let mut groups: Vec<_> = self
             .inner
             .groups
             .read()
@@ -1190,6 +1329,19 @@ impl KafkaProxy {
             .keys()
             .cloned()
             .collect();
+        for attempt in self
+            .inner
+            .pending_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+        {
+            let (owners, spawning) = attempt.report_snapshot();
+            groups.extend(owners.into_keys());
+            groups.extend(spawning);
+        }
+        groups.sort_unstable();
+        groups.dedup();
         let mut tasks = self.inner.replays.pending_names();
         tasks.extend(self.inner.transfers.pending_names());
         if !tasks.is_empty() {
@@ -1222,16 +1374,22 @@ async fn stop_managed_groups(
     groups: &[(String, Arc<consumer::supervisor::GroupHandle>)],
     deadline: Instant,
 ) -> Vec<String> {
-    let results = futures::future::join_all(
-        groups
-            .iter()
-            .map(|(_name, handle)| handle.stop_until(deadline)),
-    )
-    .await;
-    groups
-        .iter()
-        .map(|(name, _)| name.clone())
-        .zip(results)
-        .filter_map(|(name, result)| result.err().map(|_| name))
-        .collect()
+    futures::future::join_all(groups.iter().map(|(name, handle)| async move {
+        let result = handle.stop_until(deadline).await;
+        pending_consumer_exit(name, result, handle.exited())
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn pending_consumer_exit(group: &str, result: Result<()>, exited: bool) -> Option<String> {
+    if !exited {
+        return Some(group.to_owned());
+    }
+    if matches!(result, Err(NafkaError::GroupFatal { .. })) {
+        tracing::error!(group, "consumer owner exited after a thread failure");
+    }
+    None
 }

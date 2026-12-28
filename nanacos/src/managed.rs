@@ -584,6 +584,27 @@ impl ManagedNacos {
     }
 }
 
+impl ManagedNacos {
+    async fn delete_registration(
+        &self,
+        plan: &RegistrationPlan,
+        admission: Option<&dyn WriteAdmission>,
+    ) -> Result<()> {
+        if self.owned_instance(plan).await?.is_none() {
+            return Ok(());
+        }
+        let _: String = self
+            .call(
+                Method::DELETE,
+                "v3/client/ns/instance",
+                self.instance_params(plan)?,
+                admission,
+            )
+            .await?;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl ManagedProvider for ManagedNacos {
     /// 业务作用：声明 Nacos 命名读写与后端健康证据能力。
@@ -827,18 +848,15 @@ impl ManagedProvider for ManagedNacos {
     ///
     /// 返回：已缺失或删除成功；Nacos 无条件删除 API 不提供跨进程 CAS 保证。
     async fn deregister(&self, plan: &RegistrationPlan) -> Result<()> {
-        if self.owned_instance(plan).await?.is_none() {
-            return Ok(());
-        }
-        let _: String = self
-            .call(
-                Method::DELETE,
-                "v3/client/ns/instance",
-                self.instance_params(plan)?,
-                None,
-            )
-            .await?;
-        Ok(())
+        self.delete_registration(plan, None).await
+    }
+
+    async fn deregister_admitted(
+        &self,
+        plan: &RegistrationPlan,
+        admission: &dyn WriteAdmission,
+    ) -> Result<()> {
+        self.delete_registration(plan, Some(admission)).await
     }
 
     /// 业务作用：释放本连接 HTTP 池和 token，不留下独立续约任务。

@@ -6103,6 +6103,9 @@ pub(crate) struct SagaRuntimeState {
     pending: Mutex<Option<SagaApplicationPlan>>,
     sealed: AtomicBool,
     lifecycle: AtomicU8,
+    /// Saga 恢复入口的启动确认与组件停机使用同一边界。
+    #[cfg(feature = "discovery-runtime")]
+    discovery_lifecycle: Mutex<()>,
     catalog_authority: catalog_authority::CatalogAuthority,
     result_authority: catalog_authority::CatalogAuthority,
     security: OnceLock<Arc<security::SagaSecurityState>>,
@@ -6139,6 +6142,8 @@ impl SagaRuntimeState {
             pending: Mutex::new(None),
             sealed: AtomicBool::new(false),
             lifecycle: AtomicU8::new(0),
+            #[cfg(feature = "discovery-runtime")]
+            discovery_lifecycle: Mutex::new(()),
             catalog_authority: catalog_authority::CatalogAuthority::new(),
             result_authority: catalog_authority::CatalogAuthority::new(),
             security: OnceLock::new(),
@@ -6256,6 +6261,11 @@ impl SagaRuntimeState {
                     "saga command handlers were already published",
                 )
             })?;
+        #[cfg(feature = "discovery-runtime")]
+        let _discovery_lifecycle = self
+            .discovery_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.lifecycle.store(1, Ordering::Release);
         Ok(orchestrator)
     }
@@ -6351,6 +6361,23 @@ impl SagaRuntimeState {
         }
     }
 
+    /// 业务作用：在 Saga 恢复入口仍处于运行保护范围时提交发现启动证据。
+    ///
+    /// 参数说明：
+    /// - `confirm`：确认本地生命周期后执行的同步提交动作。
+    ///
+    /// 返回：运行中执行动作；组件启停与确认串行，未运行时拒绝提交。
+    #[cfg(feature = "discovery-runtime")]
+    pub(crate) fn with_discovery_running(&self, confirm: impl FnOnce()) {
+        let _gate = self
+            .discovery_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.lifecycle.load(Ordering::Acquire) == 1 {
+            confirm();
+        }
+    }
+
     /// 业务作用：复验生命周期与 Catalog 确认期限，防止失去快照资格或停机后继续接收新推进请求。
     ///
     /// 参数说明: 无。
@@ -6409,7 +6436,15 @@ impl SagaRuntimeState {
     ///
     /// 返回：无；Release 发布保证后续能力读取观察到停机态。
     fn stop(&self) {
+        #[cfg(feature = "discovery-runtime")]
+        let discovery_gate = self
+            .discovery_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 恢复入口先失去启动确认资格，再撤销结果处理权。
         self.lifecycle.store(2, Ordering::Release);
+        #[cfg(feature = "discovery-runtime")]
+        drop(discovery_gate);
         self.result_authority.revoke();
     }
 }
@@ -6423,7 +6458,6 @@ pub(crate) struct SagaComponent {
     definition_publish_contributor: Option<ReadinessContributor>,
     #[cfg(any(feature = "saga-redis-stream", feature = "saga-redis-stream-pgsql"))]
     stream_contributor: Option<ReadinessContributor>,
-    critical_task: Option<ApplicationFuture<'static>>,
 }
 
 impl SagaComponent {
@@ -6441,7 +6475,6 @@ impl SagaComponent {
             definition_publish_contributor: None,
             #[cfg(any(feature = "saga-redis-stream", feature = "saga-redis-stream-pgsql"))]
             stream_contributor: None,
-            critical_task: None,
         }
     }
 
@@ -13778,7 +13811,7 @@ impl ApplicationComponent for SagaComponent {
                     // 移交成功后计划不再保留第二个可替换的发布权威。
                     if !plan.outboxes.is_empty() {
                         for outbox in plan.take_outbox_plans()? {
-                            application.outbox_runtime().configure(outbox)?;
+                            application.outbox_runtime().configure(&mut Some(outbox))?;
                         }
                     } else if settings.role != Some(SagaRole::Client) {
                         return Err(saga_error(
@@ -13858,11 +13891,16 @@ impl ApplicationComponent for SagaComponent {
                         )
                     })?;
                 if let Some(publish) = definition_publish {
-                    self.critical_task = Some(Box::pin(run_definition_publish_loop(
-                        application.clone(),
-                        publish,
-                        definition_contributor,
-                    )));
+                    if context.stages_critical_tasks() {
+                        context.stage_critical_task(
+                            "saga-runtime-loops",
+                            Box::pin(run_definition_publish_loop(
+                                application.clone(),
+                                publish,
+                                definition_contributor,
+                            )),
+                        )?;
+                    }
                 } else {
                     definition_contributor.observe(
                         DependencyState::Ready,
@@ -14295,23 +14333,14 @@ impl ApplicationComponent for SagaComponent {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-            self.critical_task = (!tasks.is_empty())
-                .then(|| Box::pin(run_saga_supervised_loops(tasks)) as ApplicationFuture<'static>);
+            if !tasks.is_empty() {
+                context.stage_critical_task(
+                    "saga-runtime-loops",
+                    Box::pin(run_saga_supervised_loops(tasks)),
+                )?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：把唯一 durable timer 轮询任务移交 Runner 监督。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：托管 Orchestrator 时首次调用返回任务；纯参与方或重复调用返回 `None`。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        // 标签固定:任务内容(timer/stream 消费)由 Ready 阶段组装,Runner 只看单一
-        // 受监督入口;任一内部循环异常退出都会以本任务失败触发统一停机。
-        self.critical_task
-            .take()
-            .map(|task| ("saga-runtime-loops", task))
     }
 }
 

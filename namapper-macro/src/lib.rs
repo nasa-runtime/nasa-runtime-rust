@@ -575,6 +575,8 @@ impl TxMode {
 ///
 /// 这些配置会作为所有方法的默认值,方法级属性可以覆盖 datasource、缓存、事务和校验等策略。
 struct TraitArgs {
+    resource: bool,
+    resource_name: Option<LitStr>,
     key: Option<String>,
     datasource: Option<String>,
     cache: bool,
@@ -596,6 +598,8 @@ impl Default for TraitArgs {
     /// 返回：返回启用普通缓存、禁用事务内缓存和严格参数检查、错误绕过且没有数据源、TTL、codec 或失效依赖的选项。
     fn default() -> Self {
         Self {
+            resource: false,
+            resource_name: None,
             key: None,
             datasource: None,
             cache: true,
@@ -744,6 +748,7 @@ struct DynamicSqlPlan {
 ///
 /// 汇总 SQL 类型、规范化 SQL、绑定参数、动态 SQL 节点、事务模式、缓存策略和返回值提取方式。
 struct MethodPlan {
+    managed: bool,
     method: TraitItemFn,
     kind: SqlKind,
     normalized_sql: String,
@@ -841,6 +846,18 @@ fn mapper_impl(
     for item in items {
         match item {
             TraitItem::Fn(method) => {
+                if trait_args.resource
+                    && !method.sig.receiver().is_some_and(|receiver| {
+                        receiver.reference.is_some()
+                            && receiver.mutability.is_none()
+                            && receiver.colon_token.is_none()
+                    })
+                {
+                    return Err(syn::Error::new_spanned(
+                        &method.sig,
+                        "Mapper resource 方法需要 &self",
+                    ));
+                }
                 let plan = plan_method(method, &trait_args, backend)?;
                 let mut cleaned = plan.method.clone();
                 cleaned.attrs.retain(|attr| SqlKind::of(attr).is_none());
@@ -859,9 +876,15 @@ fn mapper_impl(
         ));
     }
 
-    let has_cached_query = plans
+    let cached_methods = plans
         .iter()
-        .any(|plan| plan.kind.is_query() && plan.cache && !plan.flush_cache);
+        .filter(|plan| plan.kind.is_query() && plan.cache && !plan.flush_cache)
+        .map(|plan| {
+            let attrs = method_cfg(&plan.method.attrs)?;
+            Ok(quote!(#(#attrs)* ()))
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
+    let has_cached_query = quote!(!(&[#(#cached_methods),*] as &[()]).is_empty());
     let clear_also = cache_reference_array_tokens(
         &trait_args.clear_also,
         backend,
@@ -904,10 +927,13 @@ fn mapper_impl(
             TxMode::Never => "never",
         };
         let sql = &plan.normalized_sql;
+        let attrs = method_cfg(&plan.method.attrs)?;
         method_metadata.push(quote! {
+            #(#attrs)*
             static #method_meta: #root::observability::MapperMethodMeta = #root::observability::MapperMethodMeta::new(
                 concat!(module_path!(), "::", stringify!(#trait_ident), "::", stringify!(#method)),
                 concat!(module_path!(), "::", stringify!(#trait_ident)), #driver, #datasource, #operation, #tx_mode, #sql);
+            #(#attrs)*
             #[#root::__private::linkme::distributed_slice(#root::observability::MAPPER_METHOD_META)]
             #[linkme(crate = #root::__private::linkme)]
             static #registration: &'static #root::observability::MapperMethodMeta = &#method_meta;
@@ -915,10 +941,15 @@ fn mapper_impl(
         impl_methods.push(gen_method(&root, &key_expr, plan, &method_meta)?);
     }
 
+    let datasources = plans
+        .iter()
+        .map(|plan| {
+            let guards = method_cfg(&plan.method.attrs)?;
+            let name = plan.datasource.as_deref().unwrap_or("default");
+            Ok(quote!(#(#guards)* #name))
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
     let (source_field, source_init, source_builder) = if backend == MapperBackend::Sqlite {
-        let datasources = plans
-            .iter()
-            .map(|plan| plan.datasource.as_deref().unwrap_or("default"));
         (
             quote!(datasource: #root::SourceBinding,),
             quote!(datasource: #root::SourceBinding::default(),),
@@ -930,10 +961,32 @@ fn mapper_impl(
                 ///
                 /// 返回：来源名在声明集合内且绑定槽接受该身份时返回 client；未声明或身份冲突时失败。
                 pub fn with_datasource(self, source: #root::SqliteDataSource) -> #root::__private::anyhow::Result<Self> {
-                    if ![#(#datasources),*].contains(&source.name()) {
+                    if !(&[#(#datasources),*] as &[&str]).contains(&source.name()) {
                         return Err(#root::__private::anyhow::anyhow!("SQLite source name is not declared by this Mapper"));
                     }
                     self.datasource.bind(source)?;
+                    Ok(self)
+                }
+            },
+        )
+    } else if trait_args.resource {
+        (
+            quote!(datasource: ::core::option::Option<::std::collections::BTreeMap<::std::string::String, #root::MapperSource>>,),
+            quote!(datasource: ::core::option::Option::None,),
+            quote! {
+                fn __bind_managed(mut self, sources: ::std::vec::Vec<#root::MapperSource>) -> #root::__private::anyhow::Result<Self> {
+                    let mut bound = ::std::collections::BTreeMap::new();
+                    for source in sources {
+                        if bound.insert(source.name().to_owned(), source).is_some() {
+                            return Err(#root::__private::anyhow::anyhow!("duplicate managed Mapper source"));
+                        }
+                    }
+                    let expected: ::std::collections::BTreeSet<&str> =
+                        (&[#(#datasources),*] as &[&str]).iter().copied().collect();
+                    if self.datasource.is_some() || !expected.into_iter().eq(bound.keys().map(|name| name.as_str())) {
+                        return Err(#root::__private::anyhow::anyhow!("invalid managed Mapper source set"));
+                    }
+                    self.datasource = ::core::option::Option::Some(bound);
                     Ok(self)
                 }
             },
@@ -944,6 +997,68 @@ fn mapper_impl(
             TokenStream2::new(),
             TokenStream2::new(),
         )
+    };
+
+    let descriptor = if trait_args.resource {
+        let runtime = nasa_macro_support::runtime_root("application", "napp")
+            .map_err(|error| syn::Error::new(trait_ident.span(), error))?;
+        let (driver, sources) = match backend {
+            MapperBackend::MySql => (format_ident!("mysql"), format_ident!("mysql_sources")),
+            MapperBackend::PostgreSql => (format_ident!("pgsql"), format_ident!("pg_sources")),
+            MapperBackend::Sqlite => (format_ident!("sqlite"), format_ident!("sqlite_sources")),
+        };
+        let requirements = plans
+            .iter()
+            .map(|plan| {
+                let attrs = method_cfg(&plan.method.attrs)?;
+                let datasource = plan.datasource.as_deref().unwrap_or("default");
+                let method = plan.method.sig.ident.to_string();
+                Ok(quote!(#(#attrs)* #runtime::DiSource::#driver(#datasource, #method)))
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+        let name = trait_args.resource_name.as_ref().map_or_else(
+            || quote!(::core::option::Option::None),
+            |name| quote!(::core::option::Option::Some(#name)),
+        );
+        let bind = if backend == MapperBackend::Sqlite {
+            quote! {
+                for source in args.#sources()? {
+                    value = value.with_datasource(source).map_err(|_| args.binding_error("SQLite"))?;
+                }
+            }
+        } else {
+            quote! {
+                value = value.__bind_managed(args.#sources()?).map_err(|_| args.binding_error(::core::stringify!(#driver)))?;
+            }
+        };
+        let arc = quote!(::std::sync::Arc);
+        quote! {
+            const _: () = {
+                fn build(args: #runtime::DiInputs<'_>) -> #runtime::ApplicationFuture<'_, #runtime::DiOutput> {
+                    ::std::boxed::Box::pin(async move {
+                        let mut value = #client_ident::new();
+                        if let ::core::option::Option::Some(cache) = args.mapper_l2::<#arc<dyn #root::MapperL2Cache>>()? {
+                            value = value.with_l2_cache(cache);
+                        }
+                        #bind
+                        let client = #arc::new(value);
+                        let api: #arc<dyn #trait_ident> = client.clone();
+                        ::core::result::Result::Ok(#runtime::DiOutput::new(client).__with_alias(api))
+                    })
+                }
+                #[#runtime::__private::linkme::distributed_slice(#runtime::COLLECTED_COMPONENTS)]
+                #[linkme(crate = #runtime::__private::linkme)]
+                static DESCRIPTOR: #runtime::DiDescriptor = #runtime::DiDescriptor::__new(
+                    ::core::concat!(::core::env!("CARGO_PKG_NAME"), "@", ::core::env!("CARGO_PKG_VERSION"),
+                        "::", ::core::module_path!(), "::", ::core::stringify!(#trait_ident)),
+                    ::core::concat!(::core::file!(), ":", ::core::line!(), ":", ::core::column!()),
+                    #runtime::DiKeySpec::of::<#arc<#client_ident>>(#name), &[], None, build,
+                ).__with_alias(#runtime::DiKeySpec::of::<#arc<dyn #trait_ident>>(#name))
+                    .__with_mapper(&[#(#requirements),*], #has_cached_query);
+            };
+        }
+    } else {
+        TokenStream2::new()
     };
 
     let expanded = quote! {
@@ -1015,6 +1130,7 @@ fn mapper_impl(
         impl #trait_ident for #client_ident {
             #(#impl_methods)*
         }
+        #descriptor
     };
     Ok(expanded)
 }
@@ -1036,6 +1152,19 @@ fn parse_trait_args(attr: TokenStream2) -> syn::Result<TraitArgs> {
             .map(|ident| ident.to_string())
             .unwrap_or_default();
         match key.as_str() {
+            "resource" if !args.resource => args.resource = true,
+            "name" if args.resource_name.is_none() => {
+                let value = meta.value()?.parse::<LitStr>()?;
+                let spelling = value.value();
+                if spelling.trim().is_empty() {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "Mapper resource 名称不能为空",
+                    ));
+                }
+                args.resource_name = Some(LitStr::new(spelling.trim(), value.span()));
+            }
+            "resource" | "name" => return Err(meta.error("重复的 Mapper resource 参数")),
             "key" => args.key = Some(meta.value()?.parse::<LitStr>()?.value()),
             "datasource" => {
                 let lit = meta.value()?.parse::<LitStr>()?;
@@ -1064,6 +1193,12 @@ fn parse_trait_args(attr: TokenStream2) -> syn::Result<TraitArgs> {
         Ok(())
     });
     Parser::parse2(parser, attr)?;
+    if args.resource_name.is_some() && !args.resource {
+        return Err(syn::Error::new_spanned(
+            &args.resource_name,
+            "Mapper name 仅适用于 resource 模式",
+        ));
+    }
     Ok(args)
 }
 /// 业务作用：完成 Mapper 宏 `plan_method` 的编译期转换步骤，并把失败定位到调用方源码。
@@ -1246,6 +1381,7 @@ fn plan_method(
     }
 
     Ok(MethodPlan {
+        managed: trait_args.resource,
         method,
         kind,
         normalized_sql,
@@ -3662,6 +3798,55 @@ fn collect_tokens_used_params(
         }
     }
 }
+fn method_cfg(attrs: &[syn::Attribute]) -> syn::Result<Vec<syn::Attribute>> {
+    fn collect(
+        meta: &syn::Meta,
+        conditions: &mut Vec<TokenStream2>,
+        guards: &mut Vec<syn::Attribute>,
+    ) -> syn::Result<()> {
+        if !conditions.is_empty()
+            && matches!(
+                meta.path().get_ident().map(ToString::to_string).as_deref(),
+                Some("Query" | "StreamQuery" | "Insert" | "Update" | "Delete" | "Execute")
+            )
+        {
+            return Err(syn::Error::new_spanned(
+                meta,
+                "请在方法上直接声明 SQL 属性并使用 #[cfg]",
+            ));
+        }
+        if let syn::Meta::List(list) = meta {
+            if list.path.is_ident("cfg") {
+                let predicate = &list.tokens;
+                let guard = if conditions.is_empty() {
+                    quote!(#predicate)
+                } else {
+                    quote!(any(not(all(#(#conditions),*)), #predicate))
+                };
+                guards.push(syn::parse_quote!(#[cfg(#guard)]));
+            } else if list.path.is_ident("cfg_attr") {
+                let parts = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                let mut parts = parts.into_iter();
+                if let Some(condition) = parts.next() {
+                    conditions.push(quote!(#condition));
+                    for inner in parts {
+                        collect(&inner, conditions, guards)?;
+                    }
+                    conditions.pop();
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut guards = Vec::new();
+    for attr in attrs {
+        collect(&attr.meta, &mut Vec::new(), &mut guards)?;
+    }
+    Ok(guards)
+}
+
 /// 业务作用：在原方法体外建立唯一逻辑调用边界，收口缓存提前返回、执行前拒绝及取消。
 ///
 /// 参数说明：
@@ -3697,8 +3882,29 @@ fn gen_method(
         quote! {
             #array_bindings
             let __mapper_source = self.datasource.resolve(#name)?;
-            #root::check_mapper_source(&__mapper_source, #mode)?;
+            let __mapper_tx_mode = #mode;
+            #root::check_mapper_source(&__mapper_source, __mapper_tx_mode)?;
             let __mapper_l2_cache = #root::scoped_cache(self.l2_cache.clone(), &__mapper_source);
+        }
+    } else if plan.managed {
+        let name = plan.datasource.as_deref().unwrap_or("default");
+        let mode = match plan.tx {
+            TxMode::Auto => "auto",
+            TxMode::Mandatory => "mandatory",
+            TxMode::Never => "never",
+        };
+        quote! {
+            let __mapper_tx_mode = #mode;
+            let __mapper_source = match &self.datasource {
+                Some(sources) => Some(sources.get(#name).ok_or_else(|| {
+                    #root::__private::anyhow::anyhow!("managed Mapper source is not bound")
+                })?),
+                None => None,
+            };
+            if let Some(source) = __mapper_source {
+                #root::check_mapper_source(source, __mapper_tx_mode)?;
+            }
+            let __mapper_l2_cache = self.l2_cache.clone();
         }
     } else {
         quote!(let __mapper_l2_cache = self.l2_cache.clone();)
@@ -3712,7 +3918,8 @@ fn gen_method(
         __mapper_guard.finish(#root::classify_method_result(&__mapper_outcome));
         __mapper_outcome
     });
-    Ok(quote! { #method })
+    let attrs = method_cfg(&plan.method.attrs)?;
+    Ok(quote! { #(#attrs)* #method })
 }
 /// 业务作用：生成查询方法的数据库、缓存加载及失效编排。
 ///
@@ -3732,7 +3939,13 @@ fn gen_query_method(
     let fetch = fetch_mode(plan, result_ty)?;
     let sql_init = sql_init_tokens(root, plan, sig.ident.span());
     let query = query_tokens(root, plan, fetch)?;
-    let conn = conn_tokens(root, plan.tx, plan.datasource.as_deref(), plan.backend);
+    let conn = conn_tokens(
+        root,
+        plan.tx,
+        plan.datasource.as_deref(),
+        plan.backend,
+        plan.managed,
+    );
     let clear = clear_tokens(root, key_expr, plan.flush_cache, plan.flush_refs);
 
     if !plan.cache {
@@ -3753,6 +3966,32 @@ fn gen_query_method(
     let cache_in_tx = LitBool::new(plan.cache_in_tx, proc_macro2::Span::call_site());
     let cache_ty = result_ty;
     let build_hash = build_hash_key_tokens(root, plan);
+    let source_check = if plan.backend == MapperBackend::Sqlite {
+        quote!(#root::check_mapper_source(&__mapper_source, __mapper_tx_mode)?;)
+    } else if plan.managed {
+        quote! {
+            if let Some(source) = __mapper_source {
+                #root::check_mapper_source(source, __mapper_tx_mode)?;
+            }
+        }
+    } else {
+        quote!()
+    };
+    let hash_scope = if plan.managed && plan.backend == MapperBackend::MySql {
+        quote! {
+            let __mapper_hash_key = __mapper_hash_key.map(|key| {
+                match __mapper_source {
+                    Some(source) => {
+                        let name = source.name();
+                        format!("di:v1:mysql:{}:{name}:{key}", name.len())
+                    }
+                    None => key,
+                }
+            });
+        }
+    } else {
+        quote!()
+    };
     let cache_get_or_load = cache_get_or_load_tokens(
         root,
         cache_ty,
@@ -3760,6 +3999,8 @@ fn gen_query_method(
         &conn,
         &query,
         plan.typed_cache_codec.as_ref(),
+        plan.managed,
+        &source_check,
     );
     let cache_codec_init = if let Some(path) = &plan.typed_cache_codec {
         quote! {
@@ -3817,6 +4058,7 @@ fn gen_query_method(
                 ::core::option::Option::None
             };
 
+            #hash_scope
             #cache_get_or_load
 
             let __mapper_value = {
@@ -3847,7 +4089,13 @@ fn gen_stream_method(root: &TokenStream2, plan: &MethodPlan) -> syn::Result<Toke
     };
     let sql_init = sql_init_tokens(root, plan, sig.ident.span());
     let query = stream_query_builder_tokens(root, plan, row_ty)?;
-    let conn = conn_tokens(root, TxMode::Auto, plan.datasource.as_deref(), plan.backend);
+    let conn = conn_tokens(
+        root,
+        TxMode::Auto,
+        plan.datasource.as_deref(),
+        plan.backend,
+        plan.managed,
+    );
 
     let executor = sqlite::executor_tokens(plan, false);
     let (stream_budget, stream_result) = if matches!(plan.backend, MapperBackend::Sqlite) {
@@ -3914,7 +4162,13 @@ fn gen_write_method(
             __mapper_db_result?
         }
     };
-    let conn = conn_tokens(root, plan.tx, plan.datasource.as_deref(), plan.backend);
+    let conn = conn_tokens(
+        root,
+        plan.tx,
+        plan.datasource.as_deref(),
+        plan.backend,
+        plan.managed,
+    );
     let clear = clear_tokens(root, key_expr, plan.flush_cache, plan.flush_refs);
 
     if is_unit(result_ty) {
@@ -4927,7 +5181,40 @@ fn cache_get_or_load_tokens(
     conn: &TokenStream2,
     query: &TokenStream2,
     typed_cache_codec: Option<&Path>,
+    managed: bool,
+    source_check: &TokenStream2,
 ) -> TokenStream2 {
+    let query_database = quote! {{
+        let mut __mapper_conn = #conn;
+        #query.await?
+    }};
+    let (database_error_var, load_database, recover_error) = if managed {
+        (
+            quote!(let mut __mapper_database_error = None;),
+            quote! {
+                let __mapper_query_result: #root::__private::anyhow::Result<#cache_ty> =
+                    async { Ok(#query_database) }.await;
+                let __mapper_value = match __mapper_query_result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        __mapper_database_error = Some(error);
+                        return Err(#root::__private::anyhow::anyhow!("Mapper database load failed"));
+                    }
+                };
+            },
+            quote! {
+                if let Some(error) = __mapper_database_error {
+                    return Err(error);
+                }
+            },
+        )
+    } else {
+        (
+            quote!(),
+            quote!(let __mapper_value = #query_database;),
+            quote!(),
+        )
+    };
     let load_err = if cache_errors.is_strict() {
         quote! {
             #root::record_mapper_metric(#root::MapperMetric {
@@ -5120,13 +5407,11 @@ fn cache_get_or_load_tokens(
         {
             let mut __mapper_cache_loaded_value: ::core::option::Option<#cache_ty> =
                 ::core::option::Option::None;
+            #database_error_var
             let __mapper_cache_loader: #root::MapperCacheLoader<'_> =
                 ::std::boxed::Box::new(|| {
                     ::std::boxed::Box::pin(async {
-                        let __mapper_value = {
-                            let mut __mapper_conn = #conn;
-                            #query.await?
-                        };
+                        #load_database
                         let __mapper_bytes = match #encode_cache_value {
                             ::core::result::Result::Ok(bytes) => bytes,
                             ::core::result::Result::Err(e) => {
@@ -5140,15 +5425,17 @@ fn cache_get_or_load_tokens(
                         ::core::result::Result::Ok(__mapper_bytes)
                     })
                 });
-            match cache
+            let __mapper_cache_result = cache
                 .get_or_load(
                     __mapper_l2_key,
                     hash_key,
                     __mapper_cache_ttl_ms,
                     __mapper_cache_loader,
                 )
-                .await
-            {
+                .await;
+            #recover_error
+            #source_check
+            match __mapper_cache_result {
                 ::core::result::Result::Ok(__mapper_load) => {
                     if ::core::matches!(
                         __mapper_load.state,
@@ -5210,6 +5497,7 @@ fn cache_get_or_load_tokens(
                                 });
                             }
                             #rewrite_cached_value
+                            #source_check
                             let __mapper_metric_kind = match __mapper_load.state {
                                 #root::MapperCacheLoadState::Hit => #root::MapperMetricKind::CacheHit,
                                 #root::MapperCacheLoadState::HitAfterWait => {
@@ -5539,6 +5827,7 @@ fn conn_tokens(
     tx: TxMode,
     datasource: Option<&str>,
     backend: MapperBackend,
+    managed: bool,
 ) -> TokenStream2 {
     if backend == MapperBackend::Sqlite {
         let mode = match tx {
@@ -5553,6 +5842,16 @@ fn conn_tokens(
         TxMode::Auto => quote! { #root::mapper_conn_for(#datasource).await? },
         TxMode::Mandatory => quote! { #root::mapper_mandatory_conn_for(#datasource).await? },
         TxMode::Never => quote! { #root::mapper_never_conn_for(#datasource).await? },
+    };
+    let acquire = if managed {
+        quote! {
+            match __mapper_source {
+                Some(source) => #root::mapper_conn_from(source, __mapper_tx_mode).await?,
+                None => #acquire,
+            }
+        }
+    } else {
+        acquire
     };
     quote! {{
         __mapper_call.path(#root::observability::CallPath::PreExecution);

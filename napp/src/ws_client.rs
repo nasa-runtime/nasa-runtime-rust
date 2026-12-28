@@ -1,5 +1,6 @@
 //! 现有 TCP 帧协议出站客户端的命名配置、回调屏障和子任务退出责任。
 
+use crate::future::StartupCleanup;
 use crate::readiness::{reason, DependencyState, ReadinessContributor, ReadinessPolicy};
 use crate::{
     Application, ApplicationError, ApplicationFuture, ApplicationMode, ApplicationPhase,
@@ -35,10 +36,12 @@ struct Plan {
     #[serde(default)]
     critical: bool,
 }
+type Handlers = BTreeMap<String, BTreeMap<String, StartupCleanup<naws::client::EventCallback>>>;
+
 #[derive(Default)]
 struct Registry {
     sealed: bool,
-    handlers: BTreeMap<String, BTreeMap<String, naws::client::EventCallback>>,
+    handlers: Handlers,
 }
 struct Entry {
     name: String,
@@ -227,14 +230,14 @@ impl WsClients {
     /// 参数说明：
     /// - `name`：`name` 是命名客户端。
     /// - `event`：`event` 是协议事件名。
-    /// - `handler`：`handler` 必须同步非阻塞。
+    /// - `pending`：同步非阻塞的回调，受理后才转移释放责任；拒绝时由调用方在锁外释放。
     ///
     /// 返回：唯一合法登记成功，重复、超量或封口后拒绝。
     pub(crate) fn register(
         &self,
         name: &str,
         event: &str,
-        handler: naws::client::EventCallback,
+        pending: &mut Option<StartupCleanup<naws::client::EventCallback>>,
     ) -> ApplicationResult<()> {
         let mut registry = self.registry.lock().expect("outbound client registrations");
         if registry.sealed
@@ -248,8 +251,36 @@ impl WsClients {
         if handlers.len() >= 256 || handlers.contains_key(event) {
             return Err(error("duplicate or excessive outbound event registration"));
         }
-        handlers.insert(event.into(), handler);
+        handlers.insert(
+            event.into(),
+            pending.take().expect("pending outbound WebSocket callback"),
+        );
         Ok(())
+    }
+
+    /// 业务作用：冻结出站事件入口，移交尚未安装的回调和逐项释放责任。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：按客户端和事件保存的回调；重复调用返回空表。
+    fn take_handlers(&self) -> Handlers {
+        let mut registry = self.registry.lock().expect("outbound client registrations");
+        // 封口和取出必须串行，退出后不再接纳没有归属的新回调。
+        registry.sealed = true;
+        std::mem::take(&mut registry.handlers)
+    }
+
+    /// 业务作用：在退出时锁外归还尚未进入 Prepare 的出站回调。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：各项析构异常；已安装回调继续由客户端生命周期管理。
+    pub(crate) fn release_pending(&self) -> Vec<ApplicationError> {
+        self.take_handlers()
+            .into_values()
+            .flat_map(BTreeMap::into_values)
+            .filter_map(|mut handler| handler.release())
+            .collect()
     }
     /// 业务作用：从启动快照创建固定材料的出站客户端，支持无入站服务的 Service 与 Batch。
     ///
@@ -273,11 +304,7 @@ impl WsClients {
         if plans.len() > 64 {
             return Err(error("outbound client count exceeds 64"));
         }
-        let mut handlers = {
-            let mut registry = self.registry.lock().expect("outbound client registrations");
-            registry.sealed = true;
-            std::mem::take(&mut registry.handlers)
-        };
+        let mut handlers = self.take_handlers();
         let batch = app.info().mode() == ApplicationMode::Batch;
         if batch && !handlers.is_empty() {
             return Err(error(
@@ -374,7 +401,8 @@ impl WsClients {
                 })
                 .build();
             for (event, handler) in handlers.remove(&name).unwrap_or_default() {
-                client.on_event(event, move |message| handler(message));
+                // 回调移交后仍保留析构保护；未安装项由局部目录逐项释放。
+                client.on_event(event, move |message| handler.value()(message));
             }
             let handle = ManagedWsClient {
                 client: client.clone(),
@@ -508,6 +536,25 @@ impl WsClients {
             .collect();
         futures_util::future::join_all(clients.iter().map(naws::Client::wait_closed)).await;
     }
+    /// 业务作用：撤下永久关闭客户端的事件登记，解除注册回调对应用的持有。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：保留连接观测，已由派发取得独立引用的回调继续持有自己的业务状态。
+    fn release_installed_handlers(&self) {
+        let clients: Vec<_> = self
+            .entries
+            .lock()
+            .expect("outbound clients")
+            .iter()
+            .map(|entry| entry.handle.client.clone())
+            .collect();
+        // 回调可能通过捕获的应用重入观测或登记，两层目录锁均已释放才回收回调。
+        for client in clients {
+            drop(client.__take_event_callbacks());
+        }
+    }
+
     /// 业务作用：读取固定命名目录下的连接和子任务观测。
     ///
     /// 参数说明：无。
@@ -561,13 +608,15 @@ impl ShutdownAction for WsClientsShutdown {
     }
 }
 impl Drop for WsClientsShutdown {
-    /// 业务作用：启动回滚或取消关闭等待时收回全部出站准入。
+    /// 业务作用：收回出站准入和事件登记，避免旧连接观测持有业务状态。
     ///
     /// 参数说明：无。
     ///
-    /// 返回：独立连接 owner 继续等待全部子任务退出。
+    /// 返回：正常排空后释放登记；关闭等待取消时，独立连接 owner 继续等待子任务退出。
     fn drop(&mut self) {
+        // 先关闭发送与重连入口，再释放登记；已经取得回调引用的派发仍可结束。
         self.0.close();
+        self.0.release_installed_handlers();
     }
 }
 /// 业务作用：限制命名客户端和事件目录身份。

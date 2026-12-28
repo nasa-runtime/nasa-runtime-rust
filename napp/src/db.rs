@@ -49,7 +49,6 @@ type DeferredDbResources = Arc<Mutex<Option<(Arc<DataSourceRegistry>, MySqlPool)
 /// 最后一个共享句柄何时被 drop。资源容器条目由 Runner 的组件资源步骤在同一逆序链移除。
 pub(crate) struct DbComponent {
     /// Ready 后交由 Runner 按关键任务监督的唯一 DB 健康 monitor；无数据源时为 None。
-    critical_task: Option<ApplicationFuture<'static>>,
     /// Start 建好的各数据源池;供 Prepare 迁移门禁按名查找。
     ///
     /// 不经资源容器读取:资源在 UserHook 后已封口,直接用 Start 已持有的 clone 更直观且不与容器
@@ -76,7 +75,6 @@ impl DbComponent {
     /// 返回：连接池、迁移门禁和延后关闭所有权均为空的生命周期组件。
     pub(crate) fn new() -> Self {
         Self {
-            critical_task: None,
             pools: BTreeMap::new(),
             migration_settings: BTreeMap::new(),
             #[cfg(feature = "saga")]
@@ -384,7 +382,12 @@ impl ApplicationComponent for DbComponent {
 
             // 健康复验必须交由 Runner 监督；循环意外退出会让进程停机，不能留下仍接流的失明实例。
             if !monitor_inputs.is_empty() {
-                self.critical_task = Some(Box::pin(run_db_monitor(application, monitor_inputs)));
+                if context.stages_critical_tasks() {
+                    context.stage_critical_task(
+                        "db-health-monitor",
+                        Box::pin(run_db_monitor(application, monitor_inputs)),
+                    )?;
+                }
             }
             Ok(())
         })
@@ -477,14 +480,19 @@ impl ApplicationComponent for DbComponent {
                 // 统一资源视图先完成发布，健康状态才可对 Runner 可见；即使后续 migration 门禁拒绝，
                 // 启动失败也会按既有清理栈撤销资源并显式关闭连接池。
                 contributor.observe(DependencyState::Ready, reason::HEALTHY, Instant::now());
-                self.critical_task = Some(Box::pin(run_db_monitor(
-                    application.clone(),
-                    vec![DbMonitorInput {
-                        name: DEFAULT_DATASOURCE.to_owned(),
-                        pool,
-                        contributor,
-                    }],
-                )));
+                if context.stages_critical_tasks() {
+                    context.stage_critical_task(
+                        "db-health-monitor",
+                        Box::pin(run_db_monitor(
+                            application.clone(),
+                            vec![DbMonitorInput {
+                                name: DEFAULT_DATASOURCE.to_owned(),
+                                pool,
+                                contributor,
+                            }],
+                        )),
+                    )?;
+                }
             }
             let registrations = application.take_migrations()?;
             for (name, migrator) in &registrations {
@@ -522,17 +530,6 @@ impl ApplicationComponent for DbComponent {
             }
             Ok(())
         })
-    }
-
-    /// 业务作用：移交唯一 DB 健康 monitor，使 Runner 能把意外退出升级为进程级故障。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：有数据源时首次调用返回 monitor 任务；无数据源或重复调用返回 `None`。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("db-health-monitor", task))
     }
 }
 

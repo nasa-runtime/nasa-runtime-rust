@@ -370,7 +370,6 @@ fn settings(tree: &Value) -> ApplicationResult<WatchSettings> {
 pub(crate) struct LocalConfigComponent {
     components: Vec<ComponentId>,
     health: Option<ReadinessContributor>,
-    task: Option<ApplicationFuture<'static>>,
 }
 
 impl LocalConfigComponent {
@@ -384,7 +383,6 @@ impl LocalConfigComponent {
         Self {
             components,
             health: None,
-            task: None,
         }
     }
 }
@@ -471,18 +469,14 @@ impl ApplicationComponent for LocalConfigComponent {
             let cancel = CancellationToken::new();
             context.activate(Box::new(WatchShutdown(cancel.clone())));
             watcher.observe_ready(&health);
-            self.task = Some(Box::pin(run(app, watcher, publisher, health, cancel)));
+            if context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "local-config-watch",
+                    Box::pin(run(app, watcher, publisher, health, cancel)),
+                )?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：移交唯一配置驱动给宿主监督器。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：首次返回任务；未启用或重复取得时为空。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.task.take().map(|task| ("local-config-watch", task))
     }
 }
 

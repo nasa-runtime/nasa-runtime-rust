@@ -31,6 +31,14 @@
 //! 业务项目优先依赖本 crate，并通过 feature 选择需要的应用生命周期、MySQL/PostgreSQL/SQLite 事务、
 //! Inbox、Outbox、Saga、消息传输、缓存、跨副本业务配额、路由、调度、配置、发现和工具模块。
 //!
+//! # 业务资源注入
+//!
+//! `application` 提供 `#[nasa::compoment]` 和 `#[resource]` 字段属性。应用容器按字段类型及可选名称
+//! 匹配可克隆句柄。Service 在 UserHook 返回前用 `app.register` 或 `app.register_named` 发布手动资源，
+//! 组件在 Prepare 后、initializer 前构造。Batch 的工作负载在装配完成后执行。
+//! [字段属性与适配组件](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp-macro/src/resource.md)
+//! 列出每个资源的类型、名称和阶段。
+//!
 //! # 消费、出站与隔离命令的受管入口
 //!
 //! `application,redis` 配合 Redis 组件提供命名 Stream、Proxy 与 AutoPipeline；
@@ -265,7 +273,7 @@
 #[cfg(feature = "application")]
 pub mod application {
     pub use application_impl::*;
-    pub use application_macro::{application, initializer};
+    pub use application_macro::{application, compoment, initializer};
 }
 
 #[cfg(feature = "application")]
@@ -273,7 +281,7 @@ pub use application_impl::{Application, ShutdownTaskOutput};
 #[cfg(feature = "redis-job")]
 pub use application_macro::redis_job;
 #[cfg(feature = "application")]
-pub use application_macro::{application, initializer};
+pub use application_macro::{application, compoment, initializer};
 
 /// 路由级隔离、Dashboard 监控、`#[hystrix]` 与 `#[global_fallback]` 终态降级。
 #[cfg(feature = "hystrix")]

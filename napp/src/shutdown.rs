@@ -340,6 +340,14 @@ impl ShutdownTaskRegistry {
         Ok(())
     }
 
+    pub(crate) fn pending_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tasks
+            .len()
+    }
+
     /// 业务作用：一次性取得按 `(priority ASC, registration_sequence ASC)` 排列的任务所有权。
     ///
     /// 参数说明：无。

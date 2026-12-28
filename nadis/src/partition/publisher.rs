@@ -138,6 +138,7 @@ impl PublisherCoordinator {
         event: &str,
         data: &T,
         passthrough: Option<serde_json::Map<String, serde_json::Value>>,
+        admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<String> {
         super::activation::validate_route(topic, event)?;
         // 票据登记前必须取得可派发的运行时，避免持有注册表锁时因缺少执行上下文而触发析构重入。
@@ -149,6 +150,7 @@ impl PublisherCoordinator {
             let mut state = self.state.lock().expect("publish registry");
             // 登记与最坏正文预留共用一个屏障；准入关闭或容量不足时必须在调用用户序列化逻辑前拒绝。
             if state.snapshot.closed
+                || admit.is_some_and(|check| !check())
                 || state.tickets.len()
                     + state
                         .tasks

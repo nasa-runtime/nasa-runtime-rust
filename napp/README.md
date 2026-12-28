@@ -1,7 +1,7 @@
 # napp
 
-`napp` 是 `#[nasa::application]` 属性入口背后的应用生命周期运行时：统一配置装载、Ready 前业务初始化、
-按优先级执行业务停机任务、组件启停、任务监督、信号处理与退出码。声明 `"web"` 时还独占具备确定
+`napp` 是 `#[nasa::application]` 背后的应用生命周期运行时。它统一装载配置、装配业务依赖、执行 Ready 前
+初始化，并负责任务监督、信号处理和按序停机。声明 `"web"` 时还独占具备确定
 HTTP/1/h2c 选择、容量门禁和有预算排空的 listener。业务项目经 `nasa` 门面开启 `application` feature
 使用，不需要为异步业务收尾另建信号监听或 callback 集合。
 
@@ -32,6 +32,76 @@ Redis 消费、微批调用和出站 Client 与宿主终端共用启动许可；
 业务提交配置与 handler，框架负责启动门禁、健康和停机；各能力的 feature、入口、配置和失败边界见
 [受管能力合同](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/docs/managed-capabilities.md)。
 
+## 资源注入
+
+开启 `nasa` 的 `application` feature，在 `#[nasa::compoment]` 的字段上写 `#[resource]`，让应用容器在
+启动时提供所需的共享句柄。容器按 **Rust 类型和可选名称** 匹配资源。无名字段用 `#[resource]`；
+具名字段用 `#[resource(name = "...")]`；依赖可以缺席时用
+`#[resource(name = "...", required = false)]` 配合 `Option<T>`。
+
+| 资源从哪里来 | 怎么接入字段 |
+| --- | --- |
+| 已启用组件或命名配置 | 按发布的类型和名称注入。常用资源包括数据库池、Redis、Proxy、Pipeline、分区发布器、REST/HTTP/出站 WS、Schema Registry、分组缓存、对象存储、幂等和审计句柄 |
+| 组件或声明式客户端 | `#[compoment]` 提供 `Arc<业务组件>`；`#[Mapper(resource)]` 和 `#[rest_client(resource)]` 同时提供生成的 Client 和业务接口 |
+| 业务手动登记 | 在 Service UserHook 里调用 `app.register(value)?` 或 `app.register_named(name, value)?`。Kafka 生产端可先通过 `app.kafka("orders")?.producer_lane("default")?` 取得 lane，再以业务名称登记 |
+
+[完整组件类型、配置键与字段示例](../napp-macro/src/resource.md) 同时出现在 `#[nasa::compoment]` 的公开 rustdoc 中。
+
+**手动登记要赶在装配之前。** Service 的 UserHook 在 Start 后运行，须在它返回前完成登记。框架
+等全部 Prepare 完成才检查和构造组件，随后 initializer 才能取得这些组件。Batch 的工作负载在装配
+之后运行，其中的 `app.register` 只供后续查找；Batch 的字段输入应由内置配置、组件工厂或宿主组件的
+Start/Prepare 上下文提供。initializer 与 Ready 后的业务逻辑适合取得和使用已发布的组件。
+
+下面的示例使用无名 `Arc<Limits>`、具名 `Arc<str>` 和可选字段。以 `application.mode: service` 运行。
+
+```rust
+use std::sync::Arc;
+
+use nasa::Application;
+
+struct Limits {
+    max_batch: usize,
+}
+
+#[nasa::compoment(name = "order-service")]
+struct OrderService {
+    #[resource]
+    limits: Arc<Limits>,
+    #[resource(name = "orders")]
+    queue: Arc<str>,
+    #[resource(name = "shadow", required = false)]
+    shadow_queue: Option<Arc<str>>,
+}
+
+#[nasa::application]
+async fn main(app: Application) -> anyhow::Result<()> {
+    app.register(Arc::new(Limits { max_batch: 64 }))?;
+    app.register_named("orders", Arc::<str>::from("orders-live"))?;
+
+    let ready = app.clone();
+    app.serve_when_ready("serve-orders", move |stop| async move {
+        let service = ready
+            .named_resource::<Arc<OrderService>>("order-service")
+            .await?
+            .clone();
+        println!(
+            "{}: batch={}, shadow={:?}",
+            service.queue, service.limits.max_batch, service.shadow_queue,
+        );
+        stop.cancelled().await;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+```
+
+
+字段持有 `Clone + Send + Sync + 'static` 的使用句柄。若资源需要异步关闭，应用仍用
+`app.register_managed` 或 `app.register_named_managed` 保留 owner，再用普通 `register` 登记独立句柄供
+字段注入。例如 Service 在 Prepare 后能取得 `ManagedRedisProxy`，业务发布要等 Ready。Outbox、Saga、
+RedisJob 等在 Ready 发布的业务门面通过运行期 getter 取得。
+
 ## 应用协议与连接生命周期
 
 声明 `"ws"` 组件后，UserHook 可通过 `Application::configure_ws` 安装
@@ -53,6 +123,8 @@ Redis 消费、微批调用和出站 Client 与宿主终端共用启动许可；
 任意 Rust 微服务都可以使用 `nadisc-runtime` 管理多个独立注册中心，不依赖 Saga 或数据库。具名连接隔离凭据、服务作用域、发现证据和故障；显式注册清单决定当前服务发布到哪些环境。Static/DNS 为地址来源，Nacos、Consul 和 Kubernetes 分别保留各自健康与权限边界。
 
 独立宿主持有唯一 `DiscoveryOwner`；使用 napp 时由 `#[nasa::application("web", "discovery")]` 接管 prepare、启动确认、资格探针、注册摘流、业务排空和最终关闭。启用 `discovery-runtime`，按需增加 `discovery-nacos`、`discovery-consul`、`discovery-kubernetes`；REST 请求构建器使用 `rest-discovery`，声明式 Mapping 使用 `rest-client`，动态 gRPC 使用 `grpc-discovery`。旧 `nacos-discovery` 入口仍可使用，新旧配置根节点不能同时声明。
+
+自定义端点通过 `Application::configure_discovery_endpoint` 提交本地资格。多个必需注册若各有本地证据，或必需自定义端点与必需 Web、gRPC、Saga 恢复端点一起启动，请为每个自定义端点使用 `Eligibility::channel()`。由实际维护端点的任务保存控制端，根据本地证据更新有效期，并在失去资格时主动撤销或释放控制端。共用同一可用条件的自定义端点可以克隆同一个 `Eligibility::from_check` 信号。必需项使用不同闭包信号，或独立闭包与必需内置资格混用时，框架会在远端写入前拒绝启动。配置为 `startup_required: false` 的注册不参与这项联合确认。
 
 `app.discovery()?.client(Some("business"))` 选择发现环境；`rest(Some("business"))` 返回该环境的共享 HTTP 客户端，默认 REST 门面使用 `primary`；兼容配置的显式默认引用优先。生成的 gRPC 客户端可注入受管 `DiscoveryGrpcService`。完整空集、权限撤销、期限耗尽与关闭会拒绝新提交；已经提交的请求仍须按业务幂等与结果不明语义处理。
 

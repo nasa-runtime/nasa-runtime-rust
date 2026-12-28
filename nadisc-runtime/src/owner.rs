@@ -1,7 +1,7 @@
 //! 资源关闭权与只读句柄分离。停机发起同步撤权，等待凭据不拥有清理任务。
 
 use crate::{
-    changed, closed,
+    bounded_operation, changed, closed,
     config::{invalid, validate_name, ConnectionPolicy, Limits},
     lock, millis, operation,
     registration::{Record, RegistrationSpec, RegistrationStatus},
@@ -122,7 +122,7 @@ impl OwnerBuilder {
                 .contains_key("primary")
                 .then(|| "primary".into()),
         };
-        let connections = self
+        let connections: BTreeMap<_, _> = self
             .connections
             .into_iter()
             .map(|(name, spec)| {
@@ -146,11 +146,17 @@ impl OwnerBuilder {
             id: uuid::Uuid::new_v4().to_string(),
             gate: Mutex::new(Gate {
                 phase: OwnerPhase::Prepared,
+                registrations_revoked: false,
                 registrations: BTreeMap::new(),
                 frozen: false,
                 close_started: false,
                 failed: false,
                 shutdown_deadline: None,
+                close_deadline: None,
+                withdrawal_task: None,
+                close_task: None,
+                pending_providers: connections.keys().cloned().collect(),
+                provider_errors: BTreeMap::new(),
             }),
             connections,
             default_connection,
@@ -166,13 +172,11 @@ impl OwnerBuilder {
             limits: self.limits,
             tasks: Mutex::new(Vec::new()),
             registration_tasks: Mutex::new(Vec::new()),
-            withdrawal_task: Mutex::new(None),
-            close_task: Mutex::new(None),
             stop: CancellationToken::new(),
             registrations_stop: CancellationToken::new(),
             changes: watch::channel(0).0,
-            close: watch::channel(None).0,
-            withdrawn: watch::channel(None).0,
+            close: StageResult::new(),
+            withdrawn: StageResult::new(),
         });
         Ok(DiscoveryOwner {
             core,
@@ -331,6 +335,8 @@ impl DiscoveryOwner {
                 Arc::new(Record::new(spec, connection)),
             );
         }
+        // 资格共同确认失败时保持计划未冻结，任何监督任务都还没有取得注册许可。
+        crate::registration::validate_startup_eligibility(&records)?;
         gate.registrations = records;
         gate.frozen = true;
         Ok(())
@@ -341,7 +347,7 @@ impl DiscoveryOwner {
     /// 参数说明：
     /// - `deadline`：延续原启动期限，不为注册重新计时。
     ///
-    /// 返回：全部启动必需注册确认后进入 Serving；失败由宿主发起有界清理。
+    /// 返回：期限内确认全部启动必需注册后进入 Serving；超期或失权时返回错误，由宿主发起有界清理。
     pub async fn publish(&self, deadline: Instant) -> Result<()> {
         if Instant::now() >= deadline {
             return Err(timeout());
@@ -349,6 +355,7 @@ impl DiscoveryOwner {
         {
             let gate = lock(&self.core.gate);
             if !gate.frozen
+                || gate.registrations_revoked
                 || gate.phase != OwnerPhase::Starting
                 || gate.failed
                 || gate.close_started
@@ -371,20 +378,18 @@ impl DiscoveryOwner {
         loop {
             {
                 let mut gate = lock(&self.core.gate);
-                if gate.phase != OwnerPhase::Starting || gate.failed || gate.close_started {
+                if gate.phase != OwnerPhase::Starting
+                    || gate.failed
+                    || gate.close_started
+                    || gate.registrations_revoked
+                {
                     return Err(closed());
                 }
                 // 全部证据同时有效也不能延长宿主原启动期限。
                 if Instant::now() >= deadline {
                     return Err(timeout());
                 }
-                let ready = gate
-                    .registrations
-                    .values()
-                    .filter(|record| record.spec.policy.startup_required)
-                    .all(|record| record.current_status(&gate).is_ready());
-                if ready {
-                    gate.phase = OwnerPhase::Serving;
+                if crate::registration::confirm_startup(&mut gate, deadline)? {
                     return Ok(());
                 }
             }
@@ -434,6 +439,23 @@ impl DiscoveryOwner {
         gate.registrations
             .values()
             .map(|record| record.current_status(&gate))
+            .collect()
+    }
+
+    /// Revoke registration authority while allowing outbound discovery to drain.
+    #[doc(hidden)]
+    pub fn revoke_registrations(&self) {
+        revoke_registrations(&self.core);
+    }
+
+    #[doc(hidden)]
+    pub fn registration_observations(
+        &self,
+    ) -> Vec<(RegistrationStatus, Option<crate::ManualEligibility>)> {
+        let gate = lock(&self.core.gate);
+        gate.registrations
+            .values()
+            .map(|record| record.observation(&gate))
             .collect()
     }
 
@@ -512,131 +534,202 @@ pub struct CloseReport {
     pub deadline_elapsed: bool,
 }
 
+pub(crate) struct StageResult<T> {
+    snapshot: Arc<std::sync::OnceLock<Arc<T>>>,
+    changed: watch::Sender<()>,
+}
+
+impl<T> StageResult<T> {
+    fn new() -> Self {
+        Self {
+            snapshot: Arc::default(),
+            changed: watch::channel(()).0,
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.snapshot.get().map(Arc::as_ref)
+    }
+
+    fn commit(&self, result: T) {
+        assert!(
+            self.snapshot.set(Arc::new(result)).is_ok(),
+            "discovery close stage already completed"
+        );
+    }
+
+    fn ticket(&self, core: &Arc<Core>, deadline: Instant) -> Receipt<T> {
+        Receipt {
+            receiver: self.changed.subscribe(),
+            snapshot: self.snapshot.clone(),
+            core: Arc::downgrade(core),
+            deadline,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Receipt<T> {
+    receiver: watch::Receiver<()>,
+    snapshot: Arc<std::sync::OnceLock<Arc<T>>>,
+    core: std::sync::Weak<Core>,
+    deadline: Instant,
+}
+
+impl<T: Clone> Receipt<T> {
+    fn result(&self) -> Option<T> {
+        self.snapshot.get().map(|result| T::clone(result))
+    }
+
+    async fn wait(mut self, settle: impl FnOnce(&Core, Instant)) -> Result<T> {
+        loop {
+            if let Some(result) = self.result() {
+                return Ok(result);
+            }
+            if Instant::now() >= self.deadline {
+                if let Some(core) = self.core.upgrade() {
+                    settle(&core, self.deadline);
+                }
+                return self.result().ok_or_else(closed);
+            }
+            if let Ok(Err(_)) =
+                tokio::time::timeout_at(self.deadline, self.receiver.changed()).await
+            {
+                return self.result().ok_or_else(closed);
+            }
+        }
+    }
+}
+
 /// 关闭结果的等待凭据；丢弃凭据不取消后台清理。
 #[derive(Clone)]
-pub struct CloseTicket {
-    receiver: watch::Receiver<Option<CloseReport>>,
-}
+pub struct CloseTicket(Receipt<CloseReport>);
+
 impl CloseTicket {
-    /// 业务作用：等待已发起清理的同一结果，取消本次等待不取消注销。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：包括结果不明和残留的关闭摘要。
-    pub async fn wait(mut self) -> Result<CloseReport> {
-        loop {
-            if let Some(report) = self.receiver.borrow().clone() {
-                return Ok(report);
-            }
-            self.receiver.changed().await.map_err(|_| closed())?;
-        }
+    pub async fn wait(self) -> Result<CloseReport> {
+        self.0.wait(finish_close).await
     }
 }
 
-/// 摘流结果的等待凭据；保留业务排空所需的发现连接。
 #[derive(Clone)]
-pub struct QuiesceTicket {
-    receiver: watch::Receiver<Option<Vec<RegistrationStatus>>>,
-}
+pub struct QuiesceTicket(Receipt<Vec<RegistrationStatus>>);
+
 impl QuiesceTicket {
-    /// 业务作用：等待注册摘流而不关闭业务排空需要的发现连接。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：全部目标的注销或残留事实，等待取消不停止摘流。
-    pub async fn wait(mut self) -> Result<Vec<RegistrationStatus>> {
-        loop {
-            if let Some(statuses) = self.receiver.borrow().clone() {
-                return Ok(statuses);
-            }
-            self.receiver.changed().await.map_err(|_| closed())?;
+    pub async fn wait(self) -> Result<Vec<RegistrationStatus>> {
+        self.0.wait(|core, _| finish_withdrawal(core)).await
+    }
+}
+
+fn revoke_registrations(core: &Core) {
+    {
+        let mut gate = lock(&core.gate);
+        gate.registrations_revoked = true;
+        core.registrations_stop.cancel();
+    }
+    changed(core);
+}
+
+enum CloseStage {
+    Withdrawal,
+    Final,
+}
+
+struct CloseCompletion {
+    core: Arc<Core>,
+    stage: CloseStage,
+    deadline: Instant,
+}
+
+impl Drop for CloseCompletion {
+    fn drop(&mut self) {
+        match self.stage {
+            CloseStage::Withdrawal => finish_withdrawal(&self.core),
+            CloseStage::Final => finish_close(&self.core, self.deadline),
         }
     }
 }
 
-/// 业务作用：冻结停机总期限并在撤权后接管注册摘流工作。
-///
-/// 参数说明：
-/// - `core`：是受管状态
-/// - `deadline`：首次调用后不能延长。
-///
-/// 返回：单次摘流的只读凭据。
-fn begin_quiesce(core: Arc<Core>, deadline: Instant) -> QuiesceTicket {
-    let mut gate = lock(&core.gate);
-    let ticket = QuiesceTicket {
-        receiver: core.withdrawn.subscribe(),
+fn begin_quiesce(core: Arc<Core>, requested: Instant) -> QuiesceTicket {
+    let (deadline, dispatch) = {
+        let mut gate = lock(&core.gate);
+        let dispatch = gate.shutdown_deadline.is_none();
+        let deadline = *gate.shutdown_deadline.get_or_insert(requested);
+        if dispatch {
+            gate.phase = OwnerPhase::Quiescing;
+            gate.registrations_revoked = true;
+        }
+        (deadline, dispatch)
     };
-    if gate.shutdown_deadline.is_none() {
-        gate.shutdown_deadline = Some(deadline);
-        gate.phase = OwnerPhase::Quiescing;
+    let ticket = QuiesceTicket(core.withdrawn.ticket(&core, deadline));
+    if dispatch {
         core.registrations_stop.cancel();
-        let shared = core.clone();
-        *lock(&core.withdrawal_task) = Some(tokio::spawn(async move {
-            use futures_util::FutureExt;
-            let _ = std::panic::AssertUnwindSafe(cleanup_registrations(shared.clone(), deadline))
-                .catch_unwind()
-                .await;
-            finish_withdrawal(&shared);
-        }));
+        changed(&core);
+        let task_core = core.clone();
+        let completion = CloseCompletion {
+            core: core.clone(),
+            stage: CloseStage::Withdrawal,
+            deadline,
+        };
+        dispatch_close_stage(&core, CloseStage::Withdrawal, deadline, async move {
+            let _completion = completion;
+            cleanup_registrations(task_core, deadline).await;
+        });
     }
     ticket
 }
 
-/// 业务作用：在资源关闭门禁内冻结首次截止点并接管清理工作。
-///
-/// 参数说明：
-/// - `core`：是共享资源
-/// - `deadline`：只在第一次关闭时生效。
-///
-/// 返回：所有调用观察同一关闭结果。
-fn begin_close(core: Arc<Core>, deadline: Instant) -> CloseTicket {
-    begin_quiesce(core.clone(), deadline);
-    let mut gate = lock(&core.gate);
-    let ticket = CloseTicket {
-        receiver: core.close.subscribe(),
-    };
-    if !gate.close_started {
-        // 先关闭发送与发布许可，再启动异步清理，避免等待者取消后继续接流。
+fn begin_close(core: Arc<Core>, requested: Instant) -> CloseTicket {
+    let withdrawal = begin_quiesce(core.clone(), requested);
+    let (deadline, dispatch) = {
+        let mut gate = lock(&core.gate);
+        let dispatch = !gate.close_started;
+        let deadline = *gate
+            .close_deadline
+            .get_or_insert(withdrawal.0.deadline.min(requested));
         gate.close_started = true;
-        gate.phase = OwnerPhase::Quiescing;
-        core.registrations_stop.cancel();
+        (deadline, dispatch)
+    };
+    let ticket = CloseTicket(core.close.ticket(&core, deadline));
+    if dispatch {
         core.stop.cancel();
-        let deadline = gate.shutdown_deadline.unwrap_or(deadline).min(deadline);
-        let shared = core.clone();
-        *lock(&core.close_task) = Some(tokio::spawn(async move {
-            use futures_util::FutureExt;
-            if std::panic::AssertUnwindSafe(cleanup(shared.clone(), deadline))
-                .catch_unwind()
-                .await
-                .is_err()
-            {
-                finish_withdrawal(&shared);
-                lock(&shared.gate).phase = OwnerPhase::Closed;
-                shared.close.send_replace(Some(CloseReport {
-                    registrations: lock(&shared.gate)
-                        .registrations
-                        .values()
-                        .map(|r| lock(&r.status).clone())
-                        .collect(),
-                    provider_errors: shared
-                        .connections
-                        .keys()
-                        .map(|name| {
-                            (
-                                name.clone(),
-                                DiscoveryError::new(
-                                    nadisc::managed::ErrorCode::Unavailable,
-                                    "provider cleanup was interrupted",
-                                ),
-                            )
-                        })
-                        .collect(),
-                    deadline_elapsed: Instant::now() >= deadline,
-                }));
-            }
-        }));
+        changed(&core);
+        let task_core = core.clone();
+        let completion = CloseCompletion {
+            core: core.clone(),
+            stage: CloseStage::Final,
+            deadline,
+        };
+        dispatch_close_stage(&core, CloseStage::Final, deadline, async move {
+            let _completion = completion;
+            cleanup(task_core, withdrawal, deadline).await;
+        });
     }
     ticket
+}
+
+fn dispatch_close_stage(
+    core: &Core,
+    stage: CloseStage,
+    deadline: Instant,
+    future: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    if Instant::now() >= deadline {
+        return;
+    }
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let handle = runtime.spawn(future).abort_handle();
+        let mut gate = lock(&core.gate);
+        match stage {
+            CloseStage::Withdrawal if core.withdrawn.get().is_none() => {
+                gate.withdrawal_task = Some(handle)
+            }
+            CloseStage::Final if core.close.get().is_none() => gate.close_task = Some(handle),
+            _ => {
+                drop(gate);
+                handle.abort();
+            }
+        }
+    }
 }
 
 /// 业务作用：每连接独立准备和退避，不让可选连接阻塞其他环境。
@@ -709,13 +802,16 @@ async fn cleanup_registrations(core: Arc<Core>, deadline: Instant) {
     let share = deadline.saturating_duration_since(Instant::now())
         / count.div_ceil(core.limits.max_parallel_operations) as u32;
     stream::iter(records.iter().cloned())
-        .for_each_concurrent(core.limits.max_parallel_operations, |record| async move {
-            use futures_util::FutureExt;
-            let _ = std::panic::AssertUnwindSafe(crate::registration::withdraw(
-                record, deadline, share,
-            ))
-            .catch_unwind()
-            .await;
+        .for_each_concurrent(core.limits.max_parallel_operations, |record| {
+            let core = core.clone();
+            async move {
+                use futures_util::FutureExt;
+                let _ = std::panic::AssertUnwindSafe(crate::registration::withdraw(
+                    core, record, deadline, share, true,
+                ))
+                .catch_unwind()
+                .await;
+            }
         })
         .await;
 }
@@ -727,37 +823,32 @@ async fn cleanup_registrations(core: Arc<Core>, deadline: Instant) {
 ///
 /// 返回：最终摘要不会包含看似仍在正常执行的 Withdrawing 状态。
 fn finish_withdrawal(core: &Core) {
-    let gate = lock(&core.gate);
+    let mut gate = lock(&core.gate);
+    if core.withdrawn.get().is_some() {
+        return;
+    }
     for record in gate.registrations.values() {
         crate::registration::finish_withdrawal(record);
     }
-    core.withdrawn.send_replace(Some(
+    core.withdrawn.commit(
         gate.registrations
             .values()
             .map(|record| lock(&record.status).clone())
             .collect(),
-    ));
+    );
+    let task = gate.withdrawal_task.take();
+    drop(gate);
+    core.withdrawn.changed.send_replace(());
     changed(core);
+    if let Some(task) = task {
+        task.abort();
+    }
 }
 
-/// 业务作用：业务排空后结束出站观察，等待既有摘流并关闭全部 provider。
-///
-/// 参数说明：
-/// - `core`：保留清理记录
-/// - `deadline`：不晚于首次摘流确定的总期限。
-///
-/// 返回：发布最终资源清理摘要，不抹去注销残留。
-async fn cleanup(core: Arc<Core>, deadline: Instant) {
+async fn cleanup(core: Arc<Core>, mut withdrawal: QuiesceTicket, deadline: Instant) {
     use futures_util::{stream, StreamExt};
-    let withdrawal = lock(&core.withdrawal_task).take();
-    if let Some(mut task) = withdrawal {
-        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-    // 先终止摘流任务再冻结摘要，避免关闭报告与迟到状态写入互相覆盖。
-    finish_withdrawal(&core);
+    withdrawal.0.deadline = withdrawal.0.deadline.min(deadline);
+    let _ = withdrawal.wait().await;
     let tasks = std::mem::take(&mut *lock(&core.tasks));
     for task in &tasks {
         task.abort();
@@ -765,43 +856,72 @@ async fn cleanup(core: Arc<Core>, deadline: Instant) {
     for task in tasks {
         let _ = tokio::time::timeout_at(deadline, task).await;
     }
-    let records: Vec<_> = lock(&core.gate).registrations.values().cloned().collect();
-    let providers = stream::iter(core.connections.values().cloned())
-        .map(|connection| async move {
-            use futures_util::FutureExt;
-            let result = tokio::time::timeout_at(
-                deadline,
-                std::panic::AssertUnwindSafe(connection.provider.close()).catch_unwind(),
-            )
-            .await
-            .map(|result| {
-                result.unwrap_or_else(|_| {
-                    Err(DiscoveryError::new(
-                        nadisc::managed::ErrorCode::Unavailable,
-                        "provider cleanup was interrupted",
-                    ))
-                })
-            })
-            .unwrap_or_else(|_| Err(timeout()));
-            (connection.name.clone(), result)
+    stream::iter(core.connections.values().cloned())
+        .for_each_concurrent(core.limits.max_parallel_operations, |connection| {
+            let core = core.clone();
+            async move {
+                use futures_util::FutureExt;
+                if Instant::now() >= deadline || core.close.get().is_some() {
+                    return;
+                }
+                let result = std::panic::AssertUnwindSafe(bounded_operation(
+                    deadline,
+                    connection.provider.close(),
+                ))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(interrupted_close()));
+                let mut gate = lock(&core.gate);
+                if Instant::now() < deadline
+                    && core.close.get().is_none()
+                    && gate.pending_providers.remove(&connection.name)
+                {
+                    if let Err(error) = result {
+                        gate.provider_errors.insert(connection.name.clone(), error);
+                    }
+                }
+            }
         })
-        .buffer_unordered(core.limits.max_parallel_operations)
-        .collect::<Vec<_>>()
         .await;
-    let provider_errors = providers
-        .into_iter()
-        .filter_map(|(name, result)| result.err().map(|error| (name, error)))
-        .collect();
-    let registrations = records
-        .iter()
-        .map(|record| lock(&record.status).clone())
-        .collect();
-    lock(&core.gate).phase = OwnerPhase::Closed;
-    // 清理结果保留 Residual，不能把补偿响应当作迟到旧写已结束的证明。
-    core.close.send_replace(Some(CloseReport {
+}
+
+fn interrupted_close() -> DiscoveryError {
+    DiscoveryError::new(
+        nadisc::managed::ErrorCode::Unavailable,
+        "provider cleanup was interrupted",
+    )
+}
+
+fn finish_close(core: &Core, deadline: Instant) {
+    finish_withdrawal(core);
+    let mut gate = lock(&core.gate);
+    if core.close.get().is_some() {
+        return;
+    }
+    gate.phase = OwnerPhase::Closed;
+    let deadline_elapsed = Instant::now() >= deadline;
+    let mut provider_errors = std::mem::take(&mut gate.provider_errors);
+    let pending_error = if deadline_elapsed {
+        timeout()
+    } else {
+        interrupted_close()
+    };
+    provider_errors.extend(
+        std::mem::take(&mut gate.pending_providers)
+            .into_iter()
+            .map(|name| (name, pending_error.clone())),
+    );
+    let registrations = core.withdrawn.get().cloned().unwrap_or_default();
+    core.close.commit(CloseReport {
         registrations,
         provider_errors,
-        deadline_elapsed: Instant::now() >= deadline,
-    }));
-    changed(&core);
+        deadline_elapsed,
+    });
+    let task = gate.close_task.take();
+    drop(gate);
+    core.close.changed.send_replace(());
+    changed(core);
+    if let Some(task) = task {
+        task.abort();
+    }
 }

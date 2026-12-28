@@ -983,10 +983,7 @@ impl PartitionRuntimeState {
 }
 
 /// 受管命名 Runner 组件。
-pub(crate) struct PartitionComponent {
-    /// Prepare 建立、向 Runner 一次性移交的全部命名执行域健康监督任务。
-    critical_task: Option<ApplicationFuture<'static>>,
-}
+pub(crate) struct PartitionComponent {}
 
 impl PartitionComponent {
     /// 业务作用：创建尚未登记 readiness、计划或 Runner 的生命周期组件。
@@ -995,9 +992,7 @@ impl PartitionComponent {
     ///
     /// 返回：等待 Start 与 Prepare 的组件。
     pub(crate) fn new() -> Self {
-        Self {
-            critical_task: None,
-        }
+        Self {}
     }
 }
 
@@ -1146,29 +1141,21 @@ impl ApplicationComponent for PartitionComponent {
                     contributor,
                 });
             }
-            self.critical_task = Some(Box::pin(run_health_monitor(
-                context.application().clone(),
-                managed.clone(),
-            )));
+            let monitor_sources = context.stages_critical_tasks().then(|| managed.clone());
             // 目录与各 Runner 的就绪观察已依次发布；在返回 Prepare 前登记停机责任，
             // 后续阶段失败时先停止 Runner，再释放资源容器持有的业务句柄。
             context.activate(Box::new(PartitionShutdown {
                 managed,
                 registry,
             }));
+            if let Some(sources) = monitor_sources {
+                context.stage_critical_task(
+                    "partition-runner-health-monitor",
+                    Box::pin(run_health_monitor(context.application().clone(), sources)),
+                )?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：把命名 Runner 健康监控移交应用 Supervisor。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：Prepare 已建立 Runner 时返回一次性关键任务，否则返回 None。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("partition-runner-health-monitor", task))
     }
 }
 

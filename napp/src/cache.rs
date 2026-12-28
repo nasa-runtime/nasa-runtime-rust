@@ -333,8 +333,6 @@ fn validate_redis_reference(
 pub(crate) struct CacheComponent {
     /// Start 成功后保存的最终模式与连接配置，不在健康探针中重新读取。
     config: Option<CacheConfig>,
-    /// Ready 后交由 Runner 监督的后端健康 monitor。
-    critical_task: Option<ApplicationFuture<'static>>,
 }
 
 impl CacheComponent {
@@ -346,7 +344,6 @@ impl CacheComponent {
     pub(crate) fn new() -> Self {
         Self {
             config: None,
-            critical_task: None,
         }
     }
 }
@@ -485,14 +482,19 @@ impl ApplicationComponent for CacheComponent {
                 reason::HEALTHY,
                 std::time::Instant::now(),
             );
-            self.critical_task = Some(Box::pin(run_cache_monitor(
-                context.application().clone(),
-                cacheable::cache_handle(),
-                contributor,
-            )));
             context.activate(Box::new(CacheShutdown {
                 guard: Some(guard),
             }));
+            if context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "cache-health-monitor",
+                    Box::pin(run_cache_monitor(
+                        context.application().clone(),
+                        cacheable::cache_handle(),
+                        contributor,
+                    )),
+                )?;
+            }
             tracing::info!(
                 "cache component installed two-level runtime (broadcast={})",
                 config.invalidation.enabled
@@ -500,17 +502,6 @@ impl ApplicationComponent for CacheComponent {
             self.config = Some(config);
             Ok(())
         })
-    }
-
-    /// 业务作用：取出缓存后端健康 monitor，交给 Runner 在 Ready 后监督。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：两级缓存已装配时首次移交命名任务；禁用、本地模式、尚未装配或已移交时为 None，不在此执行探针。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("cache-health-monitor", task))
     }
 }
 

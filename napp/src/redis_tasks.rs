@@ -1,5 +1,6 @@
 //! 独立竞选与订阅的来源绑定、Ready 屏障和退出责任。
 
+use crate::future::StartupCleanup;
 use crate::readiness::{reason, DependencyState, ReadinessContributor, ReadinessPolicy};
 use crate::{
     Application, ApplicationError, ApplicationFuture, ApplicationPhase, ApplicationResult,
@@ -71,7 +72,7 @@ impl Drop for SubscriptionExit {
 
 #[derive(Default)]
 pub(crate) struct RedisTasks {
-    handlers: Mutex<(bool, BTreeMap<String, Handler>)>,
+    handlers: Mutex<(bool, BTreeMap<String, StartupCleanup<Handler>>)>,
     observations: Mutex<Vec<Observation>>,
     leaders: Mutex<Vec<ManagedRedisLeader>>,
     ready: CancellationToken,
@@ -126,10 +127,14 @@ impl RedisTasks {
     ///
     /// 参数说明：
     /// - `name`：`name` 为稳定计划名。
-    /// - `handler`：`handler` 为业务处理函数。
+    /// - `pending`：只有成功入队时才移交的业务处理函数，拒绝时由调用方锁外释放。
     ///
     /// 返回：未封口且名称唯一时成功，不创建任务。
-    pub(crate) fn register(&self, name: &str, handler: Handler) -> ApplicationResult<()> {
+    pub(crate) fn register(
+        &self,
+        name: &str,
+        pending: &mut Option<StartupCleanup<Handler>>,
+    ) -> ApplicationResult<()> {
         let mut handlers = self.handlers.lock().expect("Redis subscription plans");
         if handlers.0
             || handlers.1.len() >= 64
@@ -140,8 +145,34 @@ impl RedisTasks {
                 "Redis subscription plan is invalid, duplicated or closed",
             ));
         }
-        handlers.1.insert(name.to_owned(), handler);
+        handlers.1.insert(
+            name.to_owned(),
+            pending.take().expect("pending Redis subscription callback"),
+        );
         Ok(())
+    }
+
+    /// 业务作用：封口订阅登记，移交尚未安装的处理器并释放队列锁。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：队列当前拥有的处理器；已移交时为空，不影响运行中的订阅。
+    fn take_handlers(&self) -> BTreeMap<String, StartupCleanup<Handler>> {
+        let mut handlers = self.handlers.lock().expect("Redis subscription plans");
+        handlers.0 = true;
+        std::mem::take(&mut handlers.1)
+    }
+
+    /// 业务作用：退出时锁外归还未进入 Prepare 的订阅回调，避免捕获值保留旧应用。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：各回调析构的次要错误；已安装回调由实际订阅任务释放。
+    pub(crate) fn release_pending(&self) -> Vec<ApplicationError> {
+        self.take_handlers()
+            .into_values()
+            .filter_map(|mut handler| handler.release())
+            .collect()
     }
 
     /// 业务作用：准备独立 Redis 长期能力并立即登记唯一聚合清理责任。
@@ -170,11 +201,7 @@ impl RedisTasks {
                 .unwrap_or(serde_json::json!({})),
         )
         .map_err(|_| error("invalid redis_subscriptions declaration"))?;
-        let mut handlers = {
-            let mut handlers = self.handlers.lock().expect("Redis subscription plans");
-            handlers.0 = true;
-            std::mem::take(&mut handlers.1)
-        };
+        let mut handlers = self.take_handlers();
         if leaders.len() > 64 || subscriptions.len() > 64 {
             return Err(error("Redis derived plan count exceeds 64"));
         }
@@ -293,7 +320,7 @@ impl RedisTasks {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {},
-                    _ = consume(subscription, handler, limit, connected) => {
+                    _ = consume(subscription, handler.value(), limit, connected) => {
                         failed.store(true, Ordering::Release);
                     }
                 }
@@ -424,7 +451,7 @@ impl Drop for RedisTasksShutdown {
 /// 返回：handler 失败或超大消息时退出，由聚合 owner 分类；取消直接释放本次 future。
 async fn consume(
     mut subscription: nadis::pubsub::Subscription,
-    handler: Handler,
+    handler: &Handler,
     limit: usize,
     connected: Arc<AtomicBool>,
 ) {

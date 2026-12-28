@@ -1,5 +1,6 @@
 //! 普通 Stream、共享组 Proxy 和出站微批的命名装配、激活与关闭责任。
 
+use crate::future::StartupCleanup;
 use crate::managed_adapters::ManagedAdapter;
 use crate::readiness::{reason, DependencyState, ReadinessContributor, ReadinessPolicy};
 use crate::{
@@ -92,9 +93,9 @@ struct Registrations {
     /// Prepare 取出闭包后的单向登记门禁，失败也不重新开放。
     sealed: bool,
     /// 按计划名称登记的普通 Stream 处理器装配闭包。
-    streams: BTreeMap<String, StreamSetup>,
+    streams: BTreeMap<String, StartupCleanup<StreamSetup>>,
     /// 按计划名称登记的 Proxy 处理器装配闭包。
-    proxies: BTreeMap<String, ProxySetup>,
+    proxies: BTreeMap<String, StartupCleanup<ProxySetup>>,
 }
 
 #[derive(Clone)]
@@ -364,10 +365,14 @@ impl RedisDerived {
     ///
     /// 参数说明：
     /// - `name`：`name` 匹配命名配置。
-    /// - `setup`：`setup` 只登记事件处理策略。
+    /// - `pending`：待移交的事件处理目录，拒绝时保留调用方的锁外释放权。
     ///
     /// 返回：名称有效且未封口时成功，重复或超量拒绝。
-    pub(crate) fn register_stream(&self, name: &str, setup: StreamSetup) -> ApplicationResult<()> {
+    pub(crate) fn register_stream(
+        &self,
+        name: &str,
+        pending: &mut Option<StartupCleanup<StreamSetup>>,
+    ) -> ApplicationResult<()> {
         let mut plans = self.registrations.lock().expect("Redis derived plans");
         if plans.sealed
             || !valid_name(name)
@@ -376,17 +381,24 @@ impl RedisDerived {
         {
             return Err(error("invalid or duplicate Stream registration"));
         }
-        plans.streams.insert(name.into(), setup);
+        plans.streams.insert(
+            name.into(),
+            pending.take().expect("pending Redis Stream setup"),
+        );
         Ok(())
     }
     /// 业务作用：登记 Proxy 的主题与事件策略，不能借登记启动消费。
     ///
     /// 参数说明：
     /// - `name`：`name` 匹配命名配置。
-    /// - `setup`：`setup` 登记类型化 handler。
+    /// - `pending`：待移交的类型化处理器目录，拒绝时由调用方在锁外释放。
     ///
     /// 返回：有效唯一登记成功；封口后拒绝。
-    pub(crate) fn register_proxy(&self, name: &str, setup: ProxySetup) -> ApplicationResult<()> {
+    pub(crate) fn register_proxy(
+        &self,
+        name: &str,
+        pending: &mut Option<StartupCleanup<ProxySetup>>,
+    ) -> ApplicationResult<()> {
         let mut plans = self.registrations.lock().expect("Redis derived plans");
         if plans.sealed
             || !valid_name(name)
@@ -395,8 +407,49 @@ impl RedisDerived {
         {
             return Err(error("invalid or duplicate Proxy registration"));
         }
-        plans.proxies.insert(name.into(), setup);
+        plans.proxies.insert(
+            name.into(),
+            pending.take().expect("pending Redis Proxy setup"),
+        );
         Ok(())
+    }
+
+    /// 业务作用：同步封口 Stream 和 Proxy 登记，转移剩余计划到锁外。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：两类登记表及其逐项析构责任；再次调用返回空目录。
+    fn take_registrations(&self) -> Registrations {
+        let mut plans = self.registrations.lock().expect("Redis derived plans");
+        // 封口和取出同锁，阻止晚到处理器落进已移交的目录。
+        std::mem::replace(
+            &mut *plans,
+            Registrations {
+                sealed: true,
+                ..Registrations::default()
+            },
+        )
+    }
+
+    /// 业务作用：退出时释放尚未进入 Prepare 的 Stream 和 Proxy 装配闭包。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：锁外逐项释放产生的次要错误；各运行态仍由原 owner 管理。
+    pub(crate) fn release_pending(&self) -> Vec<ApplicationError> {
+        let plans = self.take_registrations();
+        let mut failures: Vec<_> = plans
+            .streams
+            .into_values()
+            .filter_map(|mut setup| setup.release())
+            .collect();
+        failures.extend(
+            plans
+                .proxies
+                .into_values()
+                .filter_map(|mut setup| setup.release()),
+        );
+        failures
     }
     /// 业务作用：冻结事件登记目录，校验命名计划后准备运行时与资源，并纳入统一激活和关闭管理。
     ///
@@ -419,15 +472,11 @@ impl RedisDerived {
         if streams.len() + proxies.len() + pipelines.len() > 64 {
             return Err(error("Redis derived plan count exceeds 64"));
         }
-        let (mut stream_handlers, mut proxy_handlers) = {
-            let mut plans = self.registrations.lock().expect("Redis derived plans");
-            // 配置与事件目录从此固定，后续装配不能与运行期注册交错。
-            plans.sealed = true;
-            (
-                std::mem::take(&mut plans.streams),
-                std::mem::take(&mut plans.proxies),
-            )
-        };
+        let Registrations {
+            streams: mut stream_handlers,
+            proxies: mut proxy_handlers,
+            ..
+        } = self.take_registrations();
         let batch = app.info().mode() == ApplicationMode::Batch;
         // Batch 没有持续接流阶段，仅允许在生命周期内提交出站工作。
         if batch && (streams.values().any(|p| p.enabled) || proxies.values().any(|p| p.enabled)) {
@@ -508,10 +557,12 @@ impl RedisDerived {
             let client =
                 crate::redis::redis_handle(&app, plan.redis_ref.as_deref().unwrap_or("default"))
                     .await?;
+            let subscriber = client.subscribe(required(&plan.stream)?);
             let setup = stream_handlers
                 .remove(&name)
-                .expect("validated Stream registration");
-            let subscriber = setup(client.subscribe(required(&plan.stream)?)).with_cfg(plan.config);
+                .expect("validated Stream registration")
+                .take();
+            let subscriber = setup(subscriber).with_cfg(plan.config);
             if !(1..=256).contains(&subscriber.handler_count()) {
                 return Err(error("Stream event directory must contain 1..256 handlers"));
             }
@@ -538,9 +589,11 @@ impl RedisDerived {
             )
             .await
             .map_err(|_| error("Proxy preparation failed"))?;
-            proxy_handlers
+            let setup = proxy_handlers
                 .remove(&name)
-                .expect("validated Proxy registration")(&mut prepared);
+                .expect("validated Proxy registration")
+                .take();
+            setup(&mut prepared);
             if !(1..=256).contains(&prepared.handler_count()) {
                 return Err(error("Proxy route directory must contain 1..256 handlers"));
             }

@@ -182,7 +182,6 @@ struct DbMonitorInput {
 
 /// 业务作用：统一管理同一 Application 中全部 MySQL、PostgreSQL 与 SQLite datasource 的生命周期。
 pub(crate) struct DbComponent {
-    critical_task: Option<ApplicationFuture<'static>>,
     #[cfg(feature = "db")]
     mysql_pools: BTreeMap<String, natx::MySqlPool>,
     #[cfg(feature = "db-pgsql")]
@@ -213,7 +212,6 @@ impl DbComponent {
     /// 返回：不持有连接、catalog 或健康任务的生命周期组件。
     pub(crate) fn new() -> Self {
         Self {
-            critical_task: None,
             #[cfg(feature = "db")]
             mysql_pools: BTreeMap::new(),
             #[cfg(feature = "db-pgsql")]
@@ -768,7 +766,12 @@ impl ApplicationComponent for DbComponent {
 
             let monitor_inputs = build_monitor_inputs(&application, self)?;
             if !monitor_inputs.is_empty() {
-                self.critical_task = Some(Box::pin(run_db_monitor(application, monitor_inputs)));
+                if context.stages_critical_tasks() {
+                    context.stage_critical_task(
+                        "db-health-monitor",
+                        Box::pin(run_db_monitor(application, monitor_inputs)),
+                    )?;
+                }
             }
             Ok(())
         })
@@ -1059,17 +1062,6 @@ impl ApplicationComponent for DbComponent {
             Ok(())
         })
     }
-
-    /// 业务作用：把唯一数据库健康监控任务移交给 Application 监督器。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：首次调用返回已暂存任务；之后返回 `None`，避免重复监督。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("db-health-monitor", task))
-    }
 }
 
 #[cfg(any(feature = "saga", feature = "saga-pgsql"))]
@@ -1315,14 +1307,19 @@ impl DbComponent {
         deferred
             .contributor
             .observe(DependencyState::Ready, reason::HEALTHY, Instant::now());
-        self.critical_task = Some(Box::pin(run_db_monitor(
-            context.application().clone(),
-            vec![DbMonitorInput {
-                name: DEFAULT_DATASOURCE.to_owned(),
-                pool,
-                contributor: deferred.contributor,
-            }],
-        )));
+        if context.stages_critical_tasks() {
+            context.stage_critical_task(
+                "db-health-monitor",
+                Box::pin(run_db_monitor(
+                    context.application().clone(),
+                    vec![DbMonitorInput {
+                        name: DEFAULT_DATASOURCE.to_owned(),
+                        pool,
+                        contributor: deferred.contributor,
+                    }],
+                )),
+            )?;
+        }
         Ok(())
     }
 }

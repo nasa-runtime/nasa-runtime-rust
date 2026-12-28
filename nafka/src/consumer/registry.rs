@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::consumer::erased::{erase_batch, erase_single, ConsumerMeta, ErasedConsumer};
+use crate::consumer::erased::{erase_batch, erase_single, ConsumerMeta, ErasedConsumer, HeldRoute};
 use crate::consumer::supervisor::{GroupHandle, GroupPlan, OwnerMode, StartupGate};
 use crate::consumer::{AckMode, BatchConsumer, GroupSpec, PassthroughConsumer, SingleConsumer};
 use crate::error::{NafkaError, Result};
@@ -33,32 +33,213 @@ impl ActivationLease {
     }
 }
 
-/// 业务作用：回滚已启动的 owner，并在任一 owner 未能在 deadline 内退出时保留激活租约。
-///
-/// 直接丢弃 `stop_until` 的结果会让租约随 `Drop` 释放，而线程可能仍然存活——
-/// 此时第二个同名 client 就能并发启动，违反「同 client 单激活」。
-///
-/// 参数说明：
-///
-/// - `started`: 已经 spawn 的 owner 句柄。
-/// - `deadline`: 回滚总截止时刻。
-/// - `lease`: 本次启动持有的激活租约。
-///
-/// 返回：等待全部停止尝试结束；任一失败则永久保留静态激活占位并记录错误，全部成功时保留租约供调用方退出时释放。
-async fn rollback_started(
-    started: &std::collections::BTreeMap<String, Arc<GroupHandle>>,
-    deadline: std::time::Instant,
-    lease: &mut Option<ActivationLease>,
-) {
-    let results =
-        futures::future::join_all(started.values().map(|handle| handle.stop_until(deadline))).await;
-    if results.iter().any(std::result::Result::is_err) {
-        // 有 owner 线程没能确认退出：让租约随进程存续，宁可后续启动被拒，
-        // 也不能让两个运行时同时持有同一个 collected client。
-        if let Some(lease) = lease.as_mut() {
-            lease.leak_on_uncertain_stop();
+type StartedSlots = BTreeMap<String, Vec<Arc<super::supervisor::OwnerHandle>>>;
+
+#[derive(Default)]
+struct PendingSlots {
+    owners: StartedSlots,
+    spawning: BTreeSet<String>,
+}
+
+/// Tracks native slots before their group is published to the consumer directory.
+pub(crate) struct PendingStartup {
+    gate: Arc<StartupGate>,
+    slots: Mutex<PendingSlots>,
+}
+
+struct SlotReservation<'a> {
+    startup: &'a PendingStartup,
+    group: Option<String>,
+}
+
+impl SlotReservation<'_> {
+    fn attach(mut self, owner: Arc<super::supervisor::OwnerHandle>) {
+        let group = self.group.take().expect("reserved Kafka startup slot");
+        let mut slots = self.startup.slots();
+        slots.spawning.remove(&group);
+        slots.owners.entry(group).or_default().push(owner);
+    }
+}
+
+impl Drop for SlotReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(group) = self.group.take() {
+            self.startup.slots().spawning.remove(&group);
         }
-        tracing::error!("consumer 启动回滚时有 owner 未在 deadline 内退出，保留激活租约");
+    }
+}
+
+impl PendingStartup {
+    fn slots(&self) -> std::sync::MutexGuard<'_, PendingSlots> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn start_slot(
+        &self,
+        runtime: &crate::KafkaProxyInner,
+        config: Arc<super::group::OwnerRuntime>,
+        plan: GroupPlan,
+    ) -> Result<(
+        Arc<super::supervisor::OwnerHandle>,
+        tokio::sync::oneshot::Receiver<Result<()>>,
+    )> {
+        let group = plan.group.clone();
+        {
+            let mut slots = self.slots();
+            if runtime
+                .consumers_stop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+                || self.gate.is_aborted()
+            {
+                return Err(NafkaError::Lifecycle("consumer admission is closed".into()));
+            }
+            if !slots.spawning.insert(group.clone()) {
+                return Err(NafkaError::Lifecycle(
+                    "a Kafka consumer slot is already being created".into(),
+                ));
+            }
+        }
+        let reservation = SlotReservation {
+            startup: self,
+            group: Some(group),
+        };
+        let (owner, result) =
+            super::supervisor::OwnerHandle::start(config, plan, self.gate.clone())?;
+        reservation.attach(owner.clone());
+        if runtime
+            .consumers_stop_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.gate.abort();
+        }
+        Ok((owner, result))
+    }
+
+    pub(crate) fn owns_group(&self, group: &str) -> bool {
+        let slots = self.slots();
+        slots.owners.contains_key(group) || slots.spawning.contains(group)
+    }
+
+    pub(crate) fn snapshot(&self) -> StartedSlots {
+        self.slots().owners.clone()
+    }
+
+    pub(crate) fn report_snapshot(&self) -> (StartedSlots, BTreeSet<String>) {
+        let slots = self.slots();
+        (slots.owners.clone(), slots.spawning.clone())
+    }
+
+    pub(crate) fn abort(&self) {
+        self.gate.abort();
+    }
+}
+
+pub(crate) struct StartupAttempt {
+    source: std::sync::Weak<crate::KafkaProxyInner>,
+    pending: Arc<PendingStartup>,
+    committed: bool,
+    lease: Option<ActivationLease>,
+}
+
+impl StartupAttempt {
+    pub(crate) fn new(source: &Arc<crate::KafkaProxyInner>, gate: Arc<StartupGate>) -> Self {
+        let pending = Arc::new(PendingStartup {
+            gate,
+            slots: Mutex::new(PendingSlots::default()),
+        });
+        source
+            .pending_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(pending.clone());
+        Self {
+            source: Arc::downgrade(source),
+            pending,
+            committed: false,
+            lease: None,
+        }
+    }
+
+    pub(crate) fn pending(&self) -> &PendingStartup {
+        &self.pending
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.committed = true;
+        if let Some(source) = self.source.upgrade() {
+            source
+                .pending_starts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|current| !Arc::ptr_eq(current, &self.pending));
+        }
+    }
+
+    async fn rollback(&mut self, deadline: std::time::Instant) {
+        self.pending.abort();
+        let owners = self.pending.snapshot();
+        let results = futures::future::join_all(
+            owners
+                .values()
+                .flatten()
+                .map(|owner| owner.stop_until(deadline)),
+        )
+        .await;
+        if results
+            .iter()
+            .any(|result| matches!(result, Err(NafkaError::GroupFatal { .. })))
+        {
+            tracing::error!("consumer owner exited after a thread failure during startup rollback");
+        }
+        if owners.values().flatten().any(|owner| !owner.exited()) {
+            if let Some(lease) = self.lease.as_mut() {
+                lease.leak_on_uncertain_stop();
+            }
+            tracing::error!("consumer startup rollback could not confirm all thread exits");
+        }
+    }
+}
+
+impl Drop for StartupAttempt {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.pending.abort();
+        let owners = self.pending.snapshot();
+        let source = self.source.clone();
+        let pending = self.pending.clone();
+        // Move the client name, rather than a releasing RAII guard. If spawning fails,
+        // the activation remains held until process exit.
+        let client = self.lease.take().and_then(|mut lease| lease.client.take());
+        let finish = move || {
+            for owner in owners.values().flatten() {
+                owner.join_blocking();
+            }
+            if let Some(source) = source.upgrade() {
+                source.finish_pending_start(&pending);
+            }
+            if let Some(client) = client {
+                release_activation(&client);
+            }
+        };
+        if self
+            .pending
+            .snapshot()
+            .values()
+            .flatten()
+            .all(|owner| owner.exited())
+        {
+            finish();
+        } else if std::thread::Builder::new()
+            .name("nafka-start-reaper".into())
+            .spawn(finish)
+            .is_err()
+        {
+            tracing::error!("failed to start consumer rollback reaper");
+        }
     }
 }
 
@@ -218,6 +399,43 @@ impl ConsumerRegistryBuilder {
         Ok(self)
     }
 
+    #[doc(hidden)]
+    pub fn __check_owner(&self, expected: &KafkaProxy) -> Result<()> {
+        if Arc::ptr_eq(&self.proxy.inner, &expected.inner) {
+            Ok(())
+        } else {
+            Err(NafkaError::Registry(
+                "managed routes require the original Kafka client".into(),
+            ))
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn __register_managed_single<C: SingleConsumer>(
+        mut self,
+        consumer: C,
+        hold: Arc<dyn Send + Sync>,
+    ) -> Result<Self> {
+        self.push_typed(Arc::new(HeldRoute {
+            inner: erase_single(consumer)?,
+            hold,
+        }))?;
+        Ok(self)
+    }
+
+    #[doc(hidden)]
+    pub fn __register_managed_batch<C: BatchConsumer>(
+        mut self,
+        consumer: C,
+        hold: Arc<dyn Send + Sync>,
+    ) -> Result<Self> {
+        self.push_typed(Arc::new(HeldRoute {
+            inner: erase_batch(consumer)?,
+            hold,
+        }))?;
+        Ok(self)
+    }
+
     /// 业务作用：登记在 poll 栈内同步借用原文的少拷贝消费者。
     ///
     /// 参数说明：
@@ -316,7 +534,7 @@ impl ConsumerRegistryBuilder {
         let collected_client = self.collected_client.clone();
         // 占位必须发生在任何可能失败的步骤之前，并由 RAII 覆盖全部提前返回路径；
         // 只有走到最后的成功分支才把所有权转交运行时。
-        let mut lease = if let Some(client) = collected_client.as_deref() {
+        let lease = if let Some(client) = collected_client.as_deref() {
             Some(ActivationLease::acquire(client)?)
         } else {
             None
@@ -403,7 +621,13 @@ impl ConsumerRegistryBuilder {
                     "consumer registry 已经冻结并启动".into(),
                 ));
             }
-            if self.proxy.inner.lifecycle() != crate::Lifecycle::Created {
+            if self
+                .proxy
+                .inner
+                .consumers_stop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+                || self.proxy.inner.lifecycle() != crate::Lifecycle::Created
+            {
                 return Err(NafkaError::Lifecycle(format!(
                     "运行时已进入 {:?}，不能启动 consumer registry",
                     self.proxy.inner.lifecycle()
@@ -420,16 +644,25 @@ impl ConsumerRegistryBuilder {
                 "consumer group 已由事务 owner 占用".into(),
             ));
         }
+        if self
+            .proxy
+            .inner
+            .pending_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|attempt| plans.keys().any(|group| attempt.owns_group(group)))
+        {
+            return Err(NafkaError::Lifecycle(
+                "a previous consumer startup is still stopping".into(),
+            ));
+        }
+        let mut attempt = StartupAttempt::new(&self.proxy.inner, startup_gate.clone());
+        attempt.lease = lease;
         let mut started = BTreeMap::new();
         let mut startup_results = Vec::new();
         for (group, plan) in plans {
-            match GroupHandle::start(
-                Arc::clone(&self.proxy.inner),
-                plan,
-                Arc::clone(&startup_gate),
-            )
-            .await
-            {
+            match GroupHandle::start(Arc::clone(&self.proxy.inner), plan, attempt.pending()).await {
                 Ok((handle, startup_result)) => {
                     startup_results.push((group.clone(), startup_result));
                     started.insert(group, handle);
@@ -440,7 +673,7 @@ impl ConsumerRegistryBuilder {
                         + std::time::Duration::from_millis(
                             self.proxy.config().behavior.shutdown_timeout_ms,
                         );
-                    rollback_started(&started, deadline, &mut lease).await;
+                    attempt.rollback(deadline).await;
                     return Err(error);
                 }
             }
@@ -464,7 +697,7 @@ impl ConsumerRegistryBuilder {
                 + std::time::Duration::from_millis(
                     self.proxy.config().behavior.shutdown_timeout_ms,
                 );
-            rollback_started(&started, deadline, &mut lease).await;
+            attempt.rollback(deadline).await;
             return Err(error);
         }
 
@@ -480,7 +713,13 @@ impl ConsumerRegistryBuilder {
                 Err(NafkaError::Lifecycle(
                     "consumer registry 已经冻结并启动".into(),
                 ))
-            } else if self.proxy.inner.lifecycle() != crate::Lifecycle::Created {
+            } else if self
+                .proxy
+                .inner
+                .consumers_stop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+                || self.proxy.inner.lifecycle() != crate::Lifecycle::Created
+            {
                 Err(NafkaError::Lifecycle(format!(
                     "运行时已进入 {:?}，不能启动 consumer registry",
                     self.proxy.inner.lifecycle()
@@ -492,7 +731,7 @@ impl ConsumerRegistryBuilder {
                     .transition(crate::Lifecycle::Created, crate::Lifecycle::Running)
                 {
                     Ok(()) => {
-                        if let Some(lease) = lease.take() {
+                        if let Some(lease) = attempt.lease.take() {
                             *self
                                 .proxy
                                 .inner
@@ -502,6 +741,7 @@ impl ConsumerRegistryBuilder {
                                 Some(lease.into_owner());
                         }
                         *existing = std::mem::take(&mut started);
+                        attempt.commit();
                         // 在 groups 写锁内放行：shutdown 只有拿到同一把写锁后才能切换
                         // ShuttingDown，因此不会漏掉已启动但尚未进入 map 的 owner。
                         startup_gate.open();
@@ -518,7 +758,7 @@ impl ConsumerRegistryBuilder {
                 + std::time::Duration::from_millis(
                     self.proxy.config().behavior.shutdown_timeout_ms,
                 );
-            rollback_started(&started, deadline, &mut lease).await;
+            attempt.rollback(deadline).await;
             return Err(error);
         }
         drop(_consumer_lifecycle);

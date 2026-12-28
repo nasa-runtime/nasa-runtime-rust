@@ -199,8 +199,6 @@ pub struct ReadinessSnapshot {
 /// 单个贡献项的可变状态,置于 per-entry 短临界区之后。
 #[derive(Debug)]
 struct EntryState {
-    /// 注册时固定的组件身份，用于按组件聚合诊断。
-    component: Arc<str>,
     /// 注册时固定的阈值、关键性与新鲜度约束。
     policy: ReadinessPolicy,
     /// 最近达到阈值或被显式降级的状态，读取时还需复验期限。
@@ -215,19 +213,19 @@ struct EntryState {
     last_observed: Option<Instant>,
     /// 租约贡献的绝对单调期限，普通观测会清除此限制。
     valid_until: Option<Instant>,
+    #[cfg(feature = "discovery-runtime")]
+    discovery_eligibility: Option<nadisc_runtime::ManualEligibility>,
 }
 
 impl EntryState {
     /// 业务作用：创建尚无观测的贡献项状态，并冻结组件身份与阈值策略。
     ///
     /// 参数说明：
-    /// - `component`：`component` 是组件身份。
     /// - `policy`：`policy` 决定依赖失败如何影响整体就绪。
     ///
     /// 返回：尚未取得观测或租约证据的 Unknown 状态。
-    fn new(component: Arc<str>, policy: ReadinessPolicy) -> Self {
+    fn new(policy: ReadinessPolicy) -> Self {
         Self {
-            component,
             policy,
             published: DependencyState::Unknown,
             reason: reason::UNOBSERVED,
@@ -235,6 +233,8 @@ impl EntryState {
             fail_streak: 0,
             last_observed: None,
             valid_until: None,
+            #[cfg(feature = "discovery-runtime")]
+            discovery_eligibility: None,
         }
     }
 
@@ -249,6 +249,10 @@ impl EntryState {
     fn advance(&mut self, raw: DependencyState, observed_reason: &'static str, now: Instant) {
         self.last_observed = Some(now);
         self.valid_until = None;
+        #[cfg(feature = "discovery-runtime")]
+        {
+            self.discovery_eligibility = None;
+        }
         match raw {
             DependencyState::Ready => {
                 self.success_streak = self.success_streak.saturating_add(1);
@@ -297,6 +301,12 @@ impl EntryState {
             (Some(after), Some(at)) if now.saturating_duration_since(at) >= after
         );
         // 租约型依赖按绝对单调期限失效；即使续租任务阻塞，读取就绪状态也不能延长权威。
+        #[cfg(feature = "discovery-runtime")]
+        let stale = stale
+            || self
+                .discovery_eligibility
+                .as_ref()
+                .is_some_and(|eligibility| !eligibility.is_current(now.into()));
         if stale || self.valid_until.is_some_and(|deadline| now >= deadline) {
             let state = if self.policy.affects_ready {
                 DependencyState::NotReady
@@ -338,12 +348,7 @@ impl ReadinessContributor {
     /// 返回：在同一临界区推进观测并保存期限；未来期限按恢复阈值推进 Ready，已到期证据计作失败。
     /// 无论是否达到阈值，读取到已到期的期限时，关键依赖立即为 NotReady，非关键依赖为 Degraded。
     /// 此方法只记录证据，不取得或续租外部控制权。
-    #[cfg(any(
-        feature = "saga",
-        feature = "saga-pgsql",
-        feature = "discovery-runtime",
-        feature = "config-watch"
-    ))]
+    #[cfg(any(feature = "saga", feature = "saga-pgsql", feature = "config-watch"))]
     pub(crate) fn observe_ready_until(&self, deadline: Instant) {
         let mut entry = self
             .entry
@@ -358,6 +363,41 @@ impl ReadinessContributor {
         }
         // advance 会清除上一轮期限；本轮即使已过期也必须保存，避免失败阈值保留 Ready 后失去失效边界。
         entry.valid_until = Some(deadline);
+    }
+
+    /// 业务作用：发布发现注册健康证据，使聚合读取可以独立裁决远端过期和手动资格变化。
+    ///
+    /// 参数说明：
+    /// - `sampled_until`：发现快照采样时的有效期，手动资格下可能包含当时的本地期限。
+    /// - `eligibility`：可复验手动资格代次和当前期限的证据，同时携带原远端截止点。
+    ///
+    /// 返回：证据有效则推进 Ready，否则记录失败；同代续期可保留就绪，换代须等待新回查。
+    #[cfg(feature = "discovery-runtime")]
+    pub(crate) fn observe_discovery_ready(
+        &self,
+        sampled_until: Instant,
+        eligibility: Option<nadisc_runtime::ManualEligibility>,
+    ) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        // 只保存远端截止点；本地资格可能在监测任务下一次采样之前续期、缩短或换代。
+        let deadline = eligibility.as_ref().map_or(sampled_until, |evidence| {
+            evidence.remote_valid_until().into_std()
+        });
+        if deadline <= now
+            || eligibility
+                .as_ref()
+                .is_some_and(|value| !value.is_current(now.into()))
+        {
+            entry.advance(DependencyState::NotReady, reason::NOT_READY, now);
+        } else {
+            entry.advance(DependencyState::Ready, reason::HEALTHY, now);
+        }
+        entry.valid_until = Some(deadline);
+        entry.discovery_eligibility = eligibility;
     }
 
     /// 业务作用：以本次探测更新连续成功或失败计数，由注册策略决定是否发布新的依赖状态。
@@ -409,7 +449,7 @@ impl ReadinessContributor {
     ///
     /// 返回：使用当前单调时刻刷新观测；状态何时发布取决于贡献项注册时的阈值，
     /// 此入口不更换策略，也不直接修改 Application 的生命周期状态。
-    #[cfg(feature = "kafka")]
+    #[cfg(any(feature = "kafka", feature = "discovery-runtime"))]
     pub fn set_ready(&self, ready: bool) {
         let (state, why) = if ready {
             (DependencyState::Ready, reason::HEALTHY)
@@ -428,10 +468,20 @@ impl ReadinessContributor {
 /// 各 entry 的已发布状态并聚合,不做网络 I/O。
 pub struct ReadinessRegistry {
     /// 按稳定名称排序的贡献项；注册表锁保护目录，各项锁保护状态与期限。
-    entries: RwLock<BTreeMap<Arc<str>, Arc<Mutex<EntryState>>>>,
+    entries: RwLock<BTreeMap<Arc<str>, RegisteredReadiness>>,
     /// 初始化结束后的单向注册门禁，不影响已有贡献项更新观测。
     sealed: AtomicBool,
 }
+
+struct RegisteredReadiness {
+    /// 注册时固定的归属，可在取得贡献项状态锁前排除发现自身。
+    component: Arc<str>,
+    entry: Arc<Mutex<EntryState>>,
+}
+
+/// 启动前已封存的本地关键依赖目录，确认时可直接访问贡献项。
+#[cfg(feature = "discovery-runtime")]
+pub(crate) struct LocalDiscoveryReadiness(Vec<Arc<Mutex<EntryState>>>);
 
 impl ReadinessRegistry {
     /// 业务作用：创建没有动态贡献项的注册表。
@@ -490,8 +540,14 @@ impl ReadinessRegistry {
         if component.trim().is_empty() {
             return Err(RegisterError::EmptyName);
         }
-        let entry = Arc::new(Mutex::new(EntryState::new(component, policy)));
-        entries.insert(name, Arc::clone(&entry));
+        let entry = Arc::new(Mutex::new(EntryState::new(policy)));
+        entries.insert(
+            name,
+            RegisteredReadiness {
+                component,
+                entry: Arc::clone(&entry),
+            },
+        );
         Ok(ReadinessContributor {
             entry,
         })
@@ -525,18 +581,14 @@ impl ReadinessRegistry {
         let mut snapshots: Vec<DependencySnapshot> = Vec::with_capacity(entries.len());
         let mut ready = true;
         let mut degraded = false;
-        for (name, entry) in entries.iter() {
-            let (component, affects_ready, state, reason) = {
-                let guard = entry
+        for (name, source) in entries.iter() {
+            let (affects_ready, state, reason) = {
+                let guard = source
+                    .entry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (state, reason) = guard.effective(now);
-                (
-                    Arc::clone(&guard.component),
-                    guard.policy.affects_ready,
-                    state,
-                    reason,
-                )
+                (guard.policy.affects_ready, state, reason)
             };
             match state {
                 DependencyState::Ready => {}
@@ -550,7 +602,7 @@ impl ReadinessRegistry {
                 }
             }
             snapshots.push(DependencySnapshot {
-                component,
+                component: Arc::clone(&source.component),
                 name: Arc::clone(name),
                 state,
                 reason,
@@ -572,6 +624,73 @@ impl ReadinessRegistry {
     /// 否则为 false；不检查 Application 生命周期，也不保留本次判断之后的接流权威。
     pub fn all_ready(&self) -> bool {
         self.snapshot(Instant::now()).ready
+    }
+
+    /// 业务作用：在 Ready 阶段取得已封存的本地关键业务贡献项，避免确认时回读发现自身。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：保留本轮相关贡献项的只读句柄，启动提交期间无需再获取目录锁。
+    #[cfg(feature = "discovery-runtime")]
+    pub(crate) fn local_discovery_readiness(&self) -> LocalDiscoveryReadiness {
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut local = Vec::new();
+        for source in entries.values() {
+            // 发现贡献可能反查注册资格，必须在取得贡献项锁前排除以避免循环取锁。
+            if source.component.as_ref() == "discovery" {
+                continue;
+            }
+            let entry = source
+                .entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entry.policy.affects_ready {
+                local.push(Arc::clone(&source.entry));
+            }
+        }
+        LocalDiscoveryReadiness(local)
+    }
+}
+
+#[cfg(feature = "discovery-runtime")]
+impl LocalDiscoveryReadiness {
+    /// 业务作用：在全部关键业务依赖的状态锁内确认启动接流资格。
+    ///
+    /// 参数说明：
+    /// - `confirm`：在同一锁范围内提交启动结果的同步动作，接收最早失效时刻。
+    ///
+    /// 返回：依赖均可服务时执行动作；任一依赖失效时不发布启动证据。
+    pub(crate) fn with_ready(&self, confirm: impl FnOnce(Option<Instant>)) {
+        let guards: Vec<_> = self
+            .0
+            .iter()
+            .map(|entry| {
+                entry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .collect();
+        let now = Instant::now();
+        let mut valid_until: Option<Instant> = None;
+        for entry in &guards {
+            if !matches!(
+                entry.effective(now).0,
+                DependencyState::Ready | DependencyState::Degraded
+            ) {
+                return;
+            }
+            let stale_at = entry
+                .last_observed
+                .zip(entry.policy.stale_after)
+                .and_then(|(at, after)| at.checked_add(after));
+            for until in [stale_at, entry.valid_until].into_iter().flatten() {
+                valid_until = Some(valid_until.map_or(until, |current| current.min(until)));
+            }
+        }
+        confirm(valid_until);
     }
 }
 

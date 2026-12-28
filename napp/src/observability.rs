@@ -14,7 +14,6 @@ use tokio_util::sync::CancellationToken;
 pub struct ObservabilityComponent {
     exporter: Option<Arc<Exporter>>,
     collector: Option<Arc<ResourceCollector>>,
-    task: Option<ApplicationFuture<'static>>,
 }
 
 impl ObservabilityComponent {
@@ -27,7 +26,6 @@ impl ObservabilityComponent {
         Self {
             exporter: None,
             collector: None,
-            task: None,
         }
     }
 }
@@ -139,25 +137,30 @@ impl ApplicationComponent for ObservabilityComponent {
                 stop: stop.clone(),
                 collector: collector.clone(),
             }));
-            self.task = Some(Box::pin(async move {
-                let export = async {
-                    if let Some(exporter) = exporter {
-                        exporter.run(listener, stop.clone()).await;
-                    } else {
-                        stop.cancelled().await;
-                    }
-                    Ok(())
-                };
-                let collect = async {
-                    if let Some(collector) = collector {
-                        collector.run(stop.clone()).await.map_err(start_error)?;
-                    } else {
-                        stop.cancelled().await;
-                    }
-                    Ok(())
-                };
-                tokio::try_join!(export, collect).map(|_| ())
-            }));
+            if context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "observability-exporter",
+                    Box::pin(async move {
+                        let export = async {
+                            if let Some(exporter) = exporter {
+                                exporter.run(listener, stop.clone()).await;
+                            } else {
+                                stop.cancelled().await;
+                            }
+                            Ok(())
+                        };
+                        let collect = async {
+                            if let Some(collector) = collector {
+                                collector.run(stop.clone()).await.map_err(start_error)?;
+                            } else {
+                                stop.cancelled().await;
+                            }
+                            Ok(())
+                        };
+                        tokio::try_join!(export, collect).map(|_| ())
+                    }),
+                )?;
+            }
             Ok(())
         })
     }
@@ -175,17 +178,6 @@ impl ApplicationComponent for ObservabilityComponent {
             })?;
         }
         Ok(())
-    }
-
-    /// 业务作用：把唯一出口任务交给 Runner 接管，等待最终门禁与统一执行许可。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：仅移交一次；正常停机由已登记 action 取消。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.task
-            .take()
-            .map(|task| ("observability-exporter", task))
     }
 }
 

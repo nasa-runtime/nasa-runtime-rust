@@ -51,9 +51,6 @@ where
             return ExitCode::FAILURE;
         }
     };
-    // 预读到的整个 `application.*` 在这里被固定下来；组件在合并远端 overlay 后按它做 bootstrap-only 判定。
-    let pinned_application = preflight.pinned_application.clone();
-
     let runtime = match build_runtime(preflight.worker_threads) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -61,31 +58,14 @@ where
             return ExitCode::FAILURE;
         }
     };
-    let mut runner = ApplicationRunner::new(preflight.info, preflight.initial_config)
-        .startup_timeout(preflight.startup_timeout)
-        .shutdown_timeout(preflight.shutdown_timeout)
-        .with_process_signals();
-    runner = match runner.with_strict_source(preflight.source) {
-        Ok(runner) => runner,
+    let runner = match runner_from_preflight(&spec, preflight) {
+        Ok(runner) => runner.with_process_signals(),
         Err(error) => {
             report_preflight(&error);
             runtime.shutdown_background();
             return ExitCode::FAILURE;
         }
     };
-    // 逐个声明组件构造运行对象；声明了却未编译/未支持的组件必须 fail-fast，
-    // 不允许“通过宏校验但运行期静默无视”，避免装配配置在运行期失效。
-    for component in spec.components() {
-        let component = match build_component(*component, &spec, pinned_application.as_ref()) {
-            Ok(component) => component,
-            Err(error) => {
-                report_preflight(&error);
-                runtime.shutdown_background();
-                return ExitCode::FAILURE;
-            }
-        };
-        runner = runner.with_component(component);
-    }
 
     // catch 位于 runtime 所有权作用域内；无论 future 正常返回还是 unwind，下一行都会消费 runtime。
     let outcome = catch_unwind(AssertUnwindSafe(|| runtime.block_on(runner.run(user_hook))));
@@ -110,6 +90,26 @@ where
             ExitCode::FAILURE
         }
     }
+}
+
+pub(crate) fn runner_from_preflight(
+    spec: &ApplicationSpec,
+    preflight: Preflight,
+) -> crate::ApplicationResult<ApplicationRunner> {
+    let mut runner = ApplicationRunner::new(preflight.info, preflight.initial_config)
+        .with_checked_initializers(preflight.initializers)
+        .startup_timeout(preflight.startup_timeout)
+        .shutdown_timeout(preflight.shutdown_timeout)
+        .with_strict_source(preflight.source)?;
+    // 声明组件按原顺序登记，启动前统一校验。固定的本地 application 配置沿用预检值。
+    for component in spec.components() {
+        runner = runner.with_component(build_component(
+            *component,
+            spec,
+            preflight.pinned_application.as_ref(),
+        )?);
+    }
+    Ok(runner)
 }
 
 /// 业务作用：把声明组件构造成运行对象，确保声明的能力真实生效或在副作用前明确失败。

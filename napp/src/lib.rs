@@ -44,6 +44,13 @@
 //! 通过 Application 的显式配置和启动期计划装配。宿主持有准入、健康和关闭 owner；默认 feature
 //! 为空，未选择的能力不建连。可用入口随对应 feature 导出，持久提交与租约仍由各自后端裁决。
 //!
+//! 业务组件使用 `#[nasa::compoment]` 声明，`#[resource]` 字段按实际类型和可选 qualifier 克隆共享句柄。
+//! Service 在 UserHook 通过 [`Application::register`] 或 [`Application::register_named`] 提供手动资源；
+//! 容器在全部 Prepare 完成后、initializer 前构造并发布依赖图。Batch 的工作负载在装配后运行，
+//! 其中的登记供后续查找。组件只使用已发布的句柄，关闭责任由原 owner 负责。
+//! [字段属性与组件类型清单](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp-macro/src/resource.md)
+//! 包含命名、可选依赖与发布阶段。
+//!
 //! 本 crate 统一拥有配置快照、组件启动与反向停机、受管任务以及 Ready 发布。业务 initializer
 //! 是 `Prepare` 与 `Seal` 之间的固定屏障：静态属性入口与 Service 启动 Hook 的运行时入口先合并
 //! 冻结为同一份依赖图；migration 和出站依赖准备完成后再严格执行全部 `before`、全部
@@ -173,7 +180,9 @@ pub use tls_http::{ManagedHttpClient, ManagedHttpResponse};
 #[cfg(feature = "redis")]
 mod redis_partition;
 #[cfg(feature = "redis")]
-pub use redis_partition::{RedisPartitionObservation, RedisPartitionStopResult};
+pub use redis_partition::{
+    ManagedRedisPartitionPublisher, RedisPartitionObservation, RedisPartitionStopResult,
+};
 
 mod application;
 /// 两级缓存组件:配置驱动装配 L2 + 失效广播,托管 CacheRuntimeGuard 生命周期。
@@ -627,6 +636,11 @@ pub mod components {
 /// 属性入口展开代码使用的依赖桥；不属于业务稳定接口。
 #[doc(hidden)]
 pub mod __private {
+    #[doc(hidden)]
+    pub trait __CompomentDeclared {
+        /// 组件依赖图使用的描述。调用方路径在组件的词法作用域中解析。
+        const DESCRIPTOR: crate::DiDescriptor;
+    }
     pub use anyhow;
     #[cfg(feature = "web")]
     pub use axum;
@@ -648,3 +662,18 @@ pub use ws_client::ManagedWsClient;
 
 #[cfg(feature = "hystrix")]
 mod hystrix_managed;
+
+mod callback;
+pub use callback::{CallbackBinding, CallbackCall};
+
+mod di;
+#[doc(hidden)]
+pub use di::{DiDescriptor, DiField, DiInputs, DiKeySpec, DiOutput, COLLECTED_COMPONENTS};
+
+#[cfg(feature = "rest")]
+#[doc(hidden)]
+pub use di::DiRestMethod;
+
+#[cfg(any(feature = "db", feature = "db-pgsql", feature = "db-sqlite"))]
+#[doc(hidden)]
+pub use di::DiSource;

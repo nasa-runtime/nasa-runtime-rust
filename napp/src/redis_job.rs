@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nadis::job::{
-    JobConfig, JobDefinition, JobHandler, JobQuery, JobSourceHealthReason, JobSourceHealthState,
-    PreparedJobRuntime, RedisJobPlan, RedisJobSources, RunningJobRuntime,
+    JobConfig, JobDefinition, JobExecution, JobHandler, JobHandlerFuture, JobQuery,
+    JobSourceHealthReason, JobSourceHealthState, PreparedJobRuntime, RedisJobPlan, RedisJobSources,
+    RunningJobRuntime,
 };
 
 use crate::readiness::{reason, DependencyState, ReadinessContributor, ReadinessPolicy};
@@ -289,9 +290,89 @@ const REDIS_JOB_METRIC_SERIES_PER_SOURCE: usize = 35 + 7 + (6 * 5) + 6;
 /// 任务指标在统一观测目录内可申请的样本预算。
 const REDIS_JOB_METRIC_SERIES_BUDGET: usize = 10_000;
 
+/// 尚未交给 Prepare 的计划，取消时逐个隔离处理器的析构。
+pub(crate) struct PendingRedisJobPlan(Option<RedisJobPlan>);
+
+impl PendingRedisJobPlan {
+    /// 业务作用：在取得登记门前接管计划，拒绝后可在锁外释放业务处理器。
+    ///
+    /// 参数说明：
+    /// - `plan`：尚未访问 Redis 的核心计划。
+    ///
+    /// 返回：持有待登记计划的守卫。
+    pub(crate) fn new(plan: RedisJobPlan) -> Self {
+        Self(Some(plan))
+    }
+
+    /// 业务作用：在锁外逐个释放尚未进入 Prepare 的处理器。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：逐项保留的次要错误，重复调用无副作用。
+    fn release(&mut self) -> Vec<ApplicationError> {
+        let Some(plan) = self.0.take() else {
+            return Vec::new();
+        };
+        plan.__into_handlers()
+            .filter_map(|handler| {
+                crate::future::StartupCleanup::new(
+                    handler,
+                    ComponentId::RedisJob,
+                    ApplicationPhase::UserHook,
+                    "releasing an unprepared RedisJob handler",
+                )
+                .release()
+            })
+            .collect()
+    }
+}
+
+impl Drop for PendingRedisJobPlan {
+    /// 业务作用：隔离被拒或未移交计划的析构，保留登记阶段的首个错误。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：次要错误逐项告警；已移交的计划由 Prepare 负责。
+    fn drop(&mut self) {
+        for error in self.release() {
+            crate::report::report_shutdown(&error);
+        }
+    }
+}
+
+/// 在 Prepare 及后续运行态保留独立释放边界，多个 Handler 的析构互不影响。
+struct PreparedHandler(crate::future::StartupCleanup<Arc<dyn JobHandler>>);
+
+impl JobHandler for PreparedHandler {
+    /// 业务作用：将已经取得执行权的任务交给原处理器。
+    ///
+    /// 参数说明：
+    /// - `execution`：当前 attempt 的执行上下文和权威。
+    ///
+    /// 返回：原处理器的 future，保留返回类别、借用期限及取消语义。
+    fn handle<'a>(&'a self, execution: &'a JobExecution) -> JobHandlerFuture<'a> {
+        self.0.value().handle(execution)
+    }
+}
+
+/// 业务作用：给即将进入 Prepare 的处理器建立持续到最后一个业务引用释放的析构边界。
+///
+/// 参数说明：
+/// - `handler`：保持原有调用和捕获状态的共享处理器。
+///
+/// 返回：调用行为不变的受管处理器，配置校验或外部准备失败时独立记录析构异常。
+fn protect_prepared_handler(handler: Arc<dyn JobHandler>) -> Arc<dyn JobHandler> {
+    Arc::new(PreparedHandler(crate::future::StartupCleanup::new(
+        handler,
+        ComponentId::RedisJob,
+        ApplicationPhase::Prepare,
+        "releasing a RedisJob handler after plan handoff",
+    )))
+}
+
 enum PlanState {
     /// 尚未由 Prepare 取走；空槽允许首次登记，有值时拒绝覆盖。
-    Open(Option<RedisJobPlan>),
+    Open(Option<PendingRedisJobPlan>),
     /// 计划已被取走或确认没有动态声明，后续失败也不重新开放。
     Taken,
 }
@@ -320,17 +401,20 @@ impl RedisJobRuntimeState {
     /// 业务作用：在 UserHook 把拥有式 Job 计划一次性交给生命周期组件。
     ///
     /// 参数说明：
-    /// - `plan`：`plan` 为尚未接触 Redis 的核心计划。
+    /// - `pending`：由调用方持有的待登记计划。
     ///
-    /// 返回：首次登记成功；重复登记或 Prepare 已封口时返回阶段错误。
-    pub(crate) fn configure(&self, plan: RedisJobPlan) -> ApplicationResult<()> {
+    /// 返回：首次登记取得计划；重复登记或已封口时由调用方继续持有。
+    pub(crate) fn configure(
+        &self,
+        pending: &mut Option<PendingRedisJobPlan>,
+    ) -> ApplicationResult<()> {
         let mut state = self
             .plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &mut *state {
             PlanState::Open(slot @ None) => {
-                *slot = Some(plan);
+                *slot = pending.take();
                 Ok(())
             }
             PlanState::Open(Some(_)) => Err(job_error(
@@ -350,18 +434,44 @@ impl RedisJobRuntimeState {
     ///
     /// 返回：存在动态计划时转移所有权；纯静态声明返回 `None`；重复取走时拒绝启动。
     fn take(&self) -> ApplicationResult<Option<RedisJobPlan>> {
-        let mut state = self
-            .plan
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // 取走与封口在同一锁内完成，Prepare 失败后不能再装配另一份动态计划。
-        match std::mem::replace(&mut *state, PlanState::Taken) {
-            PlanState::Open(plan) => Ok(plan),
+        match self.seal_and_take() {
+            PlanState::Open(plan) => Ok(plan
+                .and_then(|mut plan| plan.0.take())
+                .map(|plan| plan.__map_handlers(protect_prepared_handler))),
             PlanState::Taken => Err(job_error(
                 ApplicationPhase::Prepare,
                 "RedisJob plan was already consumed",
             )),
         }
+    }
+
+    /// 业务作用：启动中止时归还尚未由 Prepare 取得的计划。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：逐项释放产生的次要错误，已移交时返回空列表。
+    pub(crate) fn release_pending(&self) -> Vec<ApplicationError> {
+        // 在业务析构前永久关闭计划槽，并释放保护该槽的锁。
+        match self.seal_and_take() {
+            PlanState::Open(Some(mut plan)) => plan.release(),
+            PlanState::Open(None) | PlanState::Taken => Vec::new(),
+        }
+    }
+
+    /// 业务作用：原子封口并移出原状态，供 Prepare 和启动中止共用。
+    ///
+    /// 参数说明：无。
+    ///
+    /// 返回：封口前的状态，调用方在锁外取得或释放待登记计划。
+    fn seal_and_take(&self) -> PlanState {
+        // 取走与封口在同一锁内完成，Prepare 或回滚后均不能重新登记。
+        std::mem::replace(
+            &mut *self
+                .plan
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            PlanState::Taken,
+        )
     }
 
     /// 业务作用：在后台运行时已交给停机栈后一次性发布无停机权的业务门面。
@@ -447,7 +557,7 @@ fn collect_plan(
             )
         })?;
         plan = plan
-            .register_handler(definition, handler)
+            .register_handler(definition, protect_prepared_handler(handler))
             .map_err(|error| {
                 job_error_source(
                     ApplicationPhase::Prepare,
@@ -497,8 +607,6 @@ pub(crate) struct RedisJobComponent {
     source_contributors: BTreeMap<String, ReadinessContributor>,
     /// 指标出口共享的本地查询目录，核心启动完成后发布。
     metric_queries: Arc<Mutex<Vec<JobQuery>>>,
-    /// 待交给 Runner 的聚合健康循环，取出后组件不再保留 future。
-    critical_task: Option<ApplicationFuture<'static>>,
 }
 
 impl RedisJobComponent {
@@ -513,7 +621,6 @@ impl RedisJobComponent {
             contributor: None,
             source_contributors: BTreeMap::new(),
             metric_queries: Arc::new(Mutex::new(Vec::new())),
-            critical_task: None,
         }
     }
 }
@@ -617,7 +724,17 @@ impl ApplicationComponent for RedisJobComponent {
                 })?;
             let mut sources = RedisJobSources::builder();
             for source_id in source_ids {
-                let client = application.redis(source_id.as_str()).await?;
+                // 所有来源必须在准备期解析成功，缺席时保留精确身份和底层原因，禁止回退到 primary。
+                let client = application
+                    .redis(source_id.as_str())
+                    .await
+                    .map_err(|error| {
+                        job_error_source(
+                            ApplicationPhase::Prepare,
+                            format!("RedisJob source `{}` is not available", source_id.as_str()),
+                            error,
+                        )
+                    })?;
                 sources = sources
                     .register(source_id.as_str(), client)
                     .map_err(|error| {
@@ -731,12 +848,17 @@ impl ApplicationComponent for RedisJobComponent {
             application
                 .redis_job_runtime_state()
                 .publish_handle(runtime_handle)?;
-            self.critical_task = Some(Box::pin(run_job_health_monitor(
-                application,
-                health_queries,
-                contributor,
-                self.source_contributors.clone(),
-            )));
+            if context.stages_critical_tasks() {
+                context.stage_critical_task(
+                    "redis-job-health-monitor",
+                    Box::pin(run_job_health_monitor(
+                        application,
+                        health_queries,
+                        contributor,
+                        self.source_contributors.clone(),
+                    )),
+                )?;
+            }
             if let Some(contributor) = &self.contributor {
                 contributor.observe(
                     DependencyState::Ready,
@@ -746,17 +868,6 @@ impl ApplicationComponent for RedisJobComponent {
             }
             Ok(())
         })
-    }
-
-    /// 业务作用：把聚合 source 健康监视交给 Runner 作为唯一 RedisJob 关键 future。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：Ready 成功后首次取得监视任务及稳定名称；未启动或重复取得返回 `None`。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task
-            .take()
-            .map(|task| ("redis-job-health-monitor", task))
     }
 }
 

@@ -71,6 +71,7 @@ pub(crate) struct Preflight {
     pub(crate) shutdown_timeout: Duration,
     /// 配置、秘密和初始目标状态同属版本 1 的视图，后续引导可用最终来源替换。
     pub(crate) initial_config: Arc<ConfigView>,
+    pub(crate) initializers: &'static [crate::InitializerDescriptor],
     /// 同步预读到的整个原始 `application.*`；bootstrap-only 冲突判定的唯一基准。
     ///
     /// 保存的是**原始 section** 而不是已反序列化的 `ApplicationSettings`，这样远端新增或拼错的未知字段
@@ -201,12 +202,16 @@ impl Preflight {
             resolved
         };
 
+        let initializers = crate::initialization::checked_initializers()?;
+        let has_hosted_initializer = initializers
+            .iter()
+            .any(crate::InitializerDescriptor::is_hosted);
         let mode = match settings.mode {
-            ApplicationModeSetting::Auto => spec.resolve_auto_mode(),
+            ApplicationModeSetting::Auto => spec.resolve_auto_mode(has_hosted_initializer),
             ApplicationModeSetting::Service => ApplicationMode::Service,
             ApplicationModeSetting::Batch => ApplicationMode::Batch,
         };
-        spec.validate_mode(mode)?;
+        spec.validate_mode(mode, has_hosted_initializer)?;
 
         let name = settings
             .name
@@ -246,6 +251,7 @@ impl Preflight {
             shutdown_timeout,
             initial_config,
             pinned_application,
+            initializers,
         })
     }
 }

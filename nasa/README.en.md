@@ -46,6 +46,14 @@ the complete statement in `NOTICE`.
 
 Existing Kafka consumers must migrate public APIs and configuration defaults; see the [migration requirements](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/docs/migration.en.md#migrate-kafka-source-and-configuration).
 
+## Resource injection
+
+With `application`, `#[nasa::compoment]` and its `#[resource]` fields bind shared handles by Rust
+type and optional name. Service hooks can supply a handle with `app.register` or `app.register_named`
+before the hook returns. Batch workloads run after injection. See the
+[application container guide](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp/README.md#资源注入)
+and the [complete resource type list (Chinese)](https://github.com/nasa-runtime/nasa-runtime-rust/blob/master/napp-macro/src/resource.md).
+
 ## RedisJob and counters across Java, Rust and Go
 
 Enable `redis-job` in Rust. For managed jobs use `#[nasa::application("redis-job")]` and get `control` from `app.redis_job_control("primary")?` after Ready. A standalone process starts a `RedisJobPlan`, keeps the runtime handle and owns shutdown. Counters alone require only `redis`.

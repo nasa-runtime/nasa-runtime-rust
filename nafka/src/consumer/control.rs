@@ -158,16 +158,26 @@ impl KafkaProxy {
         }
         // 与 shutdown 的状态切换/快照串行化，覆盖 owner spawn 到本地构造结果返回的窗口。
         let _consumer_lifecycle = self.inner.consumer_lifecycle_gate.lock().await;
+        if self.inner.transactions.contains(group) {
+            return Err(crate::error::NafkaError::Lifecycle(
+                "group is occupied by a transaction owner".into(),
+            ));
+        }
         {
             let groups = self
                 .inner
                 .groups
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if matches!(
-                self.inner.lifecycle(),
-                crate::Lifecycle::ShuttingDown | crate::Lifecycle::Stopped
-            ) {
+            if self
+                .inner
+                .consumers_stop_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+                || matches!(
+                    self.inner.lifecycle(),
+                    crate::Lifecycle::ShuttingDown | crate::Lifecycle::Stopped
+                )
+            {
                 return Err(crate::error::NafkaError::Lifecycle(format!(
                     "运行时已进入 {:?}，不能启动 assign owner",
                     self.inner.lifecycle()
@@ -191,8 +201,21 @@ impl KafkaProxy {
             passthrough: Vec::new(),
         };
         let startup_gate = Arc::new(StartupGate::new());
+        if self
+            .inner
+            .pending_starts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|attempt| attempt.owns_group(group))
+        {
+            return Err(crate::error::NafkaError::Lifecycle(
+                "a previous assignment is still stopping".into(),
+            ));
+        }
+        let mut attempt = super::registry::StartupAttempt::new(&self.inner, startup_gate.clone());
         let (handle, startup_result) =
-            GroupHandle::start(Arc::clone(&self.inner), plan, Arc::clone(&startup_gate)).await?;
+            GroupHandle::start(Arc::clone(&self.inner), plan, attempt.pending()).await?;
         let startup_result = match startup_result.await {
             Ok(result) => result,
             Err(_) => Err(crate::error::NafkaError::Lifecycle(format!(
@@ -215,6 +238,15 @@ impl KafkaProxy {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match self.inner.lifecycle() {
+                _ if self
+                    .inner
+                    .consumers_stop_requested
+                    .load(std::sync::atomic::Ordering::Acquire) =>
+                {
+                    Err(crate::error::NafkaError::Lifecycle(
+                        "consumer admission is closed".into(),
+                    ))
+                }
                 crate::Lifecycle::ShuttingDown | crate::Lifecycle::Stopped => {
                     Err(crate::error::NafkaError::Lifecycle(format!(
                         "运行时已进入 {:?}，不能启动 assign owner",
@@ -236,6 +268,7 @@ impl KafkaProxy {
                         Ok(()) => {
                             // 先发布实例登记再开放数据面，控制入口不能看不见已经开始消费的 owner。
                             groups.insert(group.to_owned(), Arc::clone(&handle));
+                            attempt.commit();
                             startup_gate.open();
                             Ok(())
                         }
@@ -245,6 +278,7 @@ impl KafkaProxy {
                 crate::Lifecycle::Running => {
                     // 统一登记后放行的顺序，使停止快照能够覆盖本次新增 owner。
                     groups.insert(group.to_owned(), Arc::clone(&handle));
+                    attempt.commit();
                     startup_gate.open();
                     Ok(())
                 }
@@ -308,7 +342,10 @@ impl KafkaProxy {
         }
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_millis(self.config().behavior.shutdown_timeout_ms);
-        handle.stop_until(deadline).await?;
+        let result = handle.stop_until(deadline).await;
+        if !handle.exited() {
+            return result;
+        }
         // 等待期间允许其它生命周期操作推进；完成后必须复验实例，防止删掉同名新 owner。
         let mut groups = self
             .inner
@@ -319,9 +356,14 @@ impl KafkaProxy {
             .get(group)
             .is_some_and(|current| Arc::ptr_eq(current, handle))
         {
+            self.inner
+                .stopped_consumers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .add(&handle.close_report());
             groups.remove(group);
         }
-        Ok(())
+        result
     }
 
     /// 业务作用：将一个分区定位到显式 offset，并清理该分区本地 progress/retry 状态。

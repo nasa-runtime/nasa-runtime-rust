@@ -15,6 +15,8 @@ use std::task::{Context, Poll};
 
 pub use async_trait::async_trait;
 pub use namapper_core::observability;
+#[doc(hidden)]
+pub use natx::{check_mapper_source, mapper_conn_from, MapperSource};
 pub use natx::{mapper_conn_for, mapper_mandatory_conn_for, mapper_never_conn_for};
 
 mod observation;

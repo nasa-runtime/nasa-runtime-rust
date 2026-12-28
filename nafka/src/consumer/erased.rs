@@ -228,6 +228,30 @@ pub trait ErasedConsumer: Send + Sync {
     fn invoke<'a>(&'a self, records: Vec<ErasedRecord>) -> HandlerFuture<'a>;
 }
 
+pub(super) struct HeldRoute {
+    pub(super) inner: Arc<dyn ErasedConsumer>,
+    pub(super) hold: Arc<dyn Send + Sync>,
+}
+
+impl ErasedConsumer for HeldRoute {
+    fn meta(&self) -> &ConsumerMeta {
+        self.inner.meta()
+    }
+
+    fn codec(&self) -> PayloadCodec {
+        self.inner.codec()
+    }
+
+    fn decode(&self, raw: &RawRecord) -> Result<ErasedRecord> {
+        self.inner.decode(raw)
+    }
+
+    fn invoke<'a>(&'a self, records: Vec<ErasedRecord>) -> HandlerFuture<'a> {
+        let _ = &self.hold;
+        self.inner.invoke(records)
+    }
+}
+
 /// 属性宏放入分布式切片的静态注册项。
 #[doc(hidden)]
 pub struct CollectedConsumer {

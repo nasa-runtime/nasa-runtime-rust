@@ -41,6 +41,8 @@ use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
 pub(crate) mod router_boundary;
+pub(crate) mod tasks;
+use tasks::{Executor, ListenerGuard, WebTasks};
 
 use crate::readiness::{reason, DependencyState, ReadinessContributor, ReadinessPolicy};
 use crate::{web_handle::WebRuntimeState, RouteInfo};
@@ -540,7 +542,6 @@ pub(crate) struct WebComponent {
     /// Start 阶段通过校验后冻结的服务设置。
     config: Option<ServerConfig>,
     /// 绑定后等待 Runner 接管的监听服务任务。
-    critical_task: Option<ApplicationFuture<'static>>,
     /// Start 登记(封口前)、Ready observe 并交给 monitor 的 mapping/安全运行时就绪贡献句柄。
     mapping_contributor: Option<ReadinessContributor>,
 }
@@ -567,7 +568,6 @@ impl WebComponent {
             route_meta,
             factory,
             config: None,
-            critical_task: None,
             mapping_contributor: None,
         })
     }
@@ -724,7 +724,9 @@ impl ApplicationComponent for WebComponent {
             // `#[interceptor(global = true)]` 的链接期自动 binding。二者共同参与
             // auth-before-decrypt 排序和启动审计。原始 configure_router 仍位于自动端点之后。
             let mut mapping_plan = naweb::MappingPlan::new();
-            for transform in application.take_mapping_transforms() {
+            for mut transform in application.take_mapping_transforms() {
+                // 仅移交本次要执行的变换；返回错误时其余守卫逐项析构，保留首次诊断。
+                let transform = transform.take();
                 mapping_plan = match catch_unwind(AssertUnwindSafe(move || transform(mapping_plan)))
                 {
                     Ok(Ok(plan)) => plan,
@@ -788,7 +790,7 @@ impl ApplicationComponent for WebComponent {
             }
             // 取走即封口：此后业务再调 configure_router 会得到阶段错误，而不是被静默丢弃。
             let mut scoped = std::collections::BTreeMap::<String, Router<Application>>::new();
-            for registration in application.take_router_transforms() {
+            for mut registration in application.take_router_transforms() {
                 let scope = registration.scope;
                 // 原始 Router 不提供可枚举路由合同，无法证明整个保留前缀的互斥性，必须拒绝接流。
                 if (reserved.is_some() || discovery_probe) && scope.is_none() {
@@ -832,9 +834,9 @@ impl ApplicationComponent for WebComponent {
                     Some(prefix) => scoped.remove(prefix).unwrap_or_default(),
                     None => std::mem::take(&mut router),
                 };
-                let transformed = match catch_unwind(AssertUnwindSafe(move || {
-                    (registration.transform)(source)
-                })) {
+                // 作用域通过门禁后才移交本项，提早返回仍由守卫释放当前项和队尾。
+                let transform = registration.transform.take();
+                let transformed = match catch_unwind(AssertUnwindSafe(move || transform(source))) {
                     Ok(router) => router,
                     Err(payload) => {
                         std::mem::forget(payload);
@@ -1304,45 +1306,42 @@ impl ApplicationComponent for WebComponent {
                 );
             }
 
-            let stop = CancellationToken::new();
-            let task_stop = stop.clone();
+            let tasks = application.install_web_tasks()?;
+            let listener_tasks = tasks.clone();
             let drain_budget = config
                 .graceful_shutdown_timeout_ms
                 .map(std::time::Duration::from_millis);
             let transport = config.http2.clone();
-            self.critical_task = Some(Box::pin(async move {
-                run_web_listener(
-                    listener,
-                    router,
-                    transport,
-                    task_stop,
-                    drain_budget,
-                    web_runtime,
-                )
-                .await
-            }));
+            let staged_task = Box::pin(async move {
+                run_web_listener(listener, router, transport, listener_tasks, web_runtime).await
+            });
             // 地址发布和任务构造均成功后再压栈；从这一点起任何退出路径都能先停止接收新请求。
             context.activate(Box::new(WebShutdown {
-                stop,
+                tasks,
+                drain_budget,
+                notified: false,
             }));
+            if context.stages_critical_tasks() {
+                context.stage_critical_task("web-accept", staged_task)?;
+            }
             Ok(())
         })
-    }
-
-    /// 业务作用：把已绑定监听器的服务 future 移交给 Runner 关键任务监督集合。
-    ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：已构造任务首次被取出时附带固定名 web-accept；尚未构造或已取走时为 None，不自行启动该任务。
-    fn take_critical_task(&mut self) -> Option<(&'static str, ApplicationFuture<'static>)> {
-        self.critical_task.take().map(|task| ("web-accept", task))
     }
 }
 
 /// 持有 Web graceful stop 令牌的可逆 active action。
 struct WebShutdown {
-    /// 通知监听任务停止接入并开始排干的共享令牌。
-    stop: CancellationToken,
+    tasks: Arc<WebTasks>,
+    drain_budget: Option<Duration>,
+    notified: bool,
+}
+
+impl Drop for WebShutdown {
+    fn drop(&mut self) {
+        if !self.notified {
+            self.tasks.force_stop();
+        }
+    }
 }
 
 impl ShutdownAction for WebShutdown {
@@ -1362,8 +1361,10 @@ impl ShutdownAction for WebShutdown {
     /// - `_context`：Runner 后续收割关键任务时使用的共享停机预算。
     ///
     /// 返回：调用时同步广播停止，异步返回值直接成功；不等待监听退出或请求排干，实际收取由 Runner 后续完成。
-    fn shutdown<'a>(&'a mut self, _context: &'a ShutdownContext) -> ApplicationFuture<'a> {
-        self.stop.cancel();
+    fn shutdown<'a>(&'a mut self, context: &'a ShutdownContext) -> ApplicationFuture<'a> {
+        self.tasks
+            .begin_drain(context.deadline(), self.drain_budget);
+        self.notified = true;
         Box::pin(async { Ok(()) })
     }
 }
@@ -1934,10 +1935,11 @@ async fn run_web_listener(
     listener: TcpListener,
     router: Router,
     config: Http2Config,
-    stop: CancellationToken,
-    drain_budget: Option<Duration>,
+    tasks: Arc<WebTasks>,
     runtime: Arc<WebRuntimeState>,
 ) -> ApplicationResult<()> {
+    let mut guard = ListenerGuard(Some(tasks.clone()));
+    let stop = &tasks.stop;
     let permits = Arc::new(Semaphore::new(config.max_connections));
     let mut connections = JoinSet::new();
     loop {
@@ -1965,7 +1967,7 @@ async fn run_web_listener(
                                 continue;
                             }
                         };
-                        connections.spawn(drive_web_connection(
+                        tasks.spawn_connection(&mut connections, drive_web_connection(
                             stream,
                             peer_addr,
                             router.clone(),
@@ -1973,6 +1975,7 @@ async fn run_web_listener(
                             stop.clone(),
                             permit,
                             Arc::clone(&runtime),
+                            Executor(Arc::downgrade(&tasks)),
                         ));
                     }
                     Err(error) => {
@@ -1984,7 +1987,10 @@ async fn run_web_listener(
                                 | io::ErrorKind::ConnectionReset
                         ) {
                             tracing::error!(error = %error, "web listener accept failed; retrying");
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            tokio::select! {
+                                _ = stop.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            }
                         }
                     }
                 }
@@ -1999,20 +2005,18 @@ async fn run_web_listener(
                 tracing::warn!(error = %error, "web connection task ended unexpectedly");
             }
         }
+        tasks.drained.cancelled().await;
     };
-    match drain_budget {
-        Some(budget) => {
-            if tokio::time::timeout(budget, drain).await.is_err() {
-                // 组件子预算耗尽后终止剩余任务；Runner 的全局预算仍负责监督关键任务本身。
-                connections.abort_all();
-                while connections.join_next().await.is_some() {}
-                tracing::warn!(
-                    "web drain budget exhausted; remaining in-flight requests were abandoned"
-                );
-            }
-        }
-        None => drain.await,
+    if tokio::time::timeout_at(tasks.deadline().into(), drain)
+        .await
+        .is_err()
+    {
+        return Err(web_error(
+            ApplicationPhase::Stopping,
+            "web protocol tasks did not drain before the deadline",
+        ));
     }
+    guard.0 = None;
     Ok(())
 }
 
@@ -2037,6 +2041,7 @@ async fn drive_web_connection(
     stop: CancellationToken,
     _permit: OwnedSemaphorePermit,
     runtime: Arc<WebRuntimeState>,
+    executor: Executor,
 ) {
     let _active = WebRuntimeState::track_connection(&runtime);
     let selected = if config.enabled {
@@ -2064,7 +2069,7 @@ async fn drive_web_connection(
             drive_http1_connection(stream, peer_addr, router, &config, stop).await
         }
         WebConnectionProtocol::Http2 => {
-            drive_http2_connection(stream, peer_addr, router, &config, stop).await
+            drive_http2_connection(stream, peer_addr, router, &config, stop, executor).await
         }
     };
     if let Err(error) = result {
@@ -2127,17 +2132,17 @@ async fn drive_http1_connection(
 ///
 /// 返回：连接正常结束或完成 GOAWAY 排空时成功，协议或 I/O 失败时返回 hyper 错误。
 async fn drive_http2_connection(
-    stream: RewindTcpStream,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     peer_addr: SocketAddr,
     router: Router,
     config: &Http2Config,
     stop: CancellationToken,
+    executor: Executor,
 ) -> Result<(), hyper::Error> {
     let service = hyper_util::service::TowerToHyperService::new(
         router.layer(Extension(ConnectInfo(peer_addr))),
     );
-    let mut builder =
-        hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+    let mut builder = hyper::server::conn::http2::Builder::new(executor);
     builder
         .timer(hyper_util::rt::TokioTimer::new())
         .adaptive_window(false)
@@ -2371,17 +2376,20 @@ fn audit_authz_coverage(
 /// - `application`：持有本地接流状态的同一宿主。
 /// - `registration`：已经冻结的注册目标。
 ///
-/// 返回：本地仍可接流为 HTTP 200，其余为 HTTP 503，不访问网络且不输出目标内容。
+/// 返回：资格满足且检查后本轮应用仍为 Ready 时返回 HTTP 200，其余返回 HTTP 503，不访问网络且不输出目标内容。
 #[cfg(feature = "discovery-runtime")]
 async fn discovery_eligibility(
     State(application): State<Application>,
     axum::extract::Path(registration): axum::extract::Path<String>,
 ) -> StatusCode {
-    if application.state() == crate::ApplicationState::Ready
-        && application.discovery_runtime().qualified(&registration)
+    if application.state() != crate::ApplicationState::Ready
+        || !application.discovery_runtime().qualified(&registration)
     {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    // 资格检查在目录锁外执行，停机前取出的闭包可能迟到；返回成功前须确认本轮仍未撤权。
+    match application.state() {
+        crate::ApplicationState::Ready => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
