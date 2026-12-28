@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -320,6 +320,8 @@ pub(crate) struct Shared {
     /// socket.io payload 桥接。仅 socketio 路径读取;非 socketio 构建下不读(允许 dead)。
     #[cfg_attr(not(feature = "socketio"), allow(dead_code))]
     pub bridge: ExtensionGuard<Arc<dyn PayloadBridge>>,
+    /// 会话发布与停机封口共用此锁，持锁期间只更新框架状态。
+    auth_admission: RwLock<bool>,
     /// 服务取消信号；接入与分派流程观察它，writer 通过 outbox 关闭退出，应用协议须主动响应。
     pub cancel: CancellationToken,
     /// 所有服务端后台任务的跟踪器:graceful shutdown 时 close+wait 真正 join。
@@ -1105,6 +1107,7 @@ impl ServerBuilder {
                 active: Arc::new(ConnTracker::default()),
                 unauthenticated: Arc::new(ConnTracker::default()),
                 bridge: ExtensionGuard::new(self.bridge.take().expect("builder owns bridge")),
+                auth_admission: RwLock::new(true),
                 cancel: CancellationToken::new(),
                 tasks: TaskTracker::new(),
             }),
@@ -1172,8 +1175,13 @@ impl RunningServer {
         self.request_shutdown();
     }
 
-    /// 先关闭集群输入，再无条件通知本地任务。保留本次通知结果供优雅关闭汇总。
+    /// 业务作用：关闭新会话准入并通知集群与本地任务停止。
+    ///
+    /// 参数说明：无。
+    /// 返回：集群关闭通知正常完成或当前没有集群时为 true；本地取消始终发出。
     fn request_shutdown(&self) -> bool {
+        // 先封住认证发布，通知器的停机回调可能同步执行扩展代码，须在准入锁外调用。
+        *self.shared.auth_admission.write().unwrap() = false;
         let notified = self
             .shared
             .cluster
@@ -2142,23 +2150,7 @@ async fn handle_sio_text(
                 AuthResult::Ok {
                     uid,
                 } if !uid.trim().is_empty() => {
-                    // 与 NASA run_auth 同一套"鉴权 ready 状态机"+
-                    // endpoint 代际绑定/复核
-                    // set_uid → 绑定 slot 快照 → register → 复核 generation →
-                    // 入队 connect_ok(校验 Queued)→ set_authenticated → fire_connect(bound)。
-                    session.set_uid(uid);
-                    let ep_path = session.endpoint().unwrap_or_default().to_string();
-                    let Some((generation, endpoint)) = shared.endpoints.slot(&ep_path) else {
-                        let _ = session.send_control(Bytes::from(sio::sio_connect_error(
-                            "endpoint removed during auth",
-                            &namespace,
-                        )));
-                        return false;
-                    };
-                    session.bind_endpoint(generation, endpoint);
-                    // **register 前预编码** connect_ok 并验长:endpoint 注册期
-                    // 上限 + 上面的 ns 前置校验已保证不超;此处是最后一道防线——超限给明确
-                    // 短错误再关闭,绝不"注册成功却发不出成功帧"。
+                    // 先验证成功帧可以入队，再尝试发布会话，避免留下客户端无法完成的认证。
                     let ok_pkt = sio::sio_connect_ok(session.id(), &namespace);
                     if ok_pkt.len() > shared.config.max_frame {
                         let _ = session.send_control(Bytes::from(sio::sio_connect_error(
@@ -2167,37 +2159,19 @@ async fn handle_sio_text(
                         )));
                         return false;
                     }
-                    if !shared.registry.register(session) {
-                        let _ = session.send_control(Bytes::from(sio::sio_connect_error(
-                            "registration rejected",
-                            &namespace,
-                        )));
-                        return false;
+                    match publish_authenticated_session(session, shared, uid, Bytes::from(ok_pkt)) {
+                        Ok(()) => {
+                            *authed = true;
+                            true
+                        }
+                        Err(AuthAdmissionError::Rejected(reason)) => {
+                            let _ = session.send_control(Bytes::from(sio::sio_connect_error(
+                                reason, &namespace,
+                            )));
+                            false
+                        }
+                        Err(AuthAdmissionError::Closed) => false,
                     }
-                    // 绑定快照后仍可能发生替换；注册后复验，确保旧快照会话不会被开放为当前代连接。
-                    if shared.endpoints.current_generation(&ep_path) != Some(generation) {
-                        let _ = session.send_control(Bytes::from(sio::sio_connect_error(
-                            "endpoint replaced during auth",
-                            &namespace,
-                        )));
-                        return false;
-                    }
-                    let queued = session.send_control(Bytes::from(ok_pkt));
-                    if queued != crate::session::SendOutcome::Queued {
-                        return false; // 连接已死:不置 authenticated、不 fire_connect
-                    }
-                    // 生命周期串行。
-                    if !session.begin_connect() {
-                        return false;
-                    }
-                    session.set_authenticated(true);
-                    fire_connect(session);
-                    if session.finish_connect() {
-                        fire_disconnect(session); // on_connect 期间被下线:补配对 disconnect
-                        return false;
-                    }
-                    *authed = true;
-                    true
                 }
                 AuthResult::Ok {
                     ..
@@ -2260,6 +2234,10 @@ async fn handle_sio_text(
                     RouteDecision::Deny => return true,
                     RouteDecision::HandleOnly => {}
                     RouteDecision::RelayAndHandle => {
+                        // 策略执行期间可能撤销会话或端点，转发前必须再次取得准入。
+                        if !inbound_session_is_live(bound, session, shared) {
+                            return false;
+                        }
                         shared.sender.relay(&msg, Mode::VarintTlv);
                     }
                 }
@@ -2372,7 +2350,7 @@ async fn serve(
 /// - `shared`: 提供认证器、动态端点目录、注册表、心跳配置及停机信号。
 /// - `auth_deadline`: 连接完成鉴权前的截止时间。
 ///
-/// 返回：非空白 UID、会话注册、端点代次复验、成功响应入队与连接回调流程均通过时为 true；其余为 false，由外层清理。
+/// 返回：取得非空白 UID、在停机封口前接纳会话且建连流程完成时为 true；其余为 false，由外层清理。
 /// 超时覆盖首帧与认证器等待；入队成功不等于客户端收到，注册及同步连接回调不由该 timeout 抢占。
 async fn run_auth(
     inbound: &mut Inbound,
@@ -2436,60 +2414,83 @@ async fn run_auth(
         Err(_elapsed) => return auth_fail(session, "auth timeout"),
     };
 
-    // **鉴权 ready 状态机**
-    //   ① set_uid + **绑定 endpoint 快照**(generation + Arc),
-    //      保持 authenticated=false ——"已注册但未 ready"的 pending 态;
-    //   ② register:session 进 uid/endpoint 索引、对 fan-out 可见,但 send_business 统一
-    //      拒绝未认证会话 → 并发投递不可能抢在成功帧前上线;
-    //   ③ 注册后复核 generation：从绑定 slot 到注册期间端点可能被
-    //      replace/unregister；此刻会话已注册、可被 mutation hook 枚举，两边至少一边
-    //      看到对方:复核失败 → 直接收场(authenticated 仍 false,不会短暂进入认证态);
-    //      复核通过 → mutation 必然晚于本检查,枚举会关掉本会话;
-    //   ④ register 成功后**先**把 AUTH_RESP(ok) 入 control 队(校验 Queued);
-    //   ⑤ 再 set_authenticated(true) 放行业务帧;
-    //   ⑥ 最后 fire_connect(用绑定快照;其中 send_event 的帧必然排在 AUTH_RESP 之后)。
-    // 不能把 AUTH_RESP 挪到 register 之前:register 失败时客户端会先收到成功响应。
-    session.set_uid(uid);
-    let ep_path = session.endpoint().unwrap_or_default().to_string();
-    let Some((generation, endpoint)) = shared.endpoints.slot(&ep_path) else {
-        return auth_fail(session, "endpoint removed during auth");
-    };
-    session.bind_endpoint(generation, endpoint);
-    if !shared.registry.register(session) {
-        return auth_fail(session, "registration rejected");
-    }
-    if shared.endpoints.current_generation(&ep_path) != Some(generation) {
-        return auth_fail(session, "endpoint replaced during auth"); // cleanup 仅注销(未认证)
-    }
     let resp = AuthResponse {
         ok: true,
         session_id: Some(session.id().to_string()),
         err_msg: None,
         heartbeat_timeout_ms: shared.config.heartbeat_timeout.as_millis() as i64,
     };
-    let queued = session.send_control(encode_frame(
+    let frame = encode_frame(
         frame_type::AUTH_RESP,
         wire_mode::VARINT,
         &resp.encode(Mode::VarintTlv).unwrap(),
-    ));
-    if queued != crate::session::SendOutcome::Queued {
-        return false; // 连接已死/控制队列异常:不置 authenticated、不 fire_connect(cleanup 仅注销)
+    );
+    match publish_authenticated_session(session, shared, uid, frame) {
+        Ok(()) => true,
+        Err(AuthAdmissionError::Rejected(reason)) => auth_fail(session, reason),
+        Err(AuthAdmissionError::Closed) => false,
     }
-    // **生命周期串行**:begin_connect(Connecting,先于 authenticated,
-    // 杜绝"authenticated=true 而 phase=Pending"窗口)→ on_connect → finish_connect。
-    // on_connect 期间被并发 replace/unregister:cleanup 只做逻辑注销并置
-    // ClosingDuringConnect,on_disconnect 由 finish_connect 在 on_connect **返回后**补触发
-    // ——绝不倒序并发,exactly once。
-    if !session.begin_connect() {
-        return false; // register 后被并发下线:跳过 on_connect(无配对 disconnect 需要触发)
+}
+
+/// 发布认证会话的结果，供各协议决定是否尝试发送失败帧。
+enum AuthAdmissionError {
+    /// 业务准入被拒绝，包含可发送给客户端的固定原因。
+    Rejected(&'static str),
+    /// 会话已关闭或无法接纳成功帧，由连接任务退出并清理。
+    Closed,
+}
+
+/// 业务作用：按统一准入规则发布已认证的原生协议或 Socket.IO 会话。
+///
+/// 参数说明：
+/// - `session`：已确定端点路径的待认证会话。
+/// - `shared`：提供服务停机门、会话注册表和端点目录。
+/// - `uid`：认证器返回并已校验非空白的用户标识。
+/// - `success_frame`：当前协议已编码的认证成功帧。
+/// 返回：注册、代次复验和成功帧入队后发布认证状态，在锁外执行建连回调。
+/// 封口后的认证不登记会话；已接纳的回调可以收尾，若连接期间下线则按会话阶段补发断连回调。
+fn publish_authenticated_session(
+    session: &Arc<Session>,
+    shared: &Shared,
+    uid: String,
+    success_frame: Bytes,
+) -> Result<(), AuthAdmissionError> {
+    {
+        // 认证器可在完成前请求停机。与停机封口串行，避免校验后到登记或发送成功帧之间仍可越过停机边界。
+        let admission = shared.auth_admission.read().unwrap();
+        if !*admission {
+            return Err(AuthAdmissionError::Rejected("server shutting down"));
+        }
+        session.set_uid(uid);
+        let ep_path = session.endpoint().unwrap_or_default();
+        let Some((generation, endpoint)) = shared.endpoints.slot(ep_path) else {
+            return Err(AuthAdmissionError::Rejected("endpoint removed during auth"));
+        };
+        session.bind_endpoint(generation, endpoint);
+        if !shared.registry.register(session) {
+            return Err(AuthAdmissionError::Rejected("registration rejected"));
+        }
+        // 登记后再校验代次，确保旧会话要么看见端点变更，要么可由变更回调在目录中查到并关闭。
+        if shared.endpoints.current_generation(ep_path) != Some(generation) {
+            return Err(AuthAdmissionError::Rejected(
+                "endpoint replaced during auth",
+            ));
+        }
+        // 成功帧先入队，再发布认证状态；会话进入 Connecting 后才允许回调，以保证断连通知成对且有序。
+        if session.send_control(success_frame) != crate::session::SendOutcome::Queued
+            || !session.begin_connect()
+        {
+            return Err(AuthAdmissionError::Closed);
+        }
+        session.set_authenticated(true);
     }
-    session.set_authenticated(true);
+    // 回调可以注销端点或请求停机，不能持有准入锁执行。
     fire_connect(session);
     if session.finish_connect() {
-        fire_disconnect(session); // on_connect 期间被下线:此刻补配对的 on_disconnect
-        return false;
+        fire_disconnect(session);
+        return Err(AuthAdmissionError::Closed);
     }
-    true
+    Ok(())
 }
 
 /// 业务作用：为认证失败尝试排入 AUTH_RESP 与 CLOSE 控制帧，让外层结束认证流程。
@@ -2656,6 +2657,7 @@ async fn handle_frame(
 /// - `shared`: 提供当前端点代次、入站策略和本地及集群发送入口的运行态。
 ///
 /// 返回：模式、信封或端点绑定失效时为 false；路由策略拒绝时丢弃该消息但返回 true，允许时按策略先中继再分派处理器。
+/// 路由策略执行后若发送方失去准入，停止中继并返回 false。
 /// 来源字段被会话身份覆盖；处理器过载可拒绝事件，因此 true 不表示业务处理成功。
 async fn handle_event(frame: Frame, session: &Arc<Session>, shared: &Arc<Shared>) -> bool {
     let Some(mode) = Mode::from_ordinal(frame.mode) else {
@@ -2699,12 +2701,29 @@ async fn handle_event(frame: Frame, session: &Arc<Session>, shared: &Arc<Shared>
             RouteDecision::Deny => return true,
             RouteDecision::HandleOnly => {}
             RouteDecision::RelayAndHandle => {
+                // 策略可同步下线发送方。中继也会产生本地和跨节点副作用，必须在进入发送器前复验。
+                if !inbound_session_is_live(bound, session, shared) {
+                    return false;
+                }
                 shared.sender.relay(&msg, mode);
             }
         }
     }
     dispatch_handlers(bound, &msg, session, shared);
     true
+}
+
+/// 业务作用：复验当前会话是否还可启动入站中继或业务回调。
+///
+/// 参数说明：
+/// - `bound`：认证时固定的端点快照与注册代次。
+/// - `session`：产生当前入站消息的会话。
+/// - `shared`：提供停机信号和当前端点注册代次。
+/// 返回：宿主未取消、会话未关闭且绑定代次有效时为 true；查询结束时释放注册表的读取保护。
+fn inbound_session_is_live(bound: &BoundEndpoint, session: &Session, shared: &Shared) -> bool {
+    !shared.cancel.is_cancelled()
+        && !session.is_closed()
+        && shared.endpoints.current_generation(bound.endpoint.path()) == Some(bound.generation)
 }
 
 /// 登记前将 future 和名额绑定在一起。按字段声明顺序先析构业务状态，再归还名额，
@@ -2750,10 +2769,7 @@ fn dispatch_handlers(
     let mut seen = std::collections::HashSet::new();
     for ev in events.iter().flatten() {
         // 同帧前一个回调可以停机、关闭会话或替换端点。逐次复验后才准入，注册表的读取保护不进入业务代码。
-        if shared.cancel.is_cancelled()
-            || session.is_closed()
-            || shared.endpoints.current_generation(bound.endpoint.path()) != Some(bound.generation)
-        {
+        if !inbound_session_is_live(bound, session, shared) {
             break;
         }
         if ev.is_empty() || !seen.insert(ev.as_str()) {

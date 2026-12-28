@@ -664,7 +664,7 @@ impl Cluster {
     /// - `bytes`: notifier 交付的 BitpackTlv ClusterEvent 字节，来源可信性须由传输与部署侧保证。
     ///
     /// 返回：presence 更新目录后结束；数据通过实例围栏后刷新存活，再检查目标与解码并同步回调。
-    /// 旧实例、非法信封和非本节点目标不投递；本地回调 panic 不在此隔离，也不提供消息去重。
+    /// 旧实例、非法信封和非本节点目标不投递；本地回调展开时记录错误并结束本条投递，接收任务继续处理后续消息。
     fn on_received(&self, bytes: Bytes) {
         let ev = match ClusterEvent::decode(Mode::BitpackTlv, &bytes) {
             Ok(e) => e,
@@ -763,7 +763,10 @@ impl Cluster {
                 return;
             }
         };
-        (self.on_local)(msg, mode);
+        // 回调可能已产生本地副作用，隔离展开后只继续接收下一条，不能重投当前记录。
+        if catch_extension_panic(|| (self.on_local)(msg, mode)).is_err() {
+            tracing::error!("cluster local delivery callback panicked");
+        }
     }
 }
 

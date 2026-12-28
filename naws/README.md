@@ -107,7 +107,9 @@ tracing::info!(queued = report.queued, dropped = report.dropped, closed = report
 
 ## Endpoint 生命周期
 
-会话在认证时绑定端点快照。每次接纳入站事件回调前，服务端检查宿主仍在运行、会话仍开放且绑定代次仍有效。即使同一帧的前一个回调注销或替换了端点，旧会话也不会启动后续回调。端点下线时已经接纳的异步处理器可继续执行，宿主停机时仍遵循服务的取消规则。
+原生协议和 Socket.IO 共用会话发布门。停机封口先于传输关闭。封口后返回的认证结果无法登记会话、发送认证成功帧或启动 `on_connect`。封口前已接纳的建连流程可以收尾。
+
+会话在认证时绑定端点快照。路由策略允许转发后，以及每次接纳入站事件回调前，服务端复验宿主、会话和绑定代次。策略执行期间注销或替换发送方端点会阻止该消息继续中继。同帧回调触发端点下线时，后续回调停止，已经接纳的异步处理器可以继续执行，宿主停机仍遵循服务的取消规则。
 
 ```rust
 let endpoint = nasa::ws::Endpoint::builder("/trade")
@@ -160,6 +162,8 @@ let server = nasa::ws::Server::builder()
 通知器的启动调用或就绪轮询发生 panic 时，服务按启动失败处理。默认 `FailFast` 会返回监听错误，启用 `cluster_degraded(true)` 时，服务以降级状态启动。
 
 `Sender::send` 与 `Sender::relay` 的报告反映已经完成的本地扇出。跨节点发布回调发生 panic 时，通知器通道增加 `publish_dropped`，独立数据通道增加 `data_rejected`。两者均保留本地报告，框架不会自动重发。通过 `RunningServer::cluster_stats` 可读取计数。
+
+接收端的本地投递回调发生 panic 时，集群记录该次异常并继续接收后续消息。当前消息已经产生的本地副作用可能保留，集群不会重投该消息。
 
 路由与 fencing 的两条硬语义:
 
