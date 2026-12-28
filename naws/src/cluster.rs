@@ -210,7 +210,7 @@ pub struct Cluster {
     nodes: Arc<NodeRegistry>,
     /// 本节点全量 presence 快照提供者(取 (版本,本地群));未注入则广播空快照(仅当心跳)。
     presence: Mutex<Option<ExtensionGuard<PresenceProvider>>>,
-    /// 关闭标志:停周期 presence 任务(+ 转发给 notifier 停其收发任务)。
+    /// 关闭标志：停止接收新消息并通知周期 presence 任务退出。
     shutdown: Arc<AtomicBool>,
     /// 本进程 boot id:同 node_id 重启会变 → 接收端据此重置旧目录,不被旧序号拒绝。
     incarnation: String,
@@ -354,15 +354,22 @@ impl Cluster {
     /// - `ready_timeout`: 等待 notifier 就绪 future 的时长，上限为 365 天；零值保留，不为各启动阶段重置。
     ///
     /// 返回：notifier 就绪或启动失败结果；等待超时返回 NotReady，丢弃 future 不等于停止已创建的 transport 任务。
+    /// 接收回调不延长集群生命周期，宿主须持有集群直到停机。已进入分发的调用持有集群直到返回。
     pub async fn start_with_timeout(
         self: &Arc<Self>,
         ready_timeout: Duration,
     ) -> Result<(), StartError> {
         let ready_timeout = ready_timeout.min(MAX_CLUSTER_RUNTIME_DURATION);
-        let me = Arc::clone(self);
-        let ready = self
-            .notifier
-            .start(Arc::new(move |bytes| me.on_received(bytes)));
+        // 通知器可在启动失败或停机后仍保存回调。只在实际接收时持有集群，避免互相强引用。
+        let receiver = Arc::downgrade(self);
+        let ready = self.notifier.start(Arc::new(move |bytes| {
+            let Some(cluster) = receiver.upgrade() else {
+                return;
+            };
+            if !cluster.shutdown.load(Ordering::Acquire) {
+                cluster.on_received(bytes);
+            }
+        }));
         match tokio::time::timeout(ready_timeout, ready).await {
             Ok(r) => r,
             Err(_) => Err(StartError::NotReady(format!(
@@ -378,7 +385,7 @@ impl Cluster {
     ///
     /// 返回：设置关闭标志并发出取消，不等待任务退出；独立 data publisher 的生命周期仍由其宿主管理。
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Relaxed); // 停周期 presence(标志兜底)
+        self.shutdown.store(true, Ordering::Release);
         self.cancel.cancel(); // presence 任务立即退出(不必等满一个 tick)
         self.notifier.shutdown(); // 停 notifier 收发(RedisNotifier 等)
     }
