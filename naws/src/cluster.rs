@@ -184,7 +184,7 @@ pub struct ClusterStats {
     pub tombstone_count: usize,
     /// 数据事件 publish 被 transport 拒(Full/Closed)的累计数。
     pub publish_dropped: u64,
-    /// presence publish 被拒的累计数(周期 FULL 自愈,但应可观测)。
+    /// presence 发布被拒或通知器展开的累计数，遗漏由周期 FULL 校正。
     pub presence_dropped: u64,
     /// data plane 因 producer 容量不足被拒的累计数。
     pub data_full: u64,
@@ -222,7 +222,7 @@ pub struct Cluster {
     data_publisher: std::sync::OnceLock<ExtensionGuard<Arc<dyn ClusterDataPublisher>>>,
     /// 数据事件 publish 被 transport 拒(Full/Closed)的累计数;warn 按 2 的幂限频。
     publish_dropped: std::sync::atomic::AtomicU64,
-    /// presence publish 被拒的累计数；周期 FULL 可恢复目录，拒绝次数仍需用于观测背压。
+    /// presence 发布丢弃数，包含通知器拒绝和展开。
     presence_dropped: std::sync::atomic::AtomicU64,
     /// data producer 容量拒绝计数。
     data_full: std::sync::atomic::AtomicU64,
@@ -362,15 +362,16 @@ impl Cluster {
         let ready_timeout = ready_timeout.min(MAX_CLUSTER_RUNTIME_DURATION);
         // 通知器可在启动失败或停机后仍保存回调。只在实际接收时持有集群，避免互相强引用。
         let receiver = Arc::downgrade(self);
-        let ready = self.notifier.start(Arc::new(move |bytes| {
+        let mut ready = ExtensionGuard::new(self.notifier.start(Arc::new(move |bytes| {
             let Some(cluster) = receiver.upgrade() else {
                 return;
             };
             if !cluster.shutdown.load(Ordering::Acquire) {
                 cluster.on_received(bytes);
             }
-        }));
-        match tokio::time::timeout(ready_timeout, ready).await {
+        })));
+        // timeout 只借用 future。正常返回、超时和外层取消都由守卫隔离析构，保留启动结果。
+        match tokio::time::timeout(ready_timeout, ready.as_mut()).await {
             Ok(r) => r,
             Err(_) => Err(StartError::NotReady(format!(
                 "notifier not ready within {}ms",
@@ -569,7 +570,7 @@ impl Cluster {
     /// - `groups`: 该快照或增量涉及的订阅标识，编码在 target_nodes 字段中。
     /// - `version`: 本地订阅变化序号或一致快照序号，不是墙钟时间。
     ///
-    /// 返回：编码后交给 notifier，拒绝时计数并限频记录日志；不使用 data publisher，不重试或确认目录已同步。
+    /// 返回：编码后交给 notifier，拒绝或展开时计数并限频记录日志。遗漏由后续全量快照校正。
     fn publish_presence_event(&self, kind: i8, groups: &[String], version: i64) {
         let target_nodes = if groups.is_empty() {
             None
@@ -586,12 +587,14 @@ impl Cluster {
             source_incarnation: Some(self.incarnation.clone()), // 围栏 token(专用字段)
         };
         let bytes = ev.encode(Mode::BitpackTlv).expect("ClusterEvent encode");
-        if self.notifier.publish(Bytes::from(bytes)) != PublishOutcome::Queued {
-            // presence 丢弃:周期 FULL 自愈,但不再完全静默——计数 + 限频 warn。
+        // 离群通知也会在连接清理守卫中执行，单次发布失败不能中断断连回调和出站队列关闭。
+        let outcome = catch_extension_panic(|| self.notifier.publish(Bytes::from(bytes)));
+        if outcome != Ok(PublishOutcome::Queued) {
             let n = self.presence_dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 tracing::warn!(
-                    "cluster presence publish dropped (transport full/closed), total {n}"
+                    notifier_panicked = outcome.is_err(),
+                    "cluster presence publish dropped, total {n}"
                 );
             }
         }

@@ -2721,8 +2721,10 @@ struct HandlerTask {
 impl HandlerTask {
     async fn run(mut self, cancel: CancellationToken) {
         tokio::select! {
-            _ = self.future.as_mut() => {},
+            // 排队期间服务可能已停机，优先取消，避免首次轮询才启动业务。
+            biased;
             _ = cancel.cancelled() => {},
+            _ = self.future.as_mut() => {},
         }
     }
 }
@@ -2736,7 +2738,7 @@ impl HandlerTask {
 /// - `shared`: 提供全局异步许可、任务 tracker 和服务关闭信号。
 ///
 /// 返回：忽略空名、同条消息重复名与未知事件。同步处理器或异步工厂展开时跳过当前事件，继续分派后续事件。
-/// 异步工厂只在取得两层许可后调用，容量不足则跳过。
+/// 每个事件单独检查停机信号。异步工厂只在取得两层许可后调用，容量不足则跳过。
 /// 不等待异步业务结果，不保证各事件或同 UID 串行；异步任务观察服务取消，普通会话断开不单独取消已登记任务。
 fn dispatch_handlers(
     endpoint: &Endpoint,
@@ -2750,6 +2752,10 @@ fn dispatch_handlers(
     let payload = Bytes::from(msg.payload.clone().unwrap_or_default());
     let mut seen = std::collections::HashSet::new();
     for ev in events.iter().flatten() {
+        // 同一帧的上一个同步回调或异步工厂也可以请求停机。
+        if shared.cancel.is_cancelled() {
+            break;
+        }
         if ev.is_empty() || !seen.insert(ev.as_str()) {
             continue;
         }
@@ -2793,6 +2799,10 @@ fn dispatch_handlers(
                             _permit: permit,
                             _connection: per_conn,
                         };
+                        if shared.cancel.is_cancelled() {
+                            // 工厂执行期间已停机，在此释放 future 和两层许可。
+                            break;
+                        }
                         shared.tasks.spawn(task.run(shared.cancel.clone()));
                     }
                     Err(_) => {
