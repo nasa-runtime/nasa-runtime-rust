@@ -401,6 +401,8 @@ async fn start_cluster(
 }
 ```
 
+直接调用 `KafkaNotifier::start` 时，要在运行中的 Tokio 上下文内发起调用，启动任务在调用时就会派发。若首次调用缺少上下文，返回的 future 会报告 `StartError::NotReady`，可以在 Tokio 中用同一通知器重新调用。启动一经接纳，丢弃结果或启动失败都不会恢复启动资格，再次调用会收到 `StartError::AlreadyStarted`。
+
 正常停机应检查两个阶段的结果。先调用 `running.shutdown_graceful(deadline).await` 撤销集群输入与本地接流，再在同一截止时间内等待停机通知和受跟踪任务。随后调用 `runtime.shutdown().await` 幂等收尾 consumer 和 producer lane。
 
 Kafka 通知器收到停机请求时会同步撤销集群发布许可，并在派发异步关闭任务前停止接纳新消费者。即使任务尚未执行或被宿主丢弃，同一 `KafkaProxy` 也会拒绝启动普通订阅、`assign` 和 `assign_batch`。此时 `stop_requested` 已为真，底层资源仍可能在使用中。

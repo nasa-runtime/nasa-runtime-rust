@@ -815,16 +815,19 @@ impl Notifier for KafkaNotifier {
     /// 参数说明：
     /// - `on_message`：control 记录校验后接收完整字节的同步回调。
     ///
-    /// 返回：首次接纳时登记启动任务并以 future 报告结果。停机后不再登记，已接纳过的调用返回 AlreadyStarted。
-    /// 丢弃返回的 future 不取消后台启动，失败后也不重置一次性启动标志。
+    /// 返回：首次启动缺少 Tokio 上下文时返回 NotReady，保留启动资格。停机后不再登记任务。
+    /// 首次接纳后由 future 报告启动结果，再次调用返回 AlreadyStarted。
+    /// 丢弃 future 不取消后台启动，已接纳的任务失败或退出也不会重置启动资格。
     fn start(&self, on_message: OnMessage) -> ReadyFuture {
         let runtime = self.runtime.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let task = {
+        let (host, task) = {
             let mut lifecycle = self.runtime.lifecycle();
+            // 同一运行时只接纳一次启动，换线程或换通知器也不能覆盖已登记的回调。
             if lifecycle.notifier_started {
                 return Box::pin(async { Err(StartError::AlreadyStarted) });
             }
+            // 与停机共用生命周期锁，防止停机或启动失败后又登记任务并接纳消息。
             if matches!(
                 lifecycle.state,
                 RuntimeState::ShuttingDown | RuntimeState::Stopped | RuntimeState::Failed
@@ -835,16 +838,26 @@ impl Notifier for KafkaNotifier {
                     ))
                 });
             }
+            // start 同步派发，不能等到轮询结果时再找宿主。缺少宿主时须保留首次启动资格。
+            let Ok(host) = tokio::runtime::Handle::try_current() else {
+                return Box::pin(async {
+                    Err(StartError::NotReady(
+                        "Kafka 通知器启动需要 Tokio 运行时".into(),
+                    ))
+                });
+            };
             lifecycle.notifier_started = true;
-            self.runtime.inner.tasks.track_future(async move {
+            let task = self.runtime.inner.tasks.track_future(async move {
                 let result = runtime
                     .start_control(on_message)
                     .await
                     .map_err(|error| StartError::NotReady(error.to_string()));
                 let _ = sender.send(result);
-            })
+            });
+            (host, task)
         };
-        tokio::spawn(task);
+        // 在锁外向已取得的宿主派发，避免宿主退出时在生命周期锁内析构业务回调。
+        host.spawn(task);
         Box::pin(async move {
             receiver.await.unwrap_or_else(|_| {
                 Err(StartError::NotReady(
