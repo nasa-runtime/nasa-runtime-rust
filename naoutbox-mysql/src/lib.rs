@@ -711,13 +711,15 @@ impl MySqlOutbox {
 
     /// 业务作用：只在当前 ambient MySQL 事务内追加关键事件，并把投递唤醒绑定到最外层提交确认。
     ///
-    /// 审计、资金等关键双写应使用此入口；事务上下文缺失时明确失败，绝不回退到 autocommit pool。
+    /// 审计、资金等关键双写应使用此入口。事务上下文缺失时明确失败，绝不回退到 autocommit pool。
+    /// 新事件显式写入待投递初值。若数据库可能通过触发器改写记录，调用方应在同一事务提交前
+    /// 回读实际身份、路由、载荷和投递状态，发现不一致时连同业务事实一起回滚。
     ///
     /// 参数说明：
     /// - `event`：必须与当前业务事实原子提交的待发布事件。
     ///
-    /// 返回：INSERT 与提交后唤醒均成功登记时完成；缺少事务或写入失败返回脱敏存储错误。回滚、
-    /// rollback-only 与提交失败都不会唤醒 dispatcher。
+    /// 返回：INSERT 成功并已登记提交后唤醒时完成，未逐行回读。缺少同库事务、写入或登记失败时
+    /// 返回脱敏存储错误。回滚、rollback-only 与提交失败都不会唤醒 dispatcher。
     pub async fn append_transactional(&self, event: &OutboxEvent) -> Result<(), OutboxStoreError> {
         // 先复验事务身份再获取连接，保证跨库调用没有任何 SQL 或提交后唤醒副作用。
         self.require_ambient_datasource()?;
@@ -905,20 +907,22 @@ impl MySqlOutbox {
     /// 参数说明：
     /// - `connection`：业务事务或独立提交路径持有的 MySQL 连接。
     /// - `event`：已具备稳定事件身份的待发布事件。
-    /// - `tenant`：受信写入上下文解析出的租户;历史路径固定传 system。
+    /// - `tenant`：受信写入上下文解析出的租户，普通追加使用 system。
     ///
-    /// 返回：事件行写入成功时完成；数据库失败返回脱敏错误，由外层决定提交或回滚。
+    /// 返回：待投递事件的 INSERT 成功时完成，数据库失败返回脱敏错误，由外层决定提交或回滚。
     async fn append_on_with_tenant(
         connection: &mut MySqlConnection,
         event: &OutboxEvent,
         tenant: &str,
     ) -> Result<(), OutboxStoreError> {
-        // lane 归属在写入时由冻结路由稳定派生:只依赖 aggregate_type,同一聚合根
-        // 二元组自始至终同 lane;未安装路由时全部落默认 lane,分片保持显式 opt-in。
+        // 冻结路由按 aggregate_type 确定 lane。新事件还没经过 dispatcher，显式设置初值，
+        // 避免旧表默认值导致跳过投递或耗尽重试次数。未启用死信保留的旧表可能没有 dead_at，
+        // 普通追加不引用该列，启用时由迁移提供 NULL 默认值。
         sqlx::query(
             "INSERT INTO outbox_event \
-             (event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, tenant, channel, dispatched) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+             (event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, tenant, channel, \
+              dispatched, dead, attempts, dispatched_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL)",
         )
         .bind(&event.event_id)
         .bind(&event.aggregate_type)
