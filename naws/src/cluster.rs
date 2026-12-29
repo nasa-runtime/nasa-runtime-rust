@@ -16,6 +16,7 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use futures::FutureExt;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -40,7 +41,7 @@ fn bounded_period(duration: Duration) -> Duration {
 }
 
 /// 所有阶段共享同一截止点。排空和计时器同时就绪时，迟到的结果只能供下次等待使用。
-async fn drain_until(tasks: &TaskTracker, end: Instant) -> bool {
+pub(crate) async fn drain_until(tasks: &TaskTracker, end: Instant) -> bool {
     tasks.close();
     tokio::time::timeout_at(end, tasks.wait()).await.is_ok() && Instant::now() < end
 }
@@ -396,7 +397,7 @@ impl Cluster {
     ///
     /// 参数说明：
     ///
-    /// - `ready_timeout`: 等待 notifier 就绪 future 的时长，上限为 365 天；零值保留，不为各启动阶段重置。
+    /// - `ready_timeout`: 通知器启动和就绪共用的时限，上限为 365 天。零值只尝试一次即时轮询。
     ///
     /// 返回：通知器就绪或启动失败结果。停机后拒绝启动，启动期间停机、扩展展开或等待超时返回 NotReady。
     /// 丢弃 future 不等于停止已经创建的 transport 任务。
@@ -406,6 +407,7 @@ impl Cluster {
         ready_timeout: Duration,
     ) -> Result<(), StartError> {
         let ready_timeout = ready_timeout.min(MAX_CLUSTER_RUNTIME_DURATION);
+        let deadline = Instant::now() + ready_timeout;
         // 通知器可在启动失败或停机后仍保存回调。只在实际接收时持有集群，避免互相强引用。
         let receiver = Arc::downgrade(self);
         let on_message = Arc::new(move |bytes| {
@@ -426,20 +428,26 @@ impl Cluster {
             })
             .unwrap_or_else(|error| Poll::Ready(Err(error)))
         });
-        // 等待中的通知器可能永远不会自行唤醒，封口后不再轮询其就绪逻辑。
-        let outcome = tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => return Err(StartError::NotReady("cluster is shut down".into())),
-            outcome = tokio::time::timeout(ready_timeout, readiness) => outcome,
+        let outcome = if ready_timeout.is_zero() {
+            readiness.now_or_never()
+        } else {
+            // 恢复调度时信号和计时器可能同时就绪，优先处理停机和到期。
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => None,
+                () = tokio::time::sleep_until(deadline) => None,
+                result = readiness => Some(result),
+            }
         };
-        // 轮询或就绪对象的析构都可能重入停机，不能把此时的迟到成功交给宿主。
+        // 轮询和析构本身都可能耗尽预算或重入停机，交付成功前再复验。
         drop(ready);
         if self.shutdown.load(Ordering::Acquire) {
             return Err(StartError::NotReady("cluster is shut down".into()));
         }
         match outcome {
-            Ok(r) => r,
-            Err(_) => Err(StartError::NotReady(format!(
+            Some(Err(error)) => Err(error),
+            Some(Ok(())) if ready_timeout.is_zero() || Instant::now() < deadline => Ok(()),
+            _ => Err(StartError::NotReady(format!(
                 "notifier not ready within {}ms",
                 ready_timeout.as_millis()
             ))),

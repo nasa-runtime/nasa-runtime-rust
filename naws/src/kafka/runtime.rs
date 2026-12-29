@@ -11,6 +11,7 @@ use nafka::{
     ProducerLane, ProducerLaneStats, ReadyRequirement,
 };
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::TaskTracker;
 
 use super::{
@@ -18,7 +19,7 @@ use super::{
     SourceFence, SourceIdentityPolicy, TopicContractLimits, TopicManagement, WsKafkaPublisher,
     WsKafkaTopicContract,
 };
-use crate::cluster::{Notifier, OnMessage, PublishOutcome, ReadyFuture, StartError};
+use crate::cluster::{drain_until, Notifier, OnMessage, PublishOutcome, ReadyFuture, StartError};
 use crate::proto::{ClusterEvent, Mode, WireCodec};
 
 /// control consumer 使用的固定业务事件。
@@ -163,8 +164,10 @@ struct RuntimeInner {
     start_lock: tokio::sync::Mutex<()>,
     /// 生命周期。
     state: AtomicU8,
-    /// 后台漂移检查和异步 shutdown 任务。
+    /// 跟踪启动、契约监控、异步关闭任务和底层 Kafka 资源。
     tasks: TaskTracker,
+    /// 原生资源由 runtime 持有，关闭任务尚未执行就被丢弃时不能一并归还。
+    kafka_resources: Mutex<Option<TaskTrackerToken>>,
     /// 停止后台任务。
     cancel: CancellationToken,
     /// 最近 topic 契约漂移或观测失败，不代表已经进入 Failed。
@@ -233,6 +236,8 @@ impl WsKafkaRuntime {
             )
             .map_err(NafkaError::Config)?,
         );
+        let tasks = TaskTracker::new();
+        let kafka_resources = Mutex::new(Some(tasks.token()));
         Ok(Self {
             inner: Arc::new(RuntimeInner {
                 kafka,
@@ -251,7 +256,8 @@ impl WsKafkaRuntime {
                 notifier_started: std::sync::atomic::AtomicBool::new(false),
                 start_lock: tokio::sync::Mutex::new(()),
                 state: AtomicU8::new(RuntimeState::Created as u8),
-                tasks: TaskTracker::new(),
+                tasks,
+                kafka_resources,
                 cancel: CancellationToken::new(),
                 last_contract_error: Mutex::new(None),
                 ingress_ready,
@@ -394,48 +400,45 @@ impl WsKafkaRuntime {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：已 Stopped 时直接成功，否则在同一截止点内等待底层关闭与受管任务结束，全部成功后标记 Stopped。
-    /// 任一失败或超时返回错误并保持 ShuttingDown；不撤销已经写入 broker 的消息。
+    /// 返回：在同一截止点前确认底层关闭与受管任务退出后返回成功。通知器已关闭底层时仍要等后台任务。
+    /// 失败或超时可再次等待，不撤销已经写入 broker 的消息。
     pub async fn shutdown(&self) -> nafka::Result<()> {
-        let current = self.state();
-        if current == RuntimeState::Stopped {
+        let stopped = self.state() == RuntimeState::Stopped;
+        if stopped && self.inner.tasks.is_empty() {
             return Ok(());
         }
-        // 先撤销运行状态与集群发布许可，再请求底层排空，避免关闭期间继续接纳新广播。
-        self.inner
-            .state
-            .store(RuntimeState::ShuttingDown as u8, Ordering::Release);
-        self.inner.ingress_ready.store(false, Ordering::Release);
-        self.inner.cancel.cancel();
-        self.inner.tasks.close();
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(self.inner.kafka.config().behavior.shutdown_timeout_ms);
-        // 底层资源与后台任务共享截止点，不能让两个等待阶段各自扩大停机预算。
-        let (kafka_result, task_result) = tokio::join!(
-            tokio::time::timeout_at(deadline, self.inner.kafka.shutdown()),
-            tokio::time::timeout_at(deadline, self.inner.tasks.wait()),
-        );
-        let result = match kafka_result {
-            Ok(result) => result,
-            Err(_) => Err(NafkaError::ShutdownTimeout {
-                groups: Vec::new(),
-                producer_lanes: vec!["ws-kafka-runtime".into()],
-            }),
-        };
-        let result = if result.is_ok() && task_result.is_err() {
-            Err(NafkaError::ShutdownTimeout {
-                groups: vec!["ws-kafka-background".into()],
-                producer_lanes: Vec::new(),
-            })
-        } else {
-            result
-        };
-        if result.is_ok() {
+        if !stopped {
+            // 先撤销运行状态与集群发布许可，再请求底层排空，避免关闭期间继续接纳新广播。
             self.inner
                 .state
-                .store(RuntimeState::Stopped as u8, Ordering::Release);
+                .store(RuntimeState::ShuttingDown as u8, Ordering::Release);
+            self.inner.ingress_ready.store(false, Ordering::Release);
+            self.inner.cancel.cancel();
+            self.inner.tasks.close();
+            // 资源凭证也在任务目录中，先完成底层关闭。失败时直接保留原错误，不能等待自己的凭证。
+            match tokio::time::timeout_at(deadline, self.close_kafka()).await {
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(())) if tokio::time::Instant::now() < deadline => {}
+                _ => {
+                    return Err(NafkaError::ShutdownTimeout {
+                        groups: Vec::new(),
+                        producer_lanes: vec!["ws-kafka-runtime".into()],
+                    })
+                }
+            }
         }
-        result
+        if !drain_until(&self.inner.tasks, deadline).await {
+            return Err(NafkaError::ShutdownTimeout {
+                groups: vec!["ws-kafka-background".into()],
+                producer_lanes: Vec::new(),
+            });
+        }
+        self.inner
+            .state
+            .store(RuntimeState::Stopped as u8, Ordering::Release);
+        Ok(())
     }
 
     /// 业务作用：返回稳定 runtime 健康快照。
@@ -516,7 +519,7 @@ impl WsKafkaRuntime {
             Err(error) => {
                 // 保留原启动错误；先关闭发布门禁再收尾部分启动的资源，不能把收尾尝试当作就绪。
                 self.inner.ingress_ready.store(false, Ordering::Release);
-                let _ = self.inner.kafka.shutdown().await;
+                let _ = self.close_kafka().await;
                 self.inner
                     .state
                     .store(RuntimeState::Failed as u8, Ordering::Release);
@@ -675,7 +678,7 @@ impl WsKafkaRuntime {
                                 runtime.inner.state.store(RuntimeState::Failed as u8, Ordering::Release);
                                 runtime.inner.ingress_ready.store(false, Ordering::Release);
                                 tracing::error!(error = %error, "socket Kafka topic 契约漂移或连续无法观测，正在停止 ingress");
-                                let _ = runtime.inner.kafka.shutdown().await;
+                                let _ = runtime.close_kafka().await;
                                 break;
                             }
                         }
@@ -683,6 +686,19 @@ impl WsKafkaRuntime {
                 }
             }
         });
+    }
+
+    /// KafkaProxy 只有在底层资源全部关闭后才返回成功。取消或失败时保留凭证，供宿主续关。
+    async fn close_kafka(&self) -> nafka::Result<()> {
+        self.inner.kafka.shutdown().await?;
+        let resources = self
+            .inner
+            .kafka_resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(resources);
+        Ok(())
     }
 
     /// 业务作用：由同步 Notifier.shutdown 发起受跟踪的异步关闭任务。
@@ -706,7 +722,7 @@ impl WsKafkaRuntime {
         self.inner.ingress_ready.store(false, Ordering::Release);
         self.inner.cancel.cancel();
         self.inner.tasks.spawn(async move {
-            if runtime.inner.kafka.shutdown().await.is_ok() {
+            if runtime.close_kafka().await.is_ok() {
                 runtime
                     .inner
                     .state
@@ -862,7 +878,8 @@ impl Notifier for KafkaNotifier {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：始终为 Some，涵盖启动、契约监控及异步关闭任务；不直接包含 Kafka 原生线程或 consumer 的全部底层任务。
+    /// 返回：始终为 Some，跟踪后台任务及 Kafka 资源的关闭凭证。异步关闭任务取消或失败后，
+    /// 宿主应在可运行的执行器上调用 `WsKafkaRuntime::shutdown` 完成关闭，再续等集群排空。
     fn task_tracker(&self) -> Option<&TaskTracker> {
         Some(&self.runtime.inner.tasks)
     }

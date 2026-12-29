@@ -159,7 +159,9 @@ let server = nasa::ws::Server::builder()
 
 `build()` 会校验:配了 `cluster` 必须同时给 `cluster_incarnation`,`node_id` 不能为空。
 
-通知器的启动调用或就绪轮询发生 panic 时，服务按启动失败处理。默认 `FailFast` 会返回监听错误，启用 `cluster_degraded(true)` 时，服务以降级状态启动。
+`cluster_ready_timeout` 从调用通知器启动方法前开始计时。就绪结果和计时器同时可读时，按超时处理。就绪对象释放后，集群还会在返回成功前复验截止时间。同步扩展需要自行保证及时返回，超时无法中断正在执行的同步代码。
+
+通知器启动超时、启动调用或就绪轮询发生 panic 时，服务按启动失败处理。默认 `FailFast` 会返回监听错误，启用 `cluster_degraded(true)` 时，服务以降级状态启动。
 
 `Sender::send` 与 `Sender::relay` 的报告反映已经完成的本地扇出。跨节点发布回调发生 panic 时，通知器通道增加 `publish_dropped`，独立数据通道增加 `data_rejected`。两者均保留本地报告，框架不会自动重发。通过 `RunningServer::cluster_stats` 可读取计数。
 
@@ -400,6 +402,7 @@ async fn start_cluster(
 ```
 
 正常停机应检查两个阶段的结果。先调用 `running.shutdown_graceful(deadline).await` 撤销集群输入与本地接流，再在同一截止时间内等待停机通知和受跟踪任务。随后调用 `runtime.shutdown().await` 幂等收尾 consumer 和 producer lane。
+Kafka 通知器的任务目录还持有底层资源的关闭凭证。若原 Tokio 运行时退出导致异步关闭任务被取消，或底层关闭失败，集群在预算耗尽时返回 `false`。应在仍可运行的宿主上调用 `runtime.shutdown().await` 继续关闭。底层关闭成功后凭证才会归还，此时可用新预算再次等待集群排空。
 不能直接 drop runtime，也不能在 Tokio runtime 已停止后再等待 Kafka shutdown。启动失败分支同样必须显式
 `runtime.shutdown().await`，如上例所示。`shutdown_graceful` 的非 fallible `Duration` 参数最长按
 365 天执行，极端值不会使绝对 deadline 加法溢出。
