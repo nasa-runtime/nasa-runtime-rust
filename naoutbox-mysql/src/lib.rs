@@ -1,8 +1,8 @@
 //! Outbox 的 MySQL 后端。
 //!
 //! **写侧**：`append` 经 [`natx::conn_for`] 选择句柄绑定的数据源——在同源
-//! `natx::run_for`/带 datasource 的 `#[transactional]` 事务内调用时，事件 INSERT 与业务写
-//! **同一事务原子提交/回滚**，消除“业务已提交但事件丢失”窗口；事务外则走所选连接池。
+//! `natx::run_for`/带 datasource 的 `#[transactional]` 事务内调用时，业务表和事件表须使用 InnoDB，
+//! 事件 INSERT 才能与业务写**同一事务原子提交或回滚**。事务外则走所选连接池。
 //!
 //! **投递侧(dispatcher)**:`dispatch_batch` 轮询未投递行(按 `id` 升序保序)→ 复用
 //! [`naoutbox_core::dispatch_in_order`] 保序至少一次投递 → 把成功前缀 `mark_dispatched`。投递失败的行
@@ -170,8 +170,7 @@ fn tenant_quotas_enabled() -> bool {
     TENANT_QUOTAS.get().is_some_and(|quotas| !quotas.is_empty())
 }
 
-/// 业务作用：校验所有 Outbox 部署都依赖的通用持久结构——受信租户归因列存在且宽度
-/// 满足公开身份合同(256 字节)。
+/// 业务作用：校验默认库的事件表支持事务回滚，且受信租户归因列满足公开身份合同。
 ///
 /// 与租户配额无关:`OutboxWriteContext` 的租户上界是公开合同,`outbox_event.tenant`
 /// 是每一笔受信写入都会落的列。未启用配额的存量部署若仍是窄列,191..=256 字节的
@@ -180,7 +179,7 @@ fn tenant_quotas_enabled() -> bool {
 ///
 /// 参数说明: 无。
 ///
-/// 返回：列存在且宽度达标返回 `Ok`;缺列或宽度不足返回指向纠正迁移的脱敏错误。
+/// 返回：事件表为 InnoDB 基表且租户列宽度达标时成功，结构不符或读取失败时返回脱敏错误。
 pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
     verify_outbox_event_schema_for(natx::DEFAULT_DATASOURCE).await
 }
@@ -190,7 +189,7 @@ pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
 /// 参数说明：
 /// - `datasource`：是受管 Outbox 计划绑定的数据源。
 ///
-/// 返回：租户列存在且宽度达标时成功；名称、连接或结构不满足时返回脱敏错误。
+/// 返回：事件表为 InnoDB 基表且租户列宽度达标时成功，名称、连接或结构不满足时返回脱敏错误。
 pub async fn verify_outbox_event_schema_for(
     datasource: impl AsRef<str>,
 ) -> Result<(), OutboxStoreError> {
@@ -199,16 +198,44 @@ pub async fn verify_outbox_event_schema_for(
     verify_outbox_event_schema_on(conn.as_mut()).await
 }
 
+/// 业务作用：在自举和受管启动时核对实际事件表，避免非事务表在业务回滚后仍留下可投递事件。
+///
+/// 参数说明：
+/// - `connection`：已选中 Outbox 事务库的 MySQL 会话。
+///
+/// 返回：当前库中能确认唯一的 InnoDB 事件基表时成功，表缺失、引擎不符或元数据不可读时拒绝。
+async fn verify_outbox_event_engine_on(
+    connection: &mut MySqlConnection,
+) -> Result<(), OutboxStoreError> {
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
+         AND TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB'",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)?;
+    // 不能依赖服务器的默认引擎或建表声明，既有表的真实引擎决定回滚是否生效。
+    if tables != 1 {
+        return Err(OutboxStoreError::new(
+            "outbox_event must be an InnoDB base table in the selected database",
+        ));
+    }
+    Ok(())
+}
+
 /// 业务作用：在调用方已经持有的 MySQL 会话上复验 Outbox 通用事件表合同，避免组合验表
 /// 为同一启动门禁额外占用连接池槽位。
 ///
 /// 参数说明：
 /// - `connection`：Ready 阶段独占持有的数据库会话。
 ///
-/// 返回：tenant 列存在且宽度达标返回 `Ok`；否则返回稳定、脱敏的迁移指引。
+/// 返回：InnoDB 事件基表的 tenant 列存在且宽度达标时成功，否则返回脱敏错误。
 async fn verify_outbox_event_schema_on(
     connection: &mut MySqlConnection,
 ) -> Result<(), OutboxStoreError> {
+    // 生产库可由外部迁移建表，Ready 必须独立核验，不能假定已走过自举入口。
+    verify_outbox_event_engine_on(connection).await?;
     let tenant_width: Option<Option<i64>> = sqlx::query_scalar(
         "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
@@ -544,7 +571,7 @@ impl MySqlOutbox {
     ///
     /// 连接来自已经初始化的 `natx` 默认池。
     ///
-    /// 返回：表结构达到当前运行合同后成功；建表、历史回填或强制约束失败时返回脱敏存储错误。
+    /// 返回：完成 InnoDB 事件表自举时成功，表引擎不符、建表或历史回填失败时返回脱敏存储错误。
     pub async fn ensure_schema() -> Result<(), OutboxStoreError> {
         Self::ensure_schema_for(natx::DEFAULT_DATASOURCE).await
     }
@@ -554,7 +581,7 @@ impl MySqlOutbox {
     /// 参数说明：
     /// - `datasource`：是启动期已注册的数据源名称。
     ///
-    /// 返回：结构完整时成功；名称、连接或 DDL 失败时返回脱敏错误。
+    /// 返回：完成指定库的 InnoDB 事件表自举时成功，名称、连接、表引擎或 DDL 不满足要求时返回脱敏错误。
     pub async fn ensure_schema_for(datasource: impl AsRef<str>) -> Result<(), OutboxStoreError> {
         let datasource = natx::DatasourceRef::new(datasource).map_err(map_err)?;
         let mut conn = natx::conn_for(&datasource).await.map_err(map_err)?;
@@ -567,7 +594,7 @@ impl MySqlOutbox {
     /// 参数说明：
     /// - `conn`：是调用方已取得 schema 互斥权的连接。
     ///
-    /// 返回：表、列和索引达到运行合同时成功；DDL 或历史收敛失败时返回脱敏错误。
+    /// 返回：确认 InnoDB 事件基表并完成自举时成功，表引擎不符、建表或历史回填失败时返回脱敏错误。
     pub async fn ensure_schema_on_connection(
         conn: &mut natx::Conn,
     ) -> Result<(), OutboxStoreError> {
@@ -575,6 +602,8 @@ impl MySqlOutbox {
             .execute(conn.as_mut())
             .await
             .map_err(map_err)?;
+        // IF NOT EXISTS 会保留旧表引擎。先拒绝无法回滚的表，避免后续补列或回填改变历史数据。
+        verify_outbox_event_engine_on(conn.as_mut()).await?;
         // 既有表升级兜底(CREATE IF NOT EXISTS 不改旧表):best-effort 补 DLT 两列,已存在则忽略错误。
         // 部署环境仍应由迁移拥有 schema;这里只服务演示环境自举的平滑升级。
         for statement in [

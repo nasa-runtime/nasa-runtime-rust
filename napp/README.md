@@ -99,8 +99,12 @@ async fn main(app: Application) -> anyhow::Result<()> {
 
 字段持有 `Clone + Send + Sync + 'static` 的使用句柄。若资源需要异步关闭，应用仍用
 `app.register_managed` 或 `app.register_named_managed` 保留 owner，再用普通 `register` 登记独立句柄供
-字段注入。例如 Service 在 Prepare 后能取得 `ManagedRedisProxy`，业务发布要等 Ready。Outbox、Saga、
-RedisJob 等在 Ready 发布的业务门面通过运行期 getter 取得。
+字段注入。例如 Service 在 Prepare 后能取得 `ManagedRedisProxy`，业务发布要等 Ready。
+
+启用 `outbox` 时，可以在 Service 的 UserHook 中调用 `app.register(nasa::outbox::MySqlOutbox::new())?`，
+让业务组件通过 `#[resource]` 持有默认库的写入句柄。initializer 若要写入，须先在事务外准备好表结构，
+确认业务表与 `outbox_event` 都使用 InnoDB，再在同库事务中调用 `append_transactional`。
+Outbox 投递计划需另行配置，Outbox、Saga、RedisJob 等在 Ready 发布的业务门面通过运行期 getter 取得。
 
 ## 应用协议与连接生命周期
 

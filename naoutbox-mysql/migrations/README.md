@@ -1,5 +1,10 @@
 # Outbox 数据库迁移
 
+业务表与 `outbox_event` 须在同一事务库使用 InnoDB。对已有部署，先在目标库核对
+`information_schema.TABLES` 中的 `TABLE_TYPE` 和 `ENGINE`。自举和受管 Ready 都会拒绝非 InnoDB
+事件表。若旧表无法回滚，先暂停写入与投递、备份并对账，再由数据库迁移切换引擎。引擎转换不会
+补齐历史缺失的事件或撤销已经投递的消息，恢复前应按业务主键和稳定事件 ID 核实两侧事实。
+
 生产数据库不能用运行期 `ensure_schema` 替代结构治理：
 
 1. 新部署执行 `outbox_schema.up.sql`，直接建立当前完整结构；

@@ -121,6 +121,13 @@ Mapper 的 `datasource` 仍选择数据库，REST Mapping 的 `qualifier` 仍选
   用 `register_named` 登记 `ProducerLane`，字段使用同名 `ProducerLane`。client 名来自 `kafka.client_name`
   或 `kafkas` 的映射键，lane 名来自该 client 的生产通道，资源名由业务选择。需要健康、查询或领域控制时可
   按需显式登记 `KafkaHandle` 或只读管理句柄。
+- **MySQL Outbox 写入端**。启用 `outbox`。在 Service UserHook 中用
+  `app.register(nasa::outbox::MySqlOutbox::new())?` 登记默认库句柄，字段写
+  `#[resource] outbox: nasa::outbox::MySqlOutbox`。指定库时可调用
+  `app.register_named("events", nasa::outbox::MySqlOutbox::with_datasource("orders")?)?`，
+  字段改用 `#[resource(name = "events")]`。`events` 是注入键，`orders` 是写入和投递应绑定的数据源。
+  句柄可在 initializer 中使用。先在事务外准备表并核对业务表和事件表的 InnoDB 引擎，再在同源事务中
+  调用 `append_transactional`。登记写入句柄不会创建表、启动 dispatcher 或代替投递计划。
 - **发现与出站 gRPC**。`app.discovery()?` 提供 `DiscoveryDirectory`；按逻辑连接选择可共享的 REST 客户端，
   或启用 `grpc-discovery` 后用 `grpc_factory` 获取 `DiscoveryGrpcFactory`，再登记所选句柄。客户端使用固定的
   发现连接和服务别名。业务自建的仓储、API 客户端或其他适配器使用相同的登记方式。

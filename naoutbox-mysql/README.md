@@ -6,6 +6,12 @@
 dispatcher 立即尝试投递；配置的轮询周期只负责跨进程写入、
 进程重启和通知合并后的持久化兜底。
 
+**同事务写入要求业务表与 `outbox_event` 都是同一 MySQL 数据库中的 InnoDB 基表。** 自举和受管
+Ready 会核对当前库的事件表引擎，无法确认时拒绝继续。业务表由应用在写入前核验。直接使用写侧
+或在 Ready 前写入时，应在事务外完成表结构准备，使用
+`naoutbox_mysql::verify_outbox_event_schema_for` 复验既有事件表。
+写入接口不逐笔查询元数据，运行期间不要并发切换表引擎。
+
 业务通过 `nasa` 门面开启写侧与受管 dispatcher：
 
 ```toml
