@@ -2818,8 +2818,8 @@ fn dispatch_handlers(
                             _permit: permit,
                             _connection: per_conn,
                         };
-                        if shared.cancel.is_cancelled() {
-                            // 工厂执行期间已停机，在此释放 future 和两层许可。
+                        // 工厂也能同步注销或替换自己的端点。登记前复验，失效时先释放 future 再归还两层许可。
+                        if !inbound_session_is_live(bound, session, shared) {
                             break;
                         }
                         shared.tasks.spawn(task.run(shared.cancel.clone()));

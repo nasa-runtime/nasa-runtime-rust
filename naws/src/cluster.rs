@@ -16,8 +16,6 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use futures::future::{BoxFuture, Shared};
-use futures::FutureExt;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +37,12 @@ const MAX_CLUSTER_RUNTIME_DURATION: Duration = Duration::from_secs(365 * 24 * 60
 /// 返回：限制在 1 毫秒至 365 天之间的周期，不启动任务或等待。
 fn bounded_period(duration: Duration) -> Duration {
     duration.clamp(Duration::from_millis(1), MAX_CLUSTER_RUNTIME_DURATION)
+}
+
+/// 所有阶段共享同一截止点。排空和计时器同时就绪时，迟到的结果只能供下次等待使用。
+async fn drain_until(tasks: &TaskTracker, end: Instant) -> bool {
+    tasks.close();
+    tokio::time::timeout_at(end, tasks.wait()).await.is_ok() && Instant::now() < end
 }
 
 /// 业务作用：墙钟参数来自公开观测 API；饱和差值避免极端或回拨时间戳触发整数溢出。
@@ -203,16 +207,11 @@ pub struct ClusterStats {
     pub data_rejected: u64,
 }
 
-/// 多次优雅关闭共享同一次通知器任务目录查询。
-type NotifierTrackerLookup = Shared<BoxFuture<'static, Result<Option<TaskTracker>, ()>>>;
-
-/// 只串行化启动准入与通知权移交，扩展回调和异步等待均在锁外进行。
+/// 只串行化启动准入、通知权移交和目录查询的登记，扩展回调和异步等待均在锁外进行。
 #[derive(Default)]
 struct NotifierLifecycle {
     /// 正在调用 start 或轮询就绪的次数。等待唤醒期间不占用通知权。
     starting: usize,
-    /// 首次请求关闭后，只有尚未开始执行就被运行时取消的通知可以重新提交。
-    shutdown_requested: bool,
     /// 启动步骤仍在执行时，保留通知的排空凭证和发起关闭的运行时。
     deferred: Option<ShutdownNotification>,
 }
@@ -247,14 +246,18 @@ pub struct Cluster {
     incarnation: String,
     /// 唤醒就绪等待和周期 presence 任务，避免停机等待下一次外部事件。
     cancel: CancellationToken,
-    /// 跟踪周期 presence 和停机通知，包含通知等待启动步骤结束的时间。
-    tasks: TaskTracker,
+    /// 周期任务独立排空，不能用它的存活状态判断停机通知是否在途。
+    presence_tasks: TaskTracker,
     /// 停机通知必须覆盖最后一个已准入的启动步骤可能登记的任务。
     notifier_lifecycle: Mutex<NotifierLifecycle>,
+    /// 从接受通知、等待启动交接，到阻塞任务结束，至多有一份凭证。
+    shutdown_task: TaskTracker,
     /// 成功和展开都是最终结果。凭证已归还却没有结果，表示执行前调度已取消。
     notifier_shutdown_result: Arc<OnceLock<bool>>,
-    /// 通知器停机后按需查询任务目录，多个等待者共享结果。
-    notifier_tracker: OnceLock<NotifierTrackerLookup>,
+    /// 查询凭证随阻塞任务移动。宿主取消未执行的任务时只归还凭证，不写入查询结果。
+    lookup_task: TaskTracker,
+    /// 只缓存实际调用的结果，包括无目录和扩展展开。
+    notifier_tracker: Arc<OnceLock<Result<Option<TaskTracker>, ()>>>,
     /// 可选 data plane 少拷贝 publisher；presence 永远不使用它。
     data_publisher: std::sync::OnceLock<ExtensionGuard<Arc<dyn ClusterDataPublisher>>>,
     /// 数据事件 publish 被 transport 拒(Full/Closed)的累计数;warn 按 2 的幂限频。
@@ -298,10 +301,12 @@ impl Cluster {
             shutdown: AtomicBool::new(false),
             incarnation: incarnation.into_string(),
             cancel: CancellationToken::new(),
-            tasks: TaskTracker::new(),
+            presence_tasks: TaskTracker::new(),
             notifier_lifecycle: Mutex::new(NotifierLifecycle::default()),
+            shutdown_task: TaskTracker::new(),
             notifier_shutdown_result: Arc::new(OnceLock::new()),
-            notifier_tracker: OnceLock::new(),
+            lookup_task: TaskTracker::new(),
+            notifier_tracker: Arc::new(OnceLock::new()),
             data_publisher: std::sync::OnceLock::new(),
             publish_dropped: std::sync::atomic::AtomicU64::new(0),
             presence_dropped: std::sync::atomic::AtomicU64::new(0),
@@ -516,15 +521,12 @@ impl Cluster {
                 return;
             }
             // 凭证覆盖等待移交、排队和实际调用。先确认凭证已归还，再区分未执行与扩展执行失败。
-            if lifecycle.shutdown_requested
-                && (!self.tasks.is_empty() || self.notifier_shutdown_result.get().is_some())
-            {
+            if !self.shutdown_task.is_empty() || self.notifier_shutdown_result.get().is_some() {
                 return;
             }
-            lifecycle.shutdown_requested = true;
             // 解锁前取得凭证，并发等待者才能安全地检查任务目录。
             let notification = ShutdownNotification {
-                task: self.tasks.token(),
+                task: self.shutdown_task.token(),
                 runtime,
             };
             // 扩展可以在 start 内重入 shutdown，不能阻塞等待扩展自身返回。
@@ -568,52 +570,62 @@ impl Cluster {
         }
     }
 
+    /// 在锁内取得唯一的查询凭证。超时或丢弃等待者不撤销已提交的查询。
+    fn request_tracker_lookup(&self) {
+        let task = {
+            let _lifecycle = self.notifier_lifecycle.lock().unwrap();
+            if !self.lookup_task.is_empty() || self.notifier_tracker.get().is_some() {
+                return;
+            }
+            self.lookup_task.token()
+        };
+        let notifier = ExtensionGuard::new(Arc::clone(&self.notifier));
+        let result = self.notifier_tracker.clone();
+        tokio::task::spawn_blocking(move || {
+            let tracker = catch_extension_panic(|| notifier.task_tracker().cloned());
+            let failed = tracker.is_err();
+            let _ = result.set(tracker);
+            if failed {
+                tracing::error!(
+                    "WebSocket cluster notifier panicked while providing its task tracker"
+                );
+            }
+            drop(notifier);
+            drop(task);
+        });
+    }
+
     /// 业务作用：关闭集群输入，在同一绝对截止点内等待停机通知、周期任务及通知器后台任务。
     ///
     /// 参数说明：
     /// - `end`: 优雅关闭的绝对截止时间,所有 join 阶段共同受它约束。
     ///
-    /// 返回：在截止点前确认停机通知成功且两个 tracker 均排空时为 true。超时或通知器展开返回 false。
-    /// 超时后可以再次等待同一次关闭。运行时在通知执行前退出时，续等可重新提交尚未执行的通知。
-    /// 已经开始的同步通知不能中断或重发，独立 data publisher 仍由宿主管理。
+    /// 返回：在截止点前确认停机通知成功且所有受跟踪任务排空时为 true。超时或通知器展开返回 false。
+    /// 超时后可以再次等待同一次关闭。宿主在执行前取消通知或目录查询时，续等可重新提交该操作。
+    /// 已经开始的同步操作不能中断或重发，独立 data publisher 仍由宿主管理。
     pub async fn shutdown_join(&self, end: Instant) -> bool {
         self.stop_ingress();
         self.request_notifier_shutdown(Some(Handle::current()));
-        self.tasks.close();
-        // 计时器和任务可能在同一次轮询中就绪。超时后不能开启新的查询阶段或确认本次排空。
-        if tokio::time::timeout_at(end, self.tasks.wait())
-            .await
-            .is_err()
-            || Instant::now() >= end
-        {
+        if !drain_until(&self.shutdown_task, end).await {
             return false;
         }
         // 运行时可能在阻塞任务开始前退出。缺少通知结果时不能提前查询目录，允许后续等待重新提交。
         let Some(&notified) = self.notifier_shutdown_result.get() else {
             return false;
         };
-        // 通知器可在停机通知中登记最后一批任务；之后再查询目录，并让查询受同一预算约束。
-        let lookup = self.notifier_tracker.get_or_init(|| {
-            let notifier = ExtensionGuard::new(Arc::clone(&self.notifier));
-            let job = tokio::task::spawn_blocking(move || {
-                catch_extension_panic(|| notifier.task_tracker().cloned()).map_err(|()| {
-                    tracing::error!(
-                        "WebSocket cluster notifier panicked while providing its task tracker"
-                    );
-                })
-            });
-            async move { job.await.unwrap_or(Err(())) }.boxed().shared()
-        });
-        let Ok(Ok(tracker)) = tokio::time::timeout_at(end, lookup.clone()).await else {
-            return false;
-        };
-        // 共享查询的迟到结果可供新预算续等，本次等待仍受原截止点约束。
-        if Instant::now() >= end {
+        // 停机通知和周期任务仍须全部结束后才能查询传输任务目录。
+        if !drain_until(&self.presence_tasks, end).await {
             return false;
         }
+        self.request_tracker_lookup();
+        if !drain_until(&self.lookup_task, end).await {
+            return false;
+        }
+        let Some(Ok(tracker)) = self.notifier_tracker.get() else {
+            return false;
+        };
         if let Some(tracker) = tracker {
-            tracker.close();
-            if tokio::time::timeout_at(end, tracker.wait()).await.is_err() {
+            if !drain_until(tracker, end).await {
                 return false;
             }
         }
@@ -815,14 +827,14 @@ impl Cluster {
     /// 返回：停机后不再登记任务。运行中每次调用登记一个后台任务，首轮等待一个周期，调用方须避免重复启动。
     pub fn start_presence(self: &Arc<Self>, interval: Duration) {
         // tracker 关闭后仍允许 spawn，先持有移交凭证再复验封口，覆盖检查到任务登记之间的窗口。
-        let _admission = self.tasks.token();
+        let _admission = self.presence_tasks.token();
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
         let interval = bounded_period(interval);
         let me = Arc::clone(self);
         let cancel = self.cancel.clone();
-        self.tasks.spawn(async move {
+        self.presence_tasks.spawn(async move {
             let mut tick = tokio::time::interval(interval);
             tick.tick().await; // 跳过立即触发的首拍
             while !me.shutdown.load(Ordering::Relaxed) {
