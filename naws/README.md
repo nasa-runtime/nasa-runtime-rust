@@ -407,6 +407,8 @@ Kafka 通知器收到停机请求时会同步撤销集群发布许可，并在�
 
 若从没有 Tokio 上下文的普通线程调用 `Cluster::shutdown()` 或 `RunningServer::shutdown()`，请保留 `WsKafkaRuntime`，回到可运行的 Tokio 宿主后先执行 `runtime.shutdown().await`，再通过 `shutdown_join` 或 `shutdown_graceful` 确认排空。
 
+通知器停机和显式关闭可以并发调用。若通知器先登记关闭任务，`runtime.shutdown().await` 会等它退出，即使该任务还没有被 Tokio 调度。若显式关闭先完成，迟到的通知不会新增任务或把 `Stopped` 改回 `ShuttingDown`。迟到的启动结果和契约检查也不能恢复发布或覆盖停机状态。
+
 Kafka 通知器的任务目录还持有底层资源的关闭凭证。若原 Tokio 运行时退出导致异步关闭任务被取消，或底层关闭失败，集群在预算耗尽时返回 `false`。应在仍可运行的宿主上调用 `runtime.shutdown().await` 继续关闭。底层关闭成功后凭证才会归还，此时可用新预算再次等待集群排空。
 不能直接 drop runtime，也不能在 Tokio runtime 已停止后再等待 Kafka shutdown。启动失败分支同样必须显式
 `runtime.shutdown().await`，如上例所示。`shutdown_graceful` 的非 fallible `Duration` 参数最长按

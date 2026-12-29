@@ -1,6 +1,6 @@
 //! socket Kafka control/data plane 的统一装配与生命周期。
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -114,20 +114,30 @@ pub struct WsKafkaPlaneStats {
 
 /// runtime 内部生命周期。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 enum RuntimeState {
     /// 已完成本地装配。
-    Created = 0,
+    Created,
     /// 正在核验 topic、冻结 registry 和等待 assignment。
-    Starting = 1,
+    Starting,
     /// control/data group 均已就绪。
-    Running = 2,
+    Running,
     /// 正在停止 consumer 和 producer。
-    ShuttingDown = 3,
+    ShuttingDown,
     /// 底层 Kafka 已完成关闭；通过同步 Notifier 发起关闭时，外部仍须等待后台 tracker。
-    Stopped = 4,
+    Stopped,
     /// 启动或运行期契约检查失败。
-    Failed = 5,
+    Failed,
+}
+
+/// 生命周期切换和任务登记共用一把短锁。派发、取消、等待、归还凭证都在锁外执行。
+struct RuntimeLifecycle {
+    state: RuntimeState,
+    /// 已就绪的消费组是否包含控制面。
+    started_with_control: bool,
+    /// 同一 runtime 的所有通知器共享一次启动机会。
+    notifier_started: bool,
+    /// 原生资源凭证独立于关闭任务，任务未执行就被丢弃时仍保留。
+    kafka_resources: Option<TaskTrackerToken>,
 }
 
 /// 共享 runtime 状态。
@@ -156,18 +166,12 @@ struct RuntimeInner {
     on_control: OnceLock<OnMessage>,
     /// 已启动消费者句柄。
     consumers: OnceLock<ConsumerRuntime>,
-    /// runtime 是否已经包含 control consumer。
-    started_with_control: std::sync::atomic::AtomicBool,
-    /// 全 runtime 唯一 Notifier.start 门禁。
-    notifier_started: std::sync::atomic::AtomicBool,
     /// 串行化一次性启动。
     start_lock: tokio::sync::Mutex<()>,
-    /// 生命周期。
-    state: AtomicU8,
+    /// 决定能否提交生命周期变更和后台任务。
+    lifecycle: Mutex<RuntimeLifecycle>,
     /// 跟踪启动、契约监控、异步关闭任务和底层 Kafka 资源。
     tasks: TaskTracker,
-    /// 原生资源由 runtime 持有，关闭任务尚未执行就被丢弃时不能一并归还。
-    kafka_resources: Mutex<Option<TaskTrackerToken>>,
     /// 停止后台任务。
     cancel: CancellationToken,
     /// 最近 topic 契约漂移或观测失败，不代表已经进入 Failed。
@@ -237,7 +241,6 @@ impl WsKafkaRuntime {
             .map_err(NafkaError::Config)?,
         );
         let tasks = TaskTracker::new();
-        let kafka_resources = Mutex::new(Some(tasks.token()));
         Ok(Self {
             inner: Arc::new(RuntimeInner {
                 kafka,
@@ -252,12 +255,14 @@ impl WsKafkaRuntime {
                 source_fence: OnceLock::new(),
                 on_control: OnceLock::new(),
                 consumers: OnceLock::new(),
-                started_with_control: std::sync::atomic::AtomicBool::new(false),
-                notifier_started: std::sync::atomic::AtomicBool::new(false),
                 start_lock: tokio::sync::Mutex::new(()),
-                state: AtomicU8::new(RuntimeState::Created as u8),
+                lifecycle: Mutex::new(RuntimeLifecycle {
+                    state: RuntimeState::Created,
+                    started_with_control: false,
+                    notifier_started: false,
+                    kafka_resources: Some(tasks.token()),
+                }),
                 tasks,
-                kafka_resources,
                 cancel: CancellationToken::new(),
                 last_contract_error: Mutex::new(None),
                 ingress_ready,
@@ -292,7 +297,7 @@ impl WsKafkaRuntime {
     /// 返回：采样到 Running 时返回发布器副本，其余状态返回生命周期错误。
     /// 已取得的 raw publisher 不持续检查 ingress_ready，后续准入由底层 producer 生命周期与容量决定。
     pub fn publisher(&self) -> nafka::Result<WsKafkaPublisher> {
-        if self.state() != RuntimeState::Running {
+        if !self.inner.ingress_ready.load(Ordering::Acquire) {
             return Err(NafkaError::Lifecycle(
                 "data publisher 只能在 runtime ready 后取得".into(),
             ));
@@ -323,7 +328,7 @@ impl WsKafkaRuntime {
             .consumers
             .get()
             .ok_or_else(|| NafkaError::Lifecycle("Kafka consumer runtime 尚未启动".into()))?;
-        let include_control = self.inner.started_with_control.load(Ordering::Acquire);
+        let include_control = self.lifecycle().started_with_control;
         let group = consumers
             .groups()
             .iter()
@@ -360,7 +365,7 @@ impl WsKafkaRuntime {
         source_fence: Option<Arc<dyn SourceFence>>,
     ) -> nafka::Result<()> {
         // 运行期替换目标集会破坏已冻结消费者的路由范围，只允许在创建阶段装配。
-        if self.state() != RuntimeState::Created {
+        if self.lifecycle().state != RuntimeState::Created {
             return Err(NafkaError::Lifecycle(
                 "data plane 只能在 runtime 启动前绑定".into(),
             ));
@@ -403,19 +408,9 @@ impl WsKafkaRuntime {
     /// 返回：在同一截止点前确认底层关闭与受管任务退出后返回成功。通知器已关闭底层时仍要等后台任务。
     /// 失败或超时可再次等待，不撤销已经写入 broker 的消息。
     pub async fn shutdown(&self) -> nafka::Result<()> {
-        let stopped = self.state() == RuntimeState::Stopped;
-        if stopped && self.inner.tasks.is_empty() {
-            return Ok(());
-        }
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(self.inner.kafka.config().behavior.shutdown_timeout_ms);
-        if !stopped {
-            // 先撤销运行状态与集群发布许可，再请求底层排空，避免关闭期间继续接纳新广播。
-            self.inner
-                .state
-                .store(RuntimeState::ShuttingDown as u8, Ordering::Release);
-            self.inner.ingress_ready.store(false, Ordering::Release);
-            self.inner.cancel.cancel();
+        if self.begin_shutdown(None) {
             self.inner.tasks.close();
             // 资源凭证也在任务目录中，先完成底层关闭。失败时直接保留原错误，不能等待自己的凭证。
             match tokio::time::timeout_at(deadline, self.close_kafka()).await {
@@ -428,6 +423,8 @@ impl WsKafkaRuntime {
                     })
                 }
             }
+        } else if self.inner.tasks.is_empty() {
+            return Ok(());
         }
         if !drain_until(&self.inner.tasks, deadline).await {
             return Err(NafkaError::ShutdownTimeout {
@@ -435,9 +432,7 @@ impl WsKafkaRuntime {
                 producer_lanes: Vec::new(),
             });
         }
-        self.inner
-            .state
-            .store(RuntimeState::Stopped as u8, Ordering::Release);
+        self.lifecycle().state = RuntimeState::Stopped;
         Ok(())
     }
 
@@ -447,8 +442,9 @@ impl WsKafkaRuntime {
     ///
     /// 返回：生命周期名称与最近契约观测错误的独立采样；不是跨字段原子快照，也不证明 broker 当前可用。
     pub fn health(&self) -> WsKafkaRuntimeHealth {
+        let state = self.lifecycle().state;
         WsKafkaRuntimeHealth {
-            state: state_name(self.state()),
+            state: state_name(state),
             last_contract_error: self
                 .inner
                 .last_contract_error
@@ -477,55 +473,52 @@ impl WsKafkaRuntime {
     /// 参数说明：
     /// - `include_control`：true 同时安装 control/data consumer，false 仅安装 data consumer。
     ///
-    /// 返回：启动成功后发布 Running 和 ingress_ready；失败先关闭 ingress，再尝试关闭 Kafka，标记 Failed 并保留原错误。
-    /// 启动调用之间串行，已 Running 时仅接受兼容请求；本锁不串行化 shutdown，宿主须协调生命周期调用。
+    /// 返回：启动成功后发布 Running 和 ingress_ready。失败时保留启动错误并尝试关闭 Kafka，停机已开始时保留停机状态。
+    /// 启动调用之间串行。停机无需等待启动锁，迟到的启动结果不能恢复发布许可。
     async fn start(&self, include_control: bool) -> nafka::Result<()> {
         let _guard = self.inner.start_lock.lock().await;
-        match self.state() {
-            RuntimeState::Running => {
-                // registry 已冻结，不能在 data-only 启动后追加控制组并假定此前已满足完整就绪条件。
-                if include_control && !self.inner.started_with_control.load(Ordering::Acquire) {
-                    return Err(NafkaError::Lifecycle(
-                        "data-only runtime 不能在启动后追加 control consumer".into(),
-                    ));
+        {
+            let mut lifecycle = self.lifecycle();
+            match lifecycle.state {
+                RuntimeState::Running => {
+                    if include_control && !lifecycle.started_with_control {
+                        return Err(NafkaError::Lifecycle(
+                            "data-only runtime 不能在启动后追加 control consumer".into(),
+                        ));
+                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            RuntimeState::Created => {}
-            state => {
-                return Err(NafkaError::Lifecycle(format!(
-                    "runtime 无法从 {} 启动",
-                    state_name(state)
-                )));
-            }
-        }
-        self.inner
-            .state
-            .store(RuntimeState::Starting as u8, Ordering::Release);
-        let result = self.start_inner(include_control).await;
-        match result {
-            Ok(()) => {
-                // 精确 topic assignment 已满足后才发布运行状态与集群发布许可。
-                self.inner
-                    .started_with_control
-                    .store(include_control, Ordering::Release);
-                self.inner
-                    .state
-                    .store(RuntimeState::Running as u8, Ordering::Release);
-                self.inner.ingress_ready.store(true, Ordering::Release);
-                self.spawn_contract_monitor();
-                Ok(())
-            }
-            Err(error) => {
-                // 保留原启动错误；先关闭发布门禁再收尾部分启动的资源，不能把收尾尝试当作就绪。
-                self.inner.ingress_ready.store(false, Ordering::Release);
-                let _ = self.close_kafka().await;
-                self.inner
-                    .state
-                    .store(RuntimeState::Failed as u8, Ordering::Release);
-                Err(error)
+                RuntimeState::Created => lifecycle.state = RuntimeState::Starting,
+                state => {
+                    return Err(NafkaError::Lifecycle(format!(
+                        "runtime 无法从 {} 启动",
+                        state_name(state)
+                    )));
+                }
             }
         }
+        if let Err(error) = self.start_inner(include_control).await {
+            // 启动尚未开放发布。保留启动错误，不能用迟到的清理结果覆盖停机状态。
+            let _ = self.close_kafka().await;
+            let mut lifecycle = self.lifecycle();
+            if lifecycle.state == RuntimeState::Starting {
+                lifecycle.state = RuntimeState::Failed;
+            }
+            return Err(error);
+        }
+        {
+            let mut lifecycle = self.lifecycle();
+            if lifecycle.state != RuntimeState::Starting {
+                return Err(NafkaError::Lifecycle(
+                    "runtime 在启动期间已收到停机请求".into(),
+                ));
+            }
+            lifecycle.started_with_control = include_control;
+            lifecycle.state = RuntimeState::Running;
+            self.inner.ingress_ready.store(true, Ordering::Release);
+        }
+        self.spawn_contract_monitor();
+        Ok(())
     }
 
     /// 业务作用：依次落实 topic 契约、安装消费者并确认每组获得指定 topic 的 assignment。
@@ -638,7 +631,7 @@ impl WsKafkaRuntime {
             return;
         }
         let runtime = self.clone();
-        self.inner.tasks.spawn(async move {
+        let monitor = async move {
             let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
             let mut consecutive_observation_failures = 0_u32;
             interval.tick().await;
@@ -675,8 +668,14 @@ impl WsKafkaRuntime {
                                     continue;
                                 }
                                 // 已确认漂移或证据连续缺失，先撤销运行与发布许可，再停止底层消费和生产。
-                                runtime.inner.state.store(RuntimeState::Failed as u8, Ordering::Release);
-                                runtime.inner.ingress_ready.store(false, Ordering::Release);
+                                {
+                                    let mut lifecycle = runtime.lifecycle();
+                                    if lifecycle.state != RuntimeState::Running {
+                                        break;
+                                    }
+                                    lifecycle.state = RuntimeState::Failed;
+                                    runtime.inner.ingress_ready.store(false, Ordering::Release);
+                                }
                                 tracing::error!(error = %error, "socket Kafka topic 契约漂移或连续无法观测，正在停止 ingress");
                                 let _ = runtime.close_kafka().await;
                                 break;
@@ -685,20 +684,60 @@ impl WsKafkaRuntime {
                     }
                 }
             }
-        });
+        };
+        let task = {
+            let lifecycle = self.lifecycle();
+            if lifecycle.state != RuntimeState::Running {
+                return;
+            }
+            self.inner.tasks.track_future(monitor)
+        };
+        tokio::spawn(task);
     }
 
     /// KafkaProxy 只有在底层资源全部关闭后才返回成功。取消或失败时保留凭证，供宿主续关。
     async fn close_kafka(&self) -> nafka::Result<()> {
         self.inner.kafka.shutdown().await?;
-        let resources = self
-            .inner
-            .kafka_resources
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let resources = self.lifecycle().kafka_resources.take();
         drop(resources);
         Ok(())
+    }
+
+    fn lifecycle(&self) -> std::sync::MutexGuard<'_, RuntimeLifecycle> {
+        self.inner
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 首次停机同步撤销发布许可。有宿主时在同一临界区登记唯一的异步关闭任务，
+    /// 避免显式关闭看到空目录后又有任务加入。返回 true 表示显式调用者仍须执行或续等底层关闭。
+    fn begin_shutdown(&self, host: Option<tokio::runtime::Handle>) -> bool {
+        let scheduled = {
+            let mut lifecycle = self.lifecycle();
+            match lifecycle.state {
+                RuntimeState::Stopped => return false,
+                RuntimeState::ShuttingDown => None,
+                _ => {
+                    lifecycle.state = RuntimeState::ShuttingDown;
+                    self.inner.ingress_ready.store(false, Ordering::Release);
+                    host.map(|host| {
+                        let runtime = self.clone();
+                        let task = self.inner.tasks.track_future(async move {
+                            if runtime.close_kafka().await.is_ok() {
+                                runtime.lifecycle().state = RuntimeState::Stopped;
+                            }
+                        });
+                        (host, task)
+                    })
+                }
+            }
+        };
+        self.inner.cancel.cancel();
+        if let Some((host, task)) = scheduled {
+            host.spawn(task);
+        }
+        true
     }
 
     /// 业务作用：由同步 Notifier.shutdown 撤销准入，在当前 Tokio 宿主上发起异步关闭。
@@ -708,52 +747,10 @@ impl WsKafkaRuntime {
     /// 返回：同步停止消费准入，已关闭或关闭中不重复派发任务。无 Tokio 上下文时由宿主显式续关。
     /// 异步关闭任务不等待自身 tracker，完整任务退出证据须由外部持有者等待。
     fn spawn_shutdown(&self) {
-        // 关闭任务可能在首次轮询前被宿主丢弃。每次通知都同步封闭消费登记，
-        // ShuttingDown 只用于避免重复派发，资源凭证仍由 close_kafka 在关闭成功后归还。
+        // 宿主可能在首次轮询前丢弃关闭任务，消费封口不能依赖任务获得执行。
         self.inner.kafka.request_consumer_stop();
-        if matches!(
-            self.state(),
-            RuntimeState::ShuttingDown | RuntimeState::Stopped
-        ) {
-            return;
-        }
-        // 同步撤销发布许可后再提交异步关闭，不能让任务调度延迟继续开放集群入口。
-        self.inner
-            .state
-            .store(RuntimeState::ShuttingDown as u8, Ordering::Release);
-        self.inner.ingress_ready.store(false, Ordering::Release);
-        self.inner.cancel.cancel();
-        let Ok(host) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let runtime = self.clone();
-        self.inner.tasks.spawn_on(
-            async move {
-                if runtime.close_kafka().await.is_ok() {
-                    runtime
-                        .inner
-                        .state
-                        .store(RuntimeState::Stopped as u8, Ordering::Release);
-                }
-            },
-            &host,
-        );
-    }
-
-    /// 业务作用：读取内部生命周期。
-    ///
-    /// 参数说明：无。
-    ///
-    /// 返回：原子采样的状态枚举，未知存储值按 Failed 处理；不会等待状态变化或验证任务健康。
-    fn state(&self) -> RuntimeState {
-        match self.inner.state.load(Ordering::Acquire) {
-            0 => RuntimeState::Created,
-            1 => RuntimeState::Starting,
-            2 => RuntimeState::Running,
-            3 => RuntimeState::ShuttingDown,
-            4 => RuntimeState::Stopped,
-            _ => RuntimeState::Failed,
-        }
+        // 同步撤销发布许可后再提交异步关闭，普通线程由宿主显式续关。
+        self.begin_shutdown(tokio::runtime::Handle::try_current().ok());
     }
 }
 
@@ -796,7 +793,7 @@ impl KafkaNotifier {
     /// 返回：broker 确认后返回 Delivery，生命周期、准入、交付或等待超时失败时返回错误。
     /// 超时或取消等待不能证明消息未被 broker 接受；成功也不表示 Cluster 已处理该控制消息。
     pub async fn publish_confirmed(&self, payload: &[u8]) -> nafka::Result<Delivery> {
-        if self.runtime.state() != RuntimeState::Running {
+        if !self.runtime.inner.ingress_ready.load(Ordering::Acquire) {
             return Err(NafkaError::Lifecycle(
                 "control runtime 尚未 ready 或已关闭".into(),
             ));
@@ -818,26 +815,36 @@ impl Notifier for KafkaNotifier {
     /// 参数说明：
     /// - `on_message`：control 记录校验后接收完整字节的同步回调。
     ///
-    /// 返回：首次调用立即登记受管启动任务，并以 future 交付就绪或失败；重复调用返回 AlreadyStarted。
+    /// 返回：首次接纳时登记启动任务并以 future 报告结果。停机后不再登记，已接纳过的调用返回 AlreadyStarted。
     /// 丢弃返回的 future 不取消后台启动，失败后也不重置一次性启动标志。
     fn start(&self, on_message: OnMessage) -> ReadyFuture {
-        if self
-            .runtime
-            .inner
-            .notifier_started
-            .swap(true, Ordering::AcqRel)
-        {
-            return Box::pin(async { Err(StartError::AlreadyStarted) });
-        }
         let runtime = self.runtime.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        self.runtime.inner.tasks.spawn(async move {
-            let result = runtime
-                .start_control(on_message)
-                .await
-                .map_err(|error| StartError::NotReady(error.to_string()));
-            let _ = sender.send(result);
-        });
+        let task = {
+            let mut lifecycle = self.runtime.lifecycle();
+            if lifecycle.notifier_started {
+                return Box::pin(async { Err(StartError::AlreadyStarted) });
+            }
+            if matches!(
+                lifecycle.state,
+                RuntimeState::ShuttingDown | RuntimeState::Stopped | RuntimeState::Failed
+            ) {
+                return Box::pin(async {
+                    Err(StartError::NotReady(
+                        "Kafka runtime 已停止或启动失败".into(),
+                    ))
+                });
+            }
+            lifecycle.notifier_started = true;
+            self.runtime.inner.tasks.track_future(async move {
+                let result = runtime
+                    .start_control(on_message)
+                    .await
+                    .map_err(|error| StartError::NotReady(error.to_string()));
+                let _ = sender.send(result);
+            })
+        };
+        tokio::spawn(task);
         Box::pin(async move {
             receiver.await.unwrap_or_else(|_| {
                 Err(StartError::NotReady(
@@ -854,7 +861,7 @@ impl Notifier for KafkaNotifier {
     ///
     /// 返回：本地提交成功为 Queued、producer 队列容量拒绝为 Full，非 Running 及其余提交错误映射为 Closed；不等待 broker 确认。
     fn publish(&self, payload: Bytes) -> PublishOutcome {
-        if self.runtime.state() != RuntimeState::Running {
+        if !self.runtime.inner.ingress_ready.load(Ordering::Acquire) {
             return PublishOutcome::Closed;
         }
         let result = self
