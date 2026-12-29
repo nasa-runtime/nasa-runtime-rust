@@ -403,7 +403,9 @@ async fn start_cluster(
 
 正常停机应检查两个阶段的结果。先调用 `running.shutdown_graceful(deadline).await` 撤销集群输入与本地接流，再在同一截止时间内等待停机通知和受跟踪任务。随后调用 `runtime.shutdown().await` 幂等收尾 consumer 和 producer lane。
 
-若从没有 Tokio 上下文的普通线程调用 `Cluster::shutdown()` 或 `RunningServer::shutdown()`，Kafka 通知器会同步撤销准入并请求停止消费。此时底层资源仍可能在使用中。请保留 `WsKafkaRuntime`，回到可运行的 Tokio 宿主后先执行 `runtime.shutdown().await`，再通过 `shutdown_join` 或 `shutdown_graceful` 确认排空。
+Kafka 通知器收到停机请求时会同步撤销集群发布许可，并在派发异步关闭任务前停止接纳新消费者。即使任务尚未执行或被宿主丢弃，同一 `KafkaProxy` 也会拒绝启动普通订阅、`assign` 和 `assign_batch`。此时 `stop_requested` 已为真，底层资源仍可能在使用中。
+
+若从没有 Tokio 上下文的普通线程调用 `Cluster::shutdown()` 或 `RunningServer::shutdown()`，请保留 `WsKafkaRuntime`，回到可运行的 Tokio 宿主后先执行 `runtime.shutdown().await`，再通过 `shutdown_join` 或 `shutdown_graceful` 确认排空。
 
 Kafka 通知器的任务目录还持有底层资源的关闭凭证。若原 Tokio 运行时退出导致异步关闭任务被取消，或底层关闭失败，集群在预算耗尽时返回 `false`。应在仍可运行的宿主上调用 `runtime.shutdown().await` 继续关闭。底层关闭成功后凭证才会归还，此时可用新预算再次等待集群排空。
 不能直接 drop runtime，也不能在 Tokio runtime 已停止后再等待 Kafka shutdown。启动失败分支同样必须显式

@@ -705,9 +705,12 @@ impl WsKafkaRuntime {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：已关闭或关闭中直接结束。无 Tokio 上下文时只发出同步停止请求，由宿主显式续关。
+    /// 返回：同步停止消费准入，已关闭或关闭中不重复派发任务。无 Tokio 上下文时由宿主显式续关。
     /// 异步关闭任务不等待自身 tracker，完整任务退出证据须由外部持有者等待。
     fn spawn_shutdown(&self) {
+        // 关闭任务可能在首次轮询前被宿主丢弃。每次通知都同步封闭消费登记，
+        // ShuttingDown 只用于避免重复派发，资源凭证仍由 close_kafka 在关闭成功后归还。
+        self.inner.kafka.request_consumer_stop();
         if matches!(
             self.state(),
             RuntimeState::ShuttingDown | RuntimeState::Stopped
@@ -721,8 +724,6 @@ impl WsKafkaRuntime {
         self.inner.ingress_ready.store(false, Ordering::Release);
         self.inner.cancel.cancel();
         let Ok(host) = tokio::runtime::Handle::try_current() else {
-            // 同步停机或最后一个服务句柄的析构可发生在普通线程。保留资源凭证直到显式关闭成功。
-            self.inner.kafka.request_consumer_stop();
             return;
         };
         let runtime = self.clone();
@@ -877,8 +878,8 @@ impl Notifier for KafkaNotifier {
     ///
     /// 参数说明：无。
     ///
-    /// 返回：请求关闭并同步撤销新发布准入，不等待 consumer、producer 或后台任务退出。
-    /// 在普通线程调用时只同步请求停止消费，宿主须在 Tokio 中调用 `WsKafkaRuntime::shutdown` 完成关闭。
+    /// 返回：同步撤销新发布和消费准入，不等待 consumer、producer 或后台任务退出。
+    /// 无 Tokio 上下文或异步任务被取消时，宿主须在 Tokio 中调用 `WsKafkaRuntime::shutdown` 完成关闭。
     fn shutdown(&self) {
         self.runtime.spawn_shutdown();
     }
