@@ -35,7 +35,7 @@ use naoutbox_core::{
     OutboxPublisher, OutboxRetentionPolicy, OutboxWriteContext, TENANT_QUOTA_EXCEEDED_REASON,
 };
 pub use naoutbox_core::{OutboxStoreError, RetentionRoundReport};
-use sqlx::{pool::PoolConnection, MySql, MySqlConnection, Row as _};
+use sqlx::{pool::PoolConnection, Connection as _, MySql, MySqlConnection, Row as _};
 use tokio::sync::watch;
 
 /// 进程内提交代际只承担低延迟唤醒；数据库轮询仍是跨进程和崩溃恢复的最终事实来源。
@@ -289,18 +289,7 @@ pub async fn verify_outbox_tenant_quota_schema_for(
     // 配额校验复用当前会话执行通用合同，合法的单连接池不会因验表内部再次取连接而
     // 自我等待；独立调用本入口时仍完整覆盖 tenant 列存在性与宽度。
     verify_outbox_event_schema_on(conn.as_mut()).await?;
-    let has_ledger: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() \
-         AND TABLE_NAME = 'outbox_tenant_quota'",
-    )
-    .fetch_one(conn.as_mut())
-    .await
-    .map_err(map_err)?;
-    if has_ledger == 0 {
-        return Err(OutboxStoreError::new(
-            "outbox tenant quotas require the outbox_tenant_quota table (run outbox_tenant_quota migration)",
-        ));
-    }
+    verify_outbox_quota_engine_on(conn.as_mut()).await?;
     let ledger_width: Option<i64> = sqlx::query_scalar(
         "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_tenant_quota' \
@@ -319,8 +308,10 @@ pub async fn verify_outbox_tenant_quota_schema_for(
     if let Some(quotas) = TENANT_QUOTAS.get() {
         for tenant in quotas.keys() {
             let initialized: Option<i8> = sqlx::query_scalar(
-                "SELECT initialized FROM outbox_tenant_quota WHERE tenant_id = ?",
+                "SELECT initialized FROM outbox_tenant_quota WHERE tenant_id = ? \
+                 AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY)",
             )
+            .bind(tenant)
             .bind(tenant)
             .fetch_optional(conn.as_mut())
             .await
@@ -331,6 +322,31 @@ pub async fn verify_outbox_tenant_quota_schema_for(
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// 业务作用：在同库会话核对配额账本能与业务事件事务一起回滚。
+///
+/// 参数说明：
+/// - `connection`：已选择事件与账本所在数据库的 MySQL 会话。
+///
+/// 返回：存在对应 InnoDB 基表时成功，缺表、视图、引擎不符或读取失败时返回脱敏错误。
+async fn verify_outbox_quota_engine_on(
+    connection: &mut MySqlConnection,
+) -> Result<(), OutboxStoreError> {
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() \
+         AND TABLE_NAME = 'outbox_tenant_quota' AND TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB'",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)?;
+    // 账本若不可回滚，业务失败也会消耗名额，因此在第一笔账本写入前拒绝。
+    if tables != 1 {
+        return Err(OutboxStoreError::new(
+            "outbox_tenant_quota must be an InnoDB base table in the selected database (run outbox_tenant_quota migration)",
+        ));
     }
     Ok(())
 }
@@ -351,7 +367,7 @@ const CREATE_QUOTA_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox_tenant_q
      initialized TINYINT NOT NULL DEFAULT 0, \
      updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6), \
      PRIMARY KEY (tenant_id) \
-     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
+     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin";
 
 /// 死信处置事实表建表语句:每条被保留清理删除的死信都持久化批准标识与收据身份。
 const CREATE_DEAD_DISPOSAL_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox_dead_disposal ( \
@@ -374,7 +390,7 @@ const CREATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox_event ( \
      tenant VARCHAR(256) NOT NULL DEFAULT 'system', \
      channel VARCHAR(64) NOT NULL DEFAULT 'global', \
      dispatched TINYINT NOT NULL DEFAULT 0, \
-     attempts INT NOT NULL DEFAULT 0, \
+     attempts BIGINT NOT NULL DEFAULT 0, \
      dead TINYINT NOT NULL DEFAULT 0, \
      dead_at TIMESTAMP(6) NULL, \
      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
@@ -607,7 +623,7 @@ impl MySqlOutbox {
         // 既有表升级兜底(CREATE IF NOT EXISTS 不改旧表):best-effort 补 DLT 两列,已存在则忽略错误。
         // 部署环境仍应由迁移拥有 schema;这里只服务演示环境自举的平滑升级。
         for statement in [
-            "ALTER TABLE outbox_event ADD COLUMN attempts INT NOT NULL DEFAULT 0",
+            "ALTER TABLE outbox_event ADD COLUMN attempts BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE outbox_event ADD COLUMN dead TINYINT NOT NULL DEFAULT 0",
             "ALTER TABLE outbox_event ADD COLUMN event_id CHAR(36) NULL",
         ] {
@@ -757,36 +773,34 @@ impl MySqlOutbox {
             .await
             .map_err(map_err)?;
         if let Some(cap) = outbox_tenant_quota_of(context.tenant()) {
-            // 预留先于写行:两步都持有该租户账本行锁,并发 append 在行锁上串行化,
-            // 上限不可能被无锁计数穿透;拒绝时事件行从未写入,无需补偿。
-            sqlx::query(
-                "INSERT IGNORE INTO outbox_tenant_quota (tenant_id, in_flight) VALUES (?, 0)",
-            )
-            .bind(context.tenant())
-            .execute(conn.as_mut())
-            .await
-            .map_err(map_err)?;
+            // 独立调用方可能未执行受管 Ready。两张表可回滚才允许预留和追加。
+            verify_outbox_event_engine_on(conn.as_mut()).await?;
+            verify_outbox_quota_engine_on(conn.as_mut()).await?;
             // 设限租户的预留要求账本已初始化(存量待投递行经受锁对账入账),否则旧行
             // 的投递/死信释放会扣掉新行名额、上限被穿透;未初始化按部署错误上报,
             // 不与"配额耗尽"共用稳定拒绝。
             let reserved = sqlx::query(
                 "UPDATE outbox_tenant_quota SET in_flight = in_flight + 1 \
-                 WHERE tenant_id = ? AND in_flight < ? AND initialized = 1",
+                 WHERE tenant_id = ? AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY) \
+                 AND in_flight < ? AND initialized = 1",
             )
+            .bind(context.tenant())
             .bind(context.tenant())
             .bind(cap)
             .execute(conn.as_mut())
             .await
             .map_err(map_err)?;
             if reserved.rows_affected() == 0 {
-                let initialized: i8 = sqlx::query_scalar(
-                    "SELECT initialized FROM outbox_tenant_quota WHERE tenant_id = ?",
+                let initialized: Option<i8> = sqlx::query_scalar(
+                    "SELECT initialized FROM outbox_tenant_quota WHERE tenant_id = ? \
+                     AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY)",
                 )
                 .bind(context.tenant())
-                .fetch_one(conn.as_mut())
+                .bind(context.tenant())
+                .fetch_optional(conn.as_mut())
                 .await
                 .map_err(map_err)?;
-                if initialized == 0 {
+                if initialized != Some(1) {
                     return Err(OutboxStoreError::new(
                         "outbox tenant quota ledger is not initialized; run reconcile_outbox_tenant_quota after every writer runs the accounting binary",
                     ));
@@ -810,11 +824,15 @@ impl MySqlOutbox {
     /// 返回：账本记录的在飞事件数;无记录返回 0。
     pub async fn outbox_tenant_quota_usage(&self, tenant: &str) -> Result<u64, OutboxStoreError> {
         let mut conn = natx::conn_for(&self.datasource).await.map_err(map_err)?;
-        let row = sqlx::query("SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = ?")
-            .bind(tenant)
-            .fetch_optional(conn.as_mut())
-            .await
-            .map_err(map_err)?;
+        let row = sqlx::query(
+            "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = ? \
+             AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY)",
+        )
+        .bind(tenant)
+        .bind(tenant)
+        .fetch_optional(conn.as_mut())
+        .await
+        .map_err(map_err)?;
         match row {
             Some(row) => Ok(row.try_get::<u64, _>("in_flight").map_err(map_err)?),
             None => Ok(0),
@@ -841,6 +859,9 @@ impl MySqlOutbox {
         let mut conn = natx::mandatory_conn_for(&self.datasource)
             .await
             .map_err(map_err)?;
+        // 只有同库的事务表才能让对账失败时同时撤销账本行和初始化标志。
+        verify_outbox_event_engine_on(conn.as_mut()).await?;
+        verify_outbox_quota_engine_on(conn.as_mut()).await?;
         sqlx::query("INSERT IGNORE INTO outbox_tenant_quota (tenant_id, in_flight) VALUES (?, 0)")
             .bind(tenant)
             .execute(conn.as_mut())
@@ -848,17 +869,27 @@ impl MySqlOutbox {
             .map_err(map_err)?;
         // 行锁先行:此后该租户的受信 append(预留)与投递/死信裁决(释放)都在本事务
         // 提交前被阻塞,计数窗口内不可能再有账本参与方提交新事实。
-        let _locked: u64 = sqlx::query_scalar(
-            "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = ? FOR UPDATE",
+        let locked: Option<u64> = sqlx::query_scalar(
+            "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = ? \
+             AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY) FOR UPDATE",
         )
         .bind(tenant)
-        .fetch_one(conn.as_mut())
+        .bind(tenant)
+        .fetch_optional(conn.as_mut())
         .await
         .map_err(map_err)?;
+        // 旧账本主键可能把尾空格不同的名称判为重复。锁不到精确行时不能初始化另一租户的名额。
+        if locked.is_none() {
+            return Err(OutboxStoreError::new(
+                "outbox tenant quota ledger cannot represent the exact tenant identity",
+            ));
+        }
         let actual: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM outbox_event \
-             WHERE tenant = ? AND dispatched = 0 AND dead = 0",
+             WHERE tenant = ? AND CAST(tenant AS BINARY) = CAST(? AS BINARY) \
+             AND dispatched = 0 AND dead = 0",
         )
+        .bind(tenant)
         .bind(tenant)
         .fetch_one(conn.as_mut())
         .await
@@ -866,9 +897,11 @@ impl MySqlOutbox {
         let actual = actual.max(0) as u64;
         // 对账是初始化标记的唯一置位入口:设限租户的预留与 Ready 校验都以它为放行条件。
         sqlx::query(
-            "UPDATE outbox_tenant_quota SET in_flight = ?, initialized = 1 WHERE tenant_id = ?",
+            "UPDATE outbox_tenant_quota SET in_flight = ?, initialized = 1 WHERE tenant_id = ? \
+             AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY)",
         )
         .bind(actual)
+        .bind(tenant)
         .bind(tenant)
         .execute(conn.as_mut())
         .await
@@ -1069,7 +1102,8 @@ impl MySqlOutbox {
     /// - `id`：首个失败事件的数据库主键。
     /// - `max_attempts`：死信阈值。
     ///
-    /// 返回：行仍处于可投递状态时完成原子更新；数据库失败返回脱敏错误。
+    /// 返回：待投递行累计失败次数，到达阈值时记入死信。设限租户的死信和配额一起提交，
+    /// 状态核对或数据库操作失败时返回脱敏错误。
     async fn record_failed_attempt(
         connection: &mut MySqlConnection,
         id: i64,
@@ -1095,34 +1129,32 @@ impl MySqlOutbox {
             .map_err(map_err)?;
             return Ok(());
         }
-        // 启用配额:死信裁决与名额释放必须同事务——行离开可投递集合与账本回落要么
-        // 一起提交、要么一起消失。claim 连接不在 ambient 事务里,这里用显式事务;
-        // 中途失败时 claim 的 close-on-drop 关闭会话,MySQL 隐式回滚。
-        sqlx::raw_sql("BEGIN")
-            .execute(&mut *connection)
-            .await
-            .map_err(map_err)?;
+        // 死信裁决和名额释放必须一起提交，继续使用持有 claim 的会话，避免从小连接池再次取连接。
+        let mut tx = connection.begin().await.map_err(map_err)?;
+        verify_outbox_event_engine_on(&mut tx).await?;
         // FOR UPDATE 锁行读取旧 attempts:是否翻转死信由旧值决定,不依赖多表 UPDATE
         // 的赋值顺序语义;claim 已按 lane 串行化,这里的行锁是对非本 lane 写者的防御。
         let row = sqlx::query(
-            "SELECT attempts, tenant FROM outbox_event \
+            "SELECT CAST(attempts AS SIGNED) AS attempts, tenant FROM outbox_event \
              WHERE id = ? AND dispatched = 0 AND dead = 0 FOR UPDATE",
         )
         .bind(id)
-        .fetch_optional(&mut *connection)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_err)?;
         let Some(row) = row else {
             // 行已离开可投递集合(并发投递或早前死信):无事可记,提交空事务。
-            sqlx::raw_sql("COMMIT")
-                .execute(&mut *connection)
-                .await
-                .map_err(map_err)?;
+            tx.commit().await.map_err(map_err)?;
             return Ok(());
         };
-        let attempts: i32 = row.try_get("attempts").map_err(map_err)?;
+        let attempts: i64 = row.try_get("attempts").map_err(map_err)?;
         let tenant: String = row.try_get("tenant").map_err(map_err)?;
-        let becomes_dead = attempts.saturating_add(1) >= max_attempts as i32;
+        let becomes_dead = attempts.saturating_add(1) >= i64::from(max_attempts);
+        let releases_quota = becomes_dead && outbox_tenant_quota_of(&tenant).is_some();
+        // 直接调度的调用方也可能跳过 Ready。账本无法回滚时须在事件变更之前拒绝。
+        if releases_quota {
+            verify_outbox_quota_engine_on(&mut tx).await?;
+        }
         // 行锁已在本事务内持有,dispatched/dead 不可能被并发改写;仍保留守卫条件,
         // 使语句单独看也不会越过已离开可投递集合的行。
         // 翻转死信时同步记录 dead_at:死信保留期以它为唯一时间依据。
@@ -1134,25 +1166,31 @@ impl MySqlOutbox {
         .bind(becomes_dead)
         .bind(becomes_dead)
         .bind(id)
-        .execute(&mut *connection)
+        .execute(&mut *tx)
         .await
         .map_err(map_err)?;
-        if becomes_dead {
-            // 死信行离开可投递集合:同事务释放在飞名额;无账本行的租户自然无操作,
-            // `in_flight > 0` 防御旧路径混写造成的欠账回绕。
-            sqlx::query(
-                "UPDATE outbox_tenant_quota SET in_flight = in_flight - 1 \
-                 WHERE tenant_id = ? AND in_flight > 0",
+        if releases_quota {
+            // 只有实际离开待投递集合才能退还额度，触发器改写死信标志或时间时回滚整个事务。
+            let marked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM outbox_event WHERE id = ? AND dispatched = 0 AND dead = 1 \
+                 AND dispatched_at IS NULL AND dead_at IS NOT NULL AND attempts >= ? \
+                 AND CAST(tenant AS BINARY) = CAST(? AS BINARY)",
             )
+            .bind(id)
+            .bind(max_attempts)
             .bind(&tenant)
-            .execute(&mut *connection)
+            .fetch_one(&mut *tx)
             .await
             .map_err(map_err)?;
+            if marked != 1 {
+                tx.rollback().await.map_err(map_err)?;
+                return Err(OutboxStoreError::new(
+                    "outbox dead-letter state was not persisted",
+                ));
+            }
+            Self::release_tenant_quota(&mut tx, &tenant).await?;
         }
-        sqlx::raw_sql("COMMIT")
-            .execute(&mut *connection)
-            .await
-            .map_err(map_err)?;
+        tx.commit().await.map_err(map_err)?;
         Ok(())
     }
 
@@ -1239,40 +1277,100 @@ impl MySqlOutbox {
 
     /// 业务作用：只标记本轮已经得到下游确认的精确行，防止并发或死信空洞被范围更新越过。
     ///
-    /// 标记与在飞配额释放在**同一条多表 UPDATE**内完成:行离开可投递集合的瞬间账本
-    /// 同步回落,崩溃窗口里不会出现"已投递但仍占额"的幽灵占用。无账本行的租户
-    /// (未纳入配额)由 LEFT JOIN 自然跳过;`WHERE dispatched = 0` 保证重复调用不会
-    /// 二次释放。
+    /// 在同一事务内回读成功前缀的实际状态并释放对应租户配额。回写失败时保留事件供后续轮次重试。
     ///
     /// 参数说明：
     /// - `connection`：持有 dispatcher claim 的 MySQL 会话。
     /// - `rows`：已经按顺序得到下游确认的成功前缀。
     ///
-    /// 返回：全部精确身份完成幂等标记时成功；数据库失败返回脱敏错误。
+    /// 返回：全部标记和配额释放提交后成功，身份或终态不符及数据库失败时返回脱敏错误。
     async fn mark_dispatched_exact(
         connection: &mut MySqlConnection,
         rows: &[PendingRow],
     ) -> Result<(), OutboxStoreError> {
-        // 未启用配额时保持单表 UPDATE:不引用配额账本,非采用者的投递路径与升级前
-        // 逐字节等价,也不因缺少该表而中断。
-        let statement = if tenant_quotas_enabled() {
-            "UPDATE outbox_event event \
-             LEFT JOIN outbox_tenant_quota quota ON quota.tenant_id = event.tenant \
-             SET event.dispatched = 1, event.dispatched_at = CURRENT_TIMESTAMP, \
-             quota.in_flight = quota.in_flight - IF(quota.in_flight > 0, 1, 0) \
-             WHERE event.dispatched = 0 AND event.dead = 0 AND event.id = ? AND event.event_id = ?"
+        // 网络发布已结束。回写事务继续使用持有 claim 的会话，避免跨网络调用持有数据库事务。
+        let mut tx = connection.begin().await.map_err(map_err)?;
+        verify_outbox_event_engine_on(&mut tx).await?;
+        if rows
+            .iter()
+            .any(|row| outbox_tenant_quota_of(&row.event.tenant).is_some())
+        {
+            verify_outbox_quota_engine_on(&mut tx).await?;
+        }
+        // 未启用死信保留的旧库可以没有 dead_at。有该列时核对它仍为空。
+        let dead_at: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'dead_at'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_err)?;
+        const VERIFY_STATE: &str = "SELECT COUNT(*) FROM outbox_event \
+             WHERE id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
+             AND CAST(tenant AS BINARY) = CAST(? AS BINARY) AND dispatched = 1 AND dead = 0 \
+             AND dispatched_at IS NOT NULL";
+        let with_dead_at;
+        let verify = if dead_at != 0 {
+            with_dead_at = format!("{VERIFY_STATE} AND dead_at IS NULL");
+            &with_dead_at
         } else {
-            "UPDATE outbox_event SET dispatched = 1, dispatched_at = CURRENT_TIMESTAMP \
-             WHERE dispatched = 0 AND dead = 0 AND id = ? AND event_id = ?"
+            VERIFY_STATE
         };
         for row in rows {
-            sqlx::query(statement)
+            let result = sqlx::query(
+                "UPDATE outbox_event SET dispatched = 1, dispatched_at = CURRENT_TIMESTAMP \
+                 WHERE dispatched = 0 AND dead = 0 AND id = ? \
+                 AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
+                 AND CAST(tenant AS BINARY) = CAST(? AS BINARY)",
+            )
+            .bind(row.id)
+            .bind(&row.event.event_id)
+            .bind(&row.event.tenant)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_err)?;
+            // MySQL 可把触发器处理后的空更新报告为命中行。提交前确认读到相同身份及完整终态。
+            let persisted: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(verify))
                 .bind(row.id)
                 .bind(&row.event.event_id)
-                .execute(&mut *connection)
+                .bind(&row.event.tenant)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(map_err)?;
+            if result.rows_affected() != 1 || persisted != 1 {
+                tx.rollback().await.map_err(map_err)?;
+                return Err(OutboxStoreError::new(
+                    "outbox dispatched state was not persisted",
+                ));
+            }
+            if outbox_tenant_quota_of(&row.event.tenant).is_some() {
+                Self::release_tenant_quota(&mut tx, &row.event.tenant).await?;
+            }
         }
+        tx.commit().await.map_err(map_err)
+    }
+
+    /// 业务作用：为同事务确认已离开待投递集合的设限租户归还一条名额。
+    ///
+    /// 参数说明：
+    /// - `connection`：已核验账本引擎并持有事件变更的事务会话。
+    /// - `tenant`：从事件持久列读取的完整租户身份。
+    ///
+    /// 返回：释放匹配账本的在飞名额，存量欠账保持零，数据库失败时由调用方回滚。
+    async fn release_tenant_quota(
+        connection: &mut MySqlConnection,
+        tenant: &str,
+    ) -> Result<(), OutboxStoreError> {
+        // 等值条件保留主键定位，字节比较排除旧排序规则判作相等的其它租户。
+        sqlx::query(
+            "UPDATE outbox_tenant_quota SET in_flight = in_flight - 1 \
+             WHERE tenant_id = ? AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY) AND in_flight > 0",
+        )
+        .bind(tenant)
+        .bind(tenant)
+        .execute(connection)
+        .await
+        .map_err(map_err)?;
         Ok(())
     }
 

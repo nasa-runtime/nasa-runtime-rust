@@ -94,9 +94,9 @@ outbox:
 
 - `with_channel_lanes` 按冻结的 aggregate type 路由把停摆半径缩小到 lane。启用后同库禁止同时运行
   未分片 dispatcher；每条 lane 有独立 session claim、积压、健康与失败轮次指标。
-- `with_tenant_quotas` 对列出的租户在受信 append 事务内原子预留在飞事件名额，投递或死信裁决时同
-  语句/事务释放。存量库必须先让全部写入走 `OutboxWriteContext`，再事务内对账并置初始化标记，最后
-  启用上限；未列出租户不记账、不设限。
+- `with_tenant_quotas` 对列出的租户在受信 append 事务内原子预留在飞事件名额，投递或死信裁决时
+  随状态同事务释放。账本与事件表须同库使用 InnoDB。存量库须先让全部写入走 `OutboxWriteContext`，
+  再按租户对账并置初始化标记，最后启用上限。租户按完整字节身份匹配，未列出租户不记账、不设限。
 - `with_retention` 是显式治理计划，不会因启用 Outbox 自动删除。待投递行永不进入候选；已投递行满足
   保留期后才可归档/删除；死信还要求独立批准标识、`dead_at` 年龄与可复验归档收据。
 - retention 使用独立 session claim 和有界批次。提交前步骤服从单轮 deadline；删除 `COMMIT` 发出后
@@ -112,7 +112,9 @@ outbox:
 - dispatcher 不能在业务 ambient 事务内运行。
 - 正常完成显式释放 advisory claim；错误、panic 或取消通过关闭 session 兜底释放。
 - 成功只按本轮精确 ID 标记，不能用范围更新跨越并发或死信空洞。
-- 下游仍必须按 `event_id` 去重。
+- 发布确认后，dispatcher 在回写事务内核对成功前缀的实际终态。SQL 执行失败、标记未推进或终态
+  矛盾时，本次回写及名额释放回滚，受管 dispatcher 报失败轮次并退避。提交结果不明确时，下轮
+  依据数据库实际状态重新领取。下游可能已收到消息，须按稳定的 `event_id` 去重。
 - 待投递与死信计数必须命中覆盖索引；投递批次必须通过 `idx_dispatchable` 只定位真实候选，再按主键
   回表读取 payload 等事件列，不能让 Prometheus 抓取或批次领取退化为全表扫描。
 - `dispatch_batch` 按整张表的 `id` 串行前移；首个永久失败事件会阻塞其后的所有事件类型。
