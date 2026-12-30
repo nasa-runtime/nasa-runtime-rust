@@ -9,9 +9,10 @@
 
 1. 新部署执行 `outbox_schema.up.sql`，直接建立当前完整结构；
 2. 已有 `(dispatched, id)` 旧索引的部署执行 `outbox_dispatch_indexes.up.sql`，在线替换索引；
-3. 需要多通道分片的部署执行 `outbox_channel_lanes.up.sql`：加 `channel` 列（历史行一次性归入
-   `'global'` 默认 lane，归属规则不可再改）与 `(channel, dispatched, dead, id)` 领取索引。
-   本步不改变行为，可先于任何 dispatcher 变更独立上线并回退；启用按 lane dispatcher 后，
+3. **所有缺少通道列的部署**在写入前执行 `outbox_channel_lanes.up.sql`。普通追加也会写
+   `channel VARCHAR(64)`，历史行一次性归入 `global`，归属规则不可再改。公开验表入口和受管 Ready
+   都检查该列。迁移同时创建的 `(channel, dispatched, dead, id)` 索引用于分片领取，
+   仅使用全表投递时不要求该索引。启用按 lane dispatcher 后，
    同库**禁止**再运行未分片 dispatcher（两种 claim 锁名不同，并行会双重发布）。
 4. **所有部署**在滚动新 binary 之前执行 `outbox_event_tenant.up.sql`：加 `tenant` 列
    （历史行一次性归入 `'system'` 租户）与 `(tenant, dispatched, dead, id)` 对账/观测索引。
@@ -28,8 +29,10 @@
    账本带初始化标记，仅事务内对账置位：启用上限前必须先在受控窗口对该租户执行一次对账,
    把存量待投递行入账；未置位时受信 append 与受管 Ready 校验都按部署错误拒绝——存量行的
    投递/死信释放会扣掉新行名额，上限被静默穿透。零上限（封禁）租户同样需要初始化。
-6. 启用保留清理（retention）的部署执行 `outbox_dead_lifecycle.up.sql`：加 `dead_at` 生命周期
-   列、两条保留清理索引与 `outbox_dead_disposal` 处置事实表。历史死信行 `dead_at` 为 `NULL`
+6. 启用 `dead_letter_after` 或保留清理前，按缺失结构应用 `outbox_dead_lifecycle.up.sql`。
+   全表与按 lane 的死信裁决从第一次永久失败起就要读写可空的 `dead_at`。即使未开启清理，
+   启用死信策略的受管计划缺少该列也会拒绝启动。只用 `Block` 且不清理死信时可保留无该列的旧表。
+   两条保留清理索引与 `outbox_dead_disposal` 用于清理。历史死信行的 `dead_at` 为 `NULL`
    时永不进入清理候选，须由运维核对后显式回填。
 7. **仅存量窄宽度部署**（早期版本迁移建出的 `tenant`/`tenant_id` 为 `VARCHAR(190)`）执行
    `outbox_tenant_width.up.sql`，把两列对齐公开租户身份合同的 256 字节。新建库与直接执行
@@ -43,7 +46,8 @@
 
 存量配额账本若使用 `utf8mb4_bin`，需要让只在尾空格上不同的租户分别占有账本行时，
 使用 `outbox_tenant_quota_identity.up.sql` 更改主键列的排序规则。迁移后按每个设限租户的完整
-名称重新对账，再开放写入及投递。
+名称重新对账，再开放写入及投递。重复自举不会改写已达标的租户列。旧账本需要同时扩列与更改
+排序规则时，先扩列再执行身份迁移，避免继承旧表默认的排序规则。
 
 当前结构优化三条固定查询路径：
 

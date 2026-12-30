@@ -126,8 +126,11 @@ Mapper 的 `datasource` 仍选择数据库，REST Mapping 的 `qualifier` 仍选
   `#[resource] outbox: nasa::outbox::MySqlOutbox`。指定库时可调用
   `app.register_named("events", nasa::outbox::MySqlOutbox::with_datasource("orders")?)?`，
   字段改用 `#[resource(name = "events")]`。`events` 是注入键，`orders` 是写入和投递应绑定的数据源。
-  句柄可在 initializer 中使用。先在事务外准备表并核对业务表和事件表的 InnoDB 引擎，再在同源事务中
-  调用 `append_transactional`。登记写入句柄不会创建表、启动 dispatcher 或代替投递计划。
+  独立投递计划也在同一 UserHook 调用 `app.configure_outbox(plan)?` 提交。Prepare 按数据源安装
+  租户配额和分片路由，使用这些策略的写入应放在 initializer 或后续阶段。先在事务外准备表并核对
+  业务表和事件表的 InnoDB 引擎，再在同源事务中调用 `append_transactional`。租户事件须用
+  `append_transactional_with_context` 传入受信身份，设限租户须先对账。登记句柄不会创建表，
+  dispatcher 到 Ready 验表成功后才启动。
 - **发现与出站 gRPC**。`app.discovery()?` 提供 `DiscoveryDirectory`；按逻辑连接选择可共享的 REST 客户端，
   或启用 `grpc-discovery` 后用 `grpc_factory` 获取 `DiscoveryGrpcFactory`，再登记所选句柄。客户端使用固定的
   发现连接和服务别名。业务自建的仓储、API 客户端或其他适配器使用相同的登记方式。

@@ -105,6 +105,7 @@ napp-macro = { path = "napp-macro" }
 rest-discovery = { path = "rest-discovery" }
 rest-client-macro = { path = "rest-client-macro" }
 natx = { path = "natx" }
+naoutbox-mysql = { path = "naoutbox-mysql" }
 natx-pgsql = { path = "natx-pgsql" }
 namapper = { path = "namapper" }
 namapper-pgsql = { path = "namapper-pgsql" }

@@ -13,7 +13,8 @@ Ready 会核对当前库的事件表引擎，无法确认时拒绝继续。业�
 写入接口不逐笔查询元数据，运行期间不要并发切换表引擎。
 
 新事件的 INSERT 显式设置 `dispatched=0`、`dead=0`、`attempts=0` 和 `dispatched_at=NULL`。
-普通追加不依赖死信保留迁移，已提供 `dead_at` 的表应将该列默认值设为 `NULL`。`append_transactional`
+所有追加都写入 `channel`，未分片时使用 `global`。普通追加不依赖死信时间列，已提供 `dead_at`
+的表应将该列默认值设为 `NULL`。`append_transactional`
 成功说明 INSERT 已执行且已登记提交后唤醒，事务仍由调用方提交。若有触发器可能改写事件，尤其是
 需要永久保留业务与事件绑定的场景，请在同库事务内按 `event_id` 回读并核对实际身份、路由、载荷
 和以上初值。缺行、身份不符或状态异常时回滚整笔业务，避免提交凭据阻止后续补发。
@@ -49,7 +50,9 @@ async fn create_order(order_id: i64) -> anyhow::Result<()> {
 
 不使用 Application 时，dispatcher 可通过 `dispatch_batch(publisher, limit)` 保序发布。选择
 `dispatch_batch_with_dlt(publisher, limit, max_attempts)` 时，毒丸达到阈值后移入死信，后续事件
-可以继续；这会明确放弃毒丸位置上的严格局部顺序。
+可以继续，这会明确放弃毒丸位置上的严格局部顺序。全表和按 lane 的死信策略均需可空的
+`dead_at`，与是否清理死信无关。独立调用方可在启动时用 `verify_outbox_dead_letter_schema_for`
+核验该列，受管计划会在 Ready 检查。
 
 Application 服务声明 `#[nasa::application("outbox")]`，并在启动钩子提交
 `OutboxApplicationPlan::new(publisher)` 后，由组件持续投递、退避、发布 readiness 和反向停机。Saga
@@ -92,13 +95,20 @@ outbox:
 
 ## 分片、配额与保留清理
 
+受管计划在 Service UserHook 登记。Prepare 按实际后端绑定写入策略，DI 工厂和 initializer 取得的
+写入句柄已使用该策略。请勿在 UserHook 提前追加。Ready 仍负责核对持久结构与启动投递。
+独立应用可在首笔写入前调用 `install_outbox_write_policy` 一起核对配额和路由。
+任一策略非空时两份目录在进程内冻结，启动失败也保留已有约束。同进程重试应提交相同内容，
+避免先前已提交的同一聚合落入另一通道。
+
 - `with_channel_lanes` 按冻结的 aggregate type 路由把停摆半径缩小到 lane。启用后同库禁止同时运行
   未分片 dispatcher；每条 lane 有独立 session claim、积压、健康与失败轮次指标。
 - `with_tenant_quotas` 对列出的租户在受信 append 事务内原子预留在飞事件名额，投递或死信裁决时
   随状态同事务释放。账本与事件表须同库使用 InnoDB。存量库须先让全部写入走 `OutboxWriteContext`，
   再按租户对账并置初始化标记，最后启用上限。租户按完整字节身份匹配，未列出租户不记账、不设限。
-  配额变更后在事务内回读账本。计数或初始化标志未落库时，追加和对账会把业务事务标记为只可回滚，
-  投递与死信裁决会回滚对应事件状态。
+  配额变更后在事务内回读账本。验表、锁定读取、预留或回读发生存储错误时，即使调用方捕获错误，
+  当前业务事务也只可回滚。正常额度耗尽返回 `outbox_tenant_quota_exceeded`，由业务决定其它操作
+  是否提交。投递与死信裁决在归还名额失败时回滚对应事件状态。
 - `reconcile_outbox_tenant_quota` 先锁租户账本，再用锁定读统计当前待投递事件，避免复用业务事务
   的旧快照。追加、投递和死信裁决遵循同一锁顺序。事务锁冲突由数据库裁决，调用方应在新事务中重试。
 - `with_retention` 是显式治理计划，不会因启用 Outbox 自动删除。待投递行永不进入候选；已投递行满足
@@ -116,7 +126,8 @@ outbox:
 - dispatcher 不能在业务 ambient 事务内运行。
 - 正常完成显式释放 advisory claim；错误、panic 或取消通过关闭 session 兜底释放。
 - 成功只按本轮精确 ID 标记，不能用范围更新跨越并发或死信空洞。
-- 发布确认后，dispatcher 在回写事务内核对成功前缀的实际终态。SQL 执行失败、标记未推进或终态
+- 领取时拒绝负的 `attempts`。发布确认后，dispatcher 在回写事务内核对成功前缀的实际终态，
+  历史失败次数必须与领取时完全相同。计数被改写、SQL 执行失败、标记未推进或终态
   矛盾时，本次回写及名额释放回滚，受管 dispatcher 报失败轮次并退避。提交结果不明确时，下轮
   依据数据库实际状态重新领取。下游可能已收到消息，须按稳定的 `event_id` 去重。
 - 确定性发布失败计入尝试次数。达到死信阈值时须确认事件身份、次数和 `dead_at` 均已落库，

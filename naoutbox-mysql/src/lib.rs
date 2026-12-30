@@ -51,6 +51,9 @@ pub const DEFAULT_CHANNEL: &str = "global";
 /// 一经安装不可变更——运行期换路由会把同一聚合根的先后事件拆进两个 lane。
 static CHANNEL_ROUTES: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 
+/// 独立安装入口与受管计划共用写锁，避免冲突时只冻结配额或路由中的一项。
+static POLICY_INSTALL: Mutex<()> = Mutex::new(());
+
 /// 业务作用：校验 lane/通道名落在封闭字符集,可安全进入列值、advisory lock 名与指标标签。
 ///
 /// 参数说明：
@@ -76,18 +79,82 @@ pub fn valid_channel_name(channel: &str) -> bool {
 ///
 /// 返回：安装成功或幂等重放返回 `Ok`;通道名非法或与已安装内容不一致返回错误。
 pub fn install_channel_routes(routes: BTreeMap<String, String>) -> Result<(), OutboxStoreError> {
-    for (aggregate_type, channel) in &routes {
+    install_policy(None, Some(routes))
+}
+
+/// 业务作用：在首次受管写入前同时核对两项进程策略，防止重启时沿用本轮未声明的策略。
+///
+/// 参数说明：
+/// - `quotas`：本轮全部受限租户，空表表示不设限。
+/// - `routes`：本轮完整聚合路由，空表表示全部使用默认通道。
+///
+/// 返回：两项均合法且与已冻结内容兼容时完成，冲突时不写入任一新目录。两项都为空时只核对已有内容。
+/// 调用方须在放行业务写入前完成安装，启动中止也不撤销已生效的进程策略。
+pub fn install_outbox_write_policy(
+    quotas: BTreeMap<String, u64>,
+    routes: BTreeMap<String, String>,
+) -> Result<(), OutboxStoreError> {
+    install_policy(Some(quotas), Some(routes))
+}
+
+/// 业务作用：将单项登记与整份登记串行化，保留独立调用方分步安装的能力。
+///
+/// 参数说明：
+/// - `quotas`：需核对的租户上限，缺省时不触及该目录。
+/// - `routes`：需核对的聚合路由，缺省时不触及该目录。
+///
+/// 返回：指定目录均可安装时冻结内容，非法配置或进程内冲突时返回稳定错误。
+fn install_policy(
+    quotas: Option<BTreeMap<String, u64>>,
+    routes: Option<BTreeMap<String, String>>,
+) -> Result<(), OutboxStoreError> {
+    for (aggregate_type, channel) in routes.iter().flatten() {
         if aggregate_type.is_empty() || aggregate_type.len() > 128 || !valid_channel_name(channel) {
             return Err(OutboxStoreError::new(
                 "channel routes require bounded aggregate types and canonical channel names",
             ));
         }
     }
-    let installed = CHANNEL_ROUTES.get_or_init(|| routes.clone());
-    if *installed != routes {
+    for tenant in quotas.iter().flat_map(BTreeMap::keys) {
+        if tenant.is_empty() || tenant.len() > 256 || tenant.chars().any(char::is_control) {
+            return Err(OutboxStoreError::new(
+                "outbox tenant quotas require bounded tenant names",
+            ));
+        }
+    }
+    // 旧计划可能已有提交的事件。必须在第一次不可撤销的安装前排除两类冲突。
+    let _guard = POLICY_INSTALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if routes
+        .as_ref()
+        .zip(CHANNEL_ROUTES.get())
+        .is_some_and(|(new, old)| new != old)
+    {
         return Err(OutboxStoreError::new(
             "channel routes are frozen for the process lifetime",
         ));
+    }
+    if quotas
+        .as_ref()
+        .zip(TENANT_QUOTAS.get())
+        .is_some_and(|(new, old)| new != old)
+    {
+        return Err(OutboxStoreError::new(
+            "outbox tenant quotas are frozen for the process lifetime",
+        ));
+    }
+    // 未选择策略的应用只核对没有遗留限制，不抢占独立调用方首次显式安装的机会。
+    if quotas.as_ref().is_some_and(BTreeMap::is_empty)
+        && routes.as_ref().is_some_and(BTreeMap::is_empty)
+    {
+        return Ok(());
+    }
+    if let Some(quotas) = quotas {
+        TENANT_QUOTAS.get_or_init(|| quotas);
+    }
+    if let Some(routes) = routes {
+        CHANNEL_ROUTES.get_or_init(|| routes);
     }
     Ok(())
 }
@@ -129,20 +196,7 @@ static QUOTA_REJECTIONS: AtomicU64 = AtomicU64::new(0);
 ///
 /// 返回：安装成功或幂等重放返回 `Ok`;租户名越界或与已安装内容不一致返回错误。
 pub fn install_outbox_tenant_quotas(quotas: BTreeMap<String, u64>) -> Result<(), OutboxStoreError> {
-    for tenant in quotas.keys() {
-        if tenant.is_empty() || tenant.len() > 256 || tenant.chars().any(char::is_control) {
-            return Err(OutboxStoreError::new(
-                "outbox tenant quotas require bounded tenant names",
-            ));
-        }
-    }
-    let installed = TENANT_QUOTAS.get_or_init(|| quotas.clone());
-    if *installed != quotas {
-        return Err(OutboxStoreError::new(
-            "outbox tenant quotas are frozen for the process lifetime",
-        ));
-    }
-    Ok(())
+    install_policy(Some(quotas), None)
 }
 
 /// 业务作用：查询租户的在飞事件上限;未安装配额或未列出的租户返回 `None`(不设限)。
@@ -169,7 +223,7 @@ fn tenant_quotas_enabled() -> bool {
     TENANT_QUOTAS.get().is_some_and(|quotas| !quotas.is_empty())
 }
 
-/// 业务作用：校验默认库的事件表支持事务回滚，且受信租户归因列满足公开身份合同。
+/// 业务作用：校验默认库的事件表支持事务回滚，且租户列和所有追加都写入的通道列满足合同。
 ///
 /// 与租户配额无关:`OutboxWriteContext` 的租户上界是公开合同,`outbox_event.tenant`
 /// 是每一笔受信写入都会落的列。未启用配额的存量部署若仍是窄列,191..=256 字节的
@@ -178,7 +232,7 @@ fn tenant_quotas_enabled() -> bool {
 ///
 /// 参数说明: 无。
 ///
-/// 返回：事件表为 InnoDB 基表且租户列宽度达标时成功，结构不符或读取失败时返回脱敏错误。
+/// 返回：事件表为 InnoDB 基表且租户与通道列宽度达标时成功，结构不符或读取失败时返回脱敏错误。
 pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
     verify_outbox_event_schema_for(natx::DEFAULT_DATASOURCE).await
 }
@@ -188,13 +242,41 @@ pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
 /// 参数说明：
 /// - `datasource`：是受管 Outbox 计划绑定的数据源。
 ///
-/// 返回：事件表为 InnoDB 基表且租户列宽度达标时成功，名称、连接或结构不满足时返回脱敏错误。
+/// 返回：事件表为 InnoDB 基表且租户与通道列宽度达标时成功，名称、连接或结构不满足时返回脱敏错误。
 pub async fn verify_outbox_event_schema_for(
     datasource: impl AsRef<str>,
 ) -> Result<(), OutboxStoreError> {
     let datasource = natx::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut conn = natx::conn_for(&datasource).await.map_err(map_err)?;
     verify_outbox_event_schema_on(conn.as_mut()).await
+}
+
+/// 业务作用：为死信裁决和死信清理核对可持久化的进入时间，允许普通 Block 部署保留旧表。
+///
+/// 参数说明：
+/// - `datasource`：投递计划实际绑定的数据源。
+///
+/// 返回：当前库存在可空的死信时间列时成功，缺列或类型不兼容时提示迁移，连接失败时返回脱敏错误。
+pub async fn verify_outbox_dead_letter_schema_for(
+    datasource: impl AsRef<str>,
+) -> Result<(), OutboxStoreError> {
+    let datasource = natx::DatasourceRef::new(datasource).map_err(map_err)?;
+    let mut conn = natx::conn_for(&datasource).await.map_err(map_err)?;
+    let columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'dead_at' \
+         AND IS_NULLABLE = 'YES' AND DATA_TYPE IN ('timestamp', 'datetime')",
+    )
+    .fetch_one(conn.as_mut())
+    .await
+    .map_err(map_err)?;
+    // 失败处理无论是否达到阈值都要访问该列，缺失会让首个永久失败反复阻塞后续事件。
+    if columns != 1 {
+        return Err(OutboxStoreError::new(
+            "outbox requires nullable outbox_event.dead_at (run outbox_dead_lifecycle migration)",
+        ));
+    }
+    Ok(())
 }
 
 /// 业务作用：在自举和受管启动时核对实际事件表，避免非事务表在业务回滚后仍留下可投递事件。
@@ -229,29 +311,35 @@ async fn verify_outbox_event_engine_on(
 /// 参数说明：
 /// - `connection`：Ready 阶段独占持有的数据库会话。
 ///
-/// 返回：InnoDB 事件基表的 tenant 列存在且宽度达标时成功，否则返回脱敏错误。
+/// 返回：InnoDB 事件基表的 tenant 和 channel 列存在且宽度达标时成功，否则返回脱敏错误。
 async fn verify_outbox_event_schema_on(
     connection: &mut MySqlConnection,
 ) -> Result<(), OutboxStoreError> {
     // 生产库可由外部迁移建表，Ready 必须独立核验，不能假定已走过自举入口。
     verify_outbox_event_engine_on(connection).await?;
-    let tenant_width: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS \
+    let (tenant_width, channel_width): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT MAX(IF(COLUMN_NAME = 'tenant', CHARACTER_MAXIMUM_LENGTH, NULL)), \
+                MAX(IF(COLUMN_NAME = 'channel', CHARACTER_MAXIMUM_LENGTH, NULL)) \
+         FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
-         AND COLUMN_NAME = 'tenant'",
+         AND COLUMN_NAME IN ('tenant', 'channel')",
     )
-    .fetch_optional(connection)
+    .fetch_one(connection)
     .await
     .map_err(map_err)?;
     match tenant_width {
         None => Err(OutboxStoreError::new(
             "outbox requires the outbox_event.tenant column (run outbox_event_tenant migration)",
         )),
-        Some(width) if width.is_none_or(|width| width < TENANT_COLUMN_MIN_WIDTH) => {
+        Some(width) if width < TENANT_COLUMN_MIN_WIDTH => {
             Err(OutboxStoreError::new(
                 "outbox_event.tenant must be at least VARCHAR(256) (run outbox_tenant_width migration)",
             ))
         }
+        // 默认 global 同样显式写入 channel，按 lane 领取的索引则不属于普通写入合同。
+        Some(_) if channel_width.is_none_or(|width| width < 64) => Err(OutboxStoreError::new(
+            "outbox requires outbox_event.channel of at least VARCHAR(64) (run outbox_channel_lanes migration)",
+        )),
         Some(_) => Ok(()),
     }
 }
@@ -408,6 +496,8 @@ const CREATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox_event ( \
 #[derive(Debug, Clone)]
 struct PendingRow {
     id: i64,
+    /// 成功回写只能保留领取时的失败历史，不能接受触发器或其它写入方改动计数。
+    attempts: i64,
     event: OutboxEvent,
 }
 
@@ -609,7 +699,7 @@ impl MySqlOutbox {
     /// 参数说明：
     /// - `conn`：是调用方已取得 schema 互斥权的连接。
     ///
-    /// 返回：确认 InnoDB 事件基表并完成自举时成功，表引擎不符、建表或历史回填失败时返回脱敏错误。
+    /// 返回：完成自举并确认 InnoDB 事件基表、租户列与通道列时成功，结构不符、扩列或回填失败时返回脱敏错误。
     pub async fn ensure_schema_on_connection(
         conn: &mut natx::Conn,
     ) -> Result<(), OutboxStoreError> {
@@ -673,10 +763,6 @@ impl MySqlOutbox {
         for statement in [
             "ALTER TABLE outbox_event ADD COLUMN tenant VARCHAR(256) NOT NULL DEFAULT 'system'",
             "ALTER TABLE outbox_event ADD INDEX idx_tenant_dispatchable (tenant, dispatched, dead, id)",
-            // 早期演示库列宽 190:对齐 TenantId 合同上限,191..=256 字节的合法租户不得
-            // 在双写处被窄化拒绝。
-            "ALTER TABLE outbox_event MODIFY COLUMN tenant VARCHAR(256) NOT NULL DEFAULT 'system'",
-            "ALTER TABLE outbox_tenant_quota MODIFY COLUMN tenant_id VARCHAR(256) NOT NULL",
         ] {
             let _ = sqlx::query(statement).execute(conn.as_mut()).await;
         }
@@ -684,6 +770,33 @@ impl MySqlOutbox {
             .execute(conn.as_mut())
             .await
             .map_err(map_err)?;
+        // MODIFY 会重新继承表默认排序规则。已达标的列必须保留原有宽度和精确身份迁移结果。
+        for (table, column, widen) in [
+            (
+                "outbox_event",
+                "tenant",
+                "ALTER TABLE outbox_event MODIFY COLUMN tenant VARCHAR(256) NOT NULL DEFAULT 'system'",
+            ),
+            (
+                "outbox_tenant_quota",
+                "tenant_id",
+                "ALTER TABLE outbox_tenant_quota MODIFY COLUMN tenant_id VARCHAR(256) \
+                 CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL",
+            ),
+        ] {
+            let width: i64 = sqlx::query_scalar(
+                "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+            )
+            .bind(table)
+            .bind(column)
+            .fetch_one(conn.as_mut())
+            .await
+            .map_err(map_err)?;
+            if width < TENANT_COLUMN_MIN_WIDTH {
+                sqlx::query(widen).execute(conn.as_mut()).await.map_err(map_err)?;
+            }
+        }
         sqlx::query(CREATE_DEAD_DISPOSAL_SQL)
             .execute(conn.as_mut())
             .await
@@ -694,7 +807,7 @@ impl MySqlOutbox {
         )
         .execute(conn.as_mut())
         .await;
-        Ok(())
+        verify_outbox_event_schema_on(conn.as_mut()).await
     }
 
     /// 业务作用：追加一条 Outbox 事件，并在数据库明确提交后唤醒当前进程的 dispatcher。
@@ -757,7 +870,8 @@ impl MySqlOutbox {
     /// - `event`：必须与当前业务事实原子提交的待发布事件。
     ///
     /// 返回：必要的额度预留和 INSERT 都成功时完成。配额耗尽返回
-    /// [`TENANT_QUOTA_EXCEEDED_REASON`]，账本写入或回读失败时当前事务不得提交。
+    /// [`TENANT_QUOTA_EXCEEDED_REASON`]，由调用方决定是否继续事务。设限租户在验表、锁定读取、
+    /// 预留、回读或追加时出现存储错误，当前事务只可回滚。
     pub async fn append_transactional_with_context(
         &self,
         context: &OutboxWriteContext,
@@ -769,25 +883,28 @@ impl MySqlOutbox {
             .await
             .map_err(map_err)?;
         if let Some(cap) = outbox_tenant_quota_of(context.tenant()) {
-            // 独立调用方可能未执行受管 Ready。两张表可回滚才允许预留和追加。
-            verify_outbox_event_engine_on(conn.as_mut()).await?;
-            verify_outbox_quota_engine_on(conn.as_mut()).await?;
-            // 使用当前锁定读判断容量，避免旧快照或仅命中行的 UPDATE 把未预留视为成功。
-            let current =
-                Self::lock_initialized_tenant_quota(conn.as_mut(), context.tenant()).await?;
-            if current >= cap {
-                QUOTA_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-                return Err(OutboxStoreError::new(TENANT_QUOTA_EXCEEDED_REASON));
-            }
-            // 预留和追加共用 ambient 事务。保存点在 future 被丢弃时撤销尚未完成的写入，
-            // 显式存储失败则禁止外层业务提交，即使调用方接住了错误。
-            self.guard_quota_mutation(async {
+            // 验表或锁定读失败也意味着无法证明预留有效。即使调用方捕获存储错误，外层业务仍须回滚。
+            let reserved = Box::pin(self.guard_quota_mutation(async {
+                verify_outbox_event_engine_on(conn.as_mut()).await?;
+                verify_outbox_quota_engine_on(conn.as_mut()).await?;
+                let current =
+                    Self::lock_initialized_tenant_quota(conn.as_mut(), context.tenant()).await?;
+                if current >= cap {
+                    // 正常耗尽没有任何写入，交给业务决定如何处理同事务的其它工作。
+                    return Ok(false);
+                }
+                // 保存点在 future 被丢弃时撤销尚未完成的预留与追加。
                 let mut write = conn.as_mut().begin().await.map_err(map_err)?;
                 Self::store_tenant_quota(&mut write, context.tenant(), current + 1).await?;
                 Self::append_on_with_tenant(&mut write, event, context.tenant()).await?;
-                write.commit().await.map_err(map_err)
-            })
+                write.commit().await.map_err(map_err)?;
+                Ok(true)
+            }))
             .await?;
+            if !reserved {
+                QUOTA_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+                return Err(OutboxStoreError::new(TENANT_QUOTA_EXCEEDED_REASON));
+            }
         } else {
             Self::append_on_with_tenant(conn.as_mut(), event, context.tenant()).await?;
         }
@@ -835,10 +952,10 @@ impl MySqlOutbox {
         let mut conn = natx::mandatory_conn_for(&self.datasource)
             .await
             .map_err(map_err)?;
-        // 只有同库的事务表才能让对账失败时同时撤销账本行和初始化标志。
-        verify_outbox_event_engine_on(conn.as_mut()).await?;
-        verify_outbox_quota_engine_on(conn.as_mut()).await?;
-        self.guard_quota_mutation(async {
+        Box::pin(self.guard_quota_mutation(async {
+            // 只有同库的事务表才能让对账失败时同时撤销账本行和初始化标志。
+            verify_outbox_event_engine_on(conn.as_mut()).await?;
+            verify_outbox_quota_engine_on(conn.as_mut()).await?;
             let mut write = conn.as_mut().begin().await.map_err(map_err)?;
             sqlx::query(
                 "INSERT IGNORE INTO outbox_tenant_quota (tenant_id, in_flight) VALUES (?, 0)",
@@ -869,7 +986,7 @@ impl MySqlOutbox {
             Self::store_tenant_quota(&mut write, tenant, actual).await?;
             write.commit().await.map_err(map_err)?;
             Ok(actual)
-        })
+        }))
         .await
     }
 
@@ -885,6 +1002,8 @@ impl MySqlOutbox {
     ) -> Result<T, OutboxStoreError> {
         use natx::{TxDecision, TxRunError};
 
+        // SQLx 的读写状态只保留一份，避免随嵌套事务逐层扩大调用方的任务栈。
+        let mutation = Box::pin(mutation);
         let guarded = natx::run_decided_for(self.datasource.as_str(), async {
             match mutation.await {
                 Ok(value) => TxDecision::Commit(value),
@@ -938,7 +1057,7 @@ impl MySqlOutbox {
         tenant: &str,
     ) -> Result<(), OutboxStoreError> {
         // 冻结路由按 aggregate_type 确定 lane。新事件还没经过 dispatcher，显式设置初值，
-        // 避免旧表默认值导致跳过投递或耗尽重试次数。未启用死信保留的旧表可能没有 dead_at，
+        // 避免旧表默认值导致跳过投递或耗尽重试次数。仅使用 Block 且不清理死信的旧表可能没有 dead_at，
         // 普通追加不引用该列，启用时由迁移提供 NULL 默认值。
         sqlx::query(
             "INSERT INTO outbox_event \
@@ -1186,7 +1305,7 @@ impl MySqlOutbox {
     ) -> Result<Vec<PendingRow>, OutboxStoreError> {
         let rows = sqlx::query(
             "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, \
-             tenant \
+             tenant, CAST(attempts AS SIGNED) AS attempts \
              FROM outbox_event WHERE dispatched = 0 AND dead = 0 ORDER BY id ASC LIMIT ?",
         )
         .bind(limit)
@@ -1211,7 +1330,7 @@ impl MySqlOutbox {
     ) -> Result<Vec<PendingRow>, OutboxStoreError> {
         let rows = sqlx::query(
             "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, \
-             tenant \
+             tenant, CAST(attempts AS SIGNED) AS attempts \
              FROM outbox_event WHERE channel = ? AND dispatched = 0 AND dead = 0 \
              ORDER BY id ASC LIMIT ?",
         )
@@ -1235,6 +1354,11 @@ impl MySqlOutbox {
         let mut pending = Vec::with_capacity(rows.len());
         for row in rows {
             let id: i64 = row.try_get("id").map_err(map_err)?;
+            let attempts: i64 = row.try_get("attempts").map_err(map_err)?;
+            // 已损坏的失败历史不能作为正常待投递事实交给下游。
+            if attempts < 0 {
+                return Err(OutboxStoreError::new("outbox event has negative attempts"));
+            }
             let event = OutboxEvent {
                 event_id: row.try_get("event_id").map_err(map_err)?,
                 aggregate_type: row.try_get("aggregate_type").map_err(map_err)?,
@@ -1248,6 +1372,7 @@ impl MySqlOutbox {
             };
             pending.push(PendingRow {
                 id,
+                attempts,
                 event,
             });
         }
@@ -1285,7 +1410,7 @@ impl MySqlOutbox {
             let before = Self::lock_initialized_tenant_quota(&mut tx, tenant).await?;
             *count = before.saturating_sub(*count);
         }
-        // 未启用死信保留的旧库可以没有 dead_at。有该列时核对它仍为空。
+        // 仅使用 Block 且不清理死信的旧库可以没有 dead_at。有该列时核对它仍为空。
         let dead_at: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM information_schema.COLUMNS \
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'dead_at'",
@@ -1296,7 +1421,7 @@ impl MySqlOutbox {
         const VERIFY_STATE: &str = "SELECT COUNT(*) FROM outbox_event \
              WHERE id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
              AND CAST(tenant AS BINARY) = CAST(? AS BINARY) AND dispatched = 1 AND dead = 0 \
-             AND dispatched_at IS NOT NULL";
+             AND dispatched_at IS NOT NULL AND attempts = ?";
         let with_dead_at;
         let verify = if dead_at != 0 {
             with_dead_at = format!("{VERIFY_STATE} AND dead_at IS NULL");
@@ -1307,11 +1432,12 @@ impl MySqlOutbox {
         for row in rows {
             let result = sqlx::query(
                 "UPDATE outbox_event SET dispatched = 1, dispatched_at = CURRENT_TIMESTAMP \
-                 WHERE dispatched = 0 AND dead = 0 AND id = ? \
+                 WHERE dispatched = 0 AND dead = 0 AND id = ? AND attempts = ? \
                  AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
                  AND CAST(tenant AS BINARY) = CAST(? AS BINARY)",
             )
             .bind(row.id)
+            .bind(row.attempts)
             .bind(&row.event.event_id)
             .bind(&row.event.tenant)
             .execute(&mut *tx)
@@ -1322,6 +1448,7 @@ impl MySqlOutbox {
                 .bind(row.id)
                 .bind(&row.event.event_id)
                 .bind(&row.event.tenant)
+                .bind(row.attempts)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(map_err)?;

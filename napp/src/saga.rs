@@ -4841,6 +4841,29 @@ pub(crate) fn managed_outbox_datasource_ref(
     Ok(settings.primary_datasource_ref().map(str::to_owned))
 }
 
+/// 业务作用：在生成受管 Saga 发布端前列出它将占用的事务域，避免其它计划提前安装进程级写入策略。
+///
+/// 参数说明：
+/// - `application`：已声明 Saga 的宿主，提供本轮冻结的角色配置。
+///
+/// 返回：受管角色的本地数据源，手动计划已在 UserHook 移交所以返回空集合，角色不明确时拒绝装配。
+pub(crate) fn managed_outbox_datasources(
+    application: &Application,
+) -> ApplicationResult<Vec<String>> {
+    let phase = ApplicationPhase::Prepare;
+    let settings = read_saga_settings(application, phase)?;
+    if settings.plan_mode != SagaPlanMode::Managed {
+        return Ok(Vec::new());
+    }
+    let role = settings
+        .role
+        .ok_or_else(|| saga_error(phase, "saga.role is required"))?;
+    Ok(role_datasource_refs(&settings, role, phase)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
 /// 业务作用：识别无需本地事务域的 managed direct client，使隐式 DB 与 Outbox 生命周期保持无副作用。
 ///
 /// 参数说明：

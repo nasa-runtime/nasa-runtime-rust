@@ -1,6 +1,6 @@
 //! 事务型 Outbox 的 Application 生命周期组件。
 //!
-//! 业务在 UserHook 只提交发布端和明确的毒丸策略；组件在 Ready 前验证数据库可达，随后持续执行
+//! 业务在 UserHook 提交发布计划。Prepare 绑定写侧配额和通道路由，Ready 核对数据库与持久结构，随后持续执行
 //! 当前 datasource 对应的 dispatcher，并把连续失败映射到统一 readiness。停机顺序固定为先停止投递，再释放 transport
 //! 和数据库，避免发布中途失去下游或持久化连接。
 
@@ -147,11 +147,13 @@ fn valid_channel_name(channel: &str) -> bool {
 /// 参数说明：
 /// - `application`：提供当前 Application 的 catalog 与类型化 pool getter。
 /// - `datasource`：Outbox 配置绑定的规范名称。
+/// - `phase`：区分首次绑定写入策略和启动投递时的失败。
 ///
 /// 返回：名称、driver 与已编入能力一致时返回后端中立句柄；任何错配在 dispatcher 启动前失败。
 async fn create_managed_outbox(
     application: &Application,
     datasource: &str,
+    phase: ApplicationPhase,
 ) -> ApplicationResult<ManagedOutbox> {
     #[cfg(any(feature = "db-pgsql", feature = "db-sqlite"))]
     let driver = {
@@ -159,11 +161,7 @@ async fn create_managed_outbox(
             .resource::<Arc<natx_core::DataSourceCatalog>>()
             .await?;
         let reference = natx_core::DatasourceRef::new(datasource).map_err(|error| {
-            outbox_source_error(
-                ApplicationPhase::Ready,
-                "outbox datasource_ref is invalid",
-                error,
-            )
+            outbox_source_error(phase, "outbox datasource_ref is invalid", error)
         })?;
         catalog
             .entries()
@@ -171,7 +169,7 @@ async fn create_managed_outbox(
             .find_map(|(candidate, driver)| (candidate == reference).then_some(driver))
             .ok_or_else(|| {
                 outbox_error(
-                    ApplicationPhase::Ready,
+                    phase,
                     "outbox datasource_ref is not present in the managed catalog",
                 )
             })?
@@ -181,21 +179,16 @@ async fn create_managed_outbox(
     let driver = natx_core::DatabaseDriver::MySql;
 
     match driver {
-        natx_core::DatabaseDriver::Sqlite => Err(outbox_error(
-            ApplicationPhase::Ready,
-            "SQLite outbox backend is unavailable",
-        )),
+        natx_core::DatabaseDriver::Sqlite => {
+            Err(outbox_error(phase, "SQLite outbox backend is unavailable"))
+        }
         natx_core::DatabaseDriver::MySql => {
             #[cfg(feature = "outbox")]
             {
                 let _pool = application.datasource(datasource).await?;
                 let store =
                     naoutbox_mysql::MySqlOutbox::with_datasource(datasource).map_err(|error| {
-                        outbox_source_error(
-                            ApplicationPhase::Ready,
-                            "outbox MySQL datasource_ref is invalid",
-                            error,
-                        )
+                        outbox_source_error(phase, "outbox MySQL datasource_ref is invalid", error)
                     })?;
                 Ok(ManagedOutbox {
                     backend: OutboxBackend::MySql,
@@ -204,7 +197,7 @@ async fn create_managed_outbox(
             }
             #[cfg(not(feature = "outbox"))]
             Err(outbox_error(
-                ApplicationPhase::Ready,
+                phase,
                 "outbox datasource requires the MySQL Outbox capability",
             ))
         }
@@ -215,7 +208,7 @@ async fn create_managed_outbox(
                 let store =
                     naoutbox_pgsql::PgOutbox::with_datasource(datasource).map_err(|error| {
                         outbox_source_error(
-                            ApplicationPhase::Ready,
+                            phase,
                             "outbox PostgreSQL datasource_ref is invalid",
                             error,
                         )
@@ -227,79 +220,84 @@ async fn create_managed_outbox(
             }
             #[cfg(not(feature = "outbox-pgsql"))]
             Err(outbox_error(
-                ApplicationPhase::Ready,
+                phase,
                 "outbox datasource requires the PostgreSQL Outbox capability",
             ))
         }
     }
 }
 
-/// 业务作用：按冻结后端安装 Outbox 进程级租户配额，保持写侧与受管 dispatcher 口径一致。
-///
-/// 参数说明：
-/// - `backend`：Ready 为当前计划选定的数据库驱动，决定使用哪个进程级配额目录。
-/// - `quotas`：受信租户到在途事件上限的完整映射，未列出的租户不受此表限制。
-///
-/// 返回：后端校验通过且首次安装或与已有内容相同时成功；非法条目或内容冲突时返回错误。
-/// 配额在进程生命周期内冻结，须在业务写入前安装；此处不初始化持久账本，也不回滚已安装目录。
-fn install_tenant_quotas(
-    backend: OutboxBackend,
-    quotas: BTreeMap<String, u64>,
-) -> Result<(), naoutbox_core::OutboxStoreError> {
-    match backend {
-        #[cfg(feature = "outbox")]
-        OutboxBackend::MySql => naoutbox_mysql::install_outbox_tenant_quotas(quotas),
-        #[cfg(feature = "outbox-pgsql")]
-        OutboxBackend::PostgreSql => naoutbox_pgsql::install_outbox_tenant_quotas(quotas),
+/// 在 UserHook 关闭后提取的写入配置。发布端与归档端仍由原计划持有，直到 Ready 或回滚。
+#[derive(Default)]
+struct OutboxWritePolicy {
+    datasource: String,
+    quotas: Option<BTreeMap<String, u64>>,
+    routes: Option<BTreeMap<String, String>>,
+}
+
+impl OutboxWritePolicy {
+    /// 业务作用：按已确认的数据源驱动冻结首笔写入所需的路由与配额。
+    ///
+    /// 参数说明：
+    /// - `backend`：来自本轮受管数据源的驱动身份。
+    ///
+    /// 返回：策略与已冻结目录兼容时成功，后端不接受配置时阻止业务组件构造。
+    fn install(self, backend: OutboxBackend) -> Result<(), naoutbox_core::OutboxStoreError> {
+        match backend {
+            #[cfg(feature = "outbox")]
+            OutboxBackend::MySql => naoutbox_mysql::install_outbox_write_policy(
+                self.quotas.unwrap_or_default(),
+                self.routes.unwrap_or_default(),
+            ),
+            #[cfg(feature = "outbox-pgsql")]
+            OutboxBackend::PostgreSql => {
+                if let Some(quotas) = self.quotas {
+                    naoutbox_pgsql::install_outbox_tenant_quotas(quotas)?;
+                }
+                if let Some(routes) = self.routes {
+                    naoutbox_pgsql::install_channel_routes(routes)?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
-/// 业务作用：按冻结后端安装 aggregate 到 lane 的唯一写侧路由。
-///
-/// 参数说明：
-/// - `backend`：当前受管计划选定的数据库驱动，决定写侧使用的路由目录。
-/// - `routes`：聚合类型到规范通道名的完整映射，未列出的类型继续进入默认通道。
-///
-/// 返回：内容合法且首次安装或与已冻结目录相同时成功；非法名称或不同内容返回错误。
-/// 该映射作用于此后写入，不能迁移持久事件已有的通道，也不在应用停机时清除。
-fn install_channel_routes(
-    backend: OutboxBackend,
-    routes: BTreeMap<String, String>,
-) -> Result<(), naoutbox_core::OutboxStoreError> {
-    match backend {
-        #[cfg(feature = "outbox")]
-        OutboxBackend::MySql => naoutbox_mysql::install_channel_routes(routes),
-        #[cfg(feature = "outbox-pgsql")]
-        OutboxBackend::PostgreSql => naoutbox_pgsql::install_channel_routes(routes),
-    }
-}
-
-/// 业务作用：在 Ready 阶段按实际后端检查事件表及可选配额账本的必要结构。
+/// 业务作用：在 Ready 阶段按实际后端和计划检查事件表、死信时刻及可选配额账本。
 ///
 /// 参数说明：
 /// - `outbox`：提供当前已选后端身份的句柄，本函数不通过其 store 执行检查。
 /// - `datasource`：调用方保证与句柄相同的受管数据源名称，底层检查按此名称取得数据库连接。
-/// - `quotas_enabled`：为 true 时在事件表检查成功后追加配额账本检查。
+/// - `plan`：决定是否要求配额账本或死信时间列的发布计划。
 ///
 /// 返回：后端要求的结构满足时完成，任一连接或结构检查失败立即返回；不建表或迁移数据。
 /// 这是后端定义的必要结构门禁，不是全部数据库结构与业务数据完整性的证明。
 async fn verify_outbox_schema(
     outbox: &ManagedOutbox,
     datasource: &str,
-    quotas_enabled: bool,
+    plan: &OutboxApplicationPlan,
 ) -> Result<(), naoutbox_core::OutboxStoreError> {
     match outbox.backend {
         #[cfg(feature = "outbox")]
         OutboxBackend::MySql => {
             naoutbox_mysql::verify_outbox_event_schema_for(datasource).await?;
-            if quotas_enabled {
+            // 首次永久拒绝就会写入死信时刻，不能等保留清理运行才发现旧表缺列。
+            if matches!(plan.poison_policy, OutboxPoisonPolicy::DeadLetter { .. })
+                || plan
+                    .retention
+                    .as_ref()
+                    .is_some_and(|retention| retention.policy.delete_dead)
+            {
+                naoutbox_mysql::verify_outbox_dead_letter_schema_for(datasource).await?;
+            }
+            if plan.tenant_quotas.is_some() {
                 naoutbox_mysql::verify_outbox_tenant_quota_schema_for(datasource).await?;
             }
         }
         #[cfg(feature = "outbox-pgsql")]
         OutboxBackend::PostgreSql => {
             naoutbox_pgsql::verify_outbox_event_schema_for(datasource).await?;
-            if quotas_enabled {
+            if plan.tenant_quotas.is_some() {
                 naoutbox_pgsql::verify_outbox_tenant_quota_schema_for(datasource).await?;
             }
         }
@@ -613,7 +611,7 @@ pub enum OutboxPoisonPolicy {
 /// 发布端负责把事件映射到 Kafka、Redis Streams 或其它下游；组件只负责持久化轮询和生命周期，
 /// 因而 Outbox 可以脱离 Saga 独立使用。
 pub struct OutboxApplicationPlan {
-    /// 可选数据源覆盖，省略时在 Ready 使用运行参数中的数据源。
+    /// 可选数据源覆盖，省略时按运行参数中的数据源绑定写入与投递。
     datasource_ref: Option<String>,
     /// 默认发布端，必须以真实下游确认作为成功条件。
     publisher: Arc<dyn OutboxPublisher + Send + Sync>,
@@ -627,8 +625,8 @@ pub struct OutboxApplicationPlan {
     tenant_quotas: Option<std::collections::BTreeMap<String, u64>>,
 }
 
-/// 业务作用：冻结多通道分片子计划——路由与 lane 集合在 UserHook 一次提交，Ready 时
-/// 安装为进程级冻结路由并按 lane 拆分 dispatcher 所有权。
+/// 业务作用：冻结多通道分片子计划——路由与 lane 集合在 UserHook 一次提交，Prepare
+/// 安装进程级写入路由，Ready 按 lane 拆分 dispatcher 所有权。
 ///
 /// 分片是显式 opt-in：未提交本计划时保持单一 `global` lane 的未分片 dispatcher，
 /// 升级不会静默开启并行发布。
@@ -762,14 +760,14 @@ impl OutboxApplicationPlan {
 
     /// 业务作用：提交每租户在飞事件配额——限制单租户挤占 Outbox 积压容量的显式 opt-in。
     ///
-    /// Ready 时安装为进程级冻结配额;列出的租户在受信 append 事务内原子预留、投递/死信
+    /// Prepare 时安装为进程级冻结配额，列出的租户在受信 append 事务内原子预留、投递/死信
     /// 裁决时同事务释放,未列出的租户不记账不设限。**把某租户纳入配额前,该租户全部
     /// 写入必须已改走受信上下文入口**,否则释放路径会造成账本漂移(由有界对账收敛)。
     ///
     /// 参数说明：
-    /// - `quotas`: 租户到在飞事件上限的冻结映射;`0` 表示禁止该租户新 append。
+    /// - `quotas`：租户到在飞事件上限的冻结映射。MySQL 的 `0` 表示禁止新增，PostgreSQL 要求正数。
     ///
-    /// 返回：租户名合法且首次提交时返回自身;重复提交或名称越界返回 UserHook 错误。
+    /// 返回：租户名合法且首次提交时返回自身，重复提交或名称越界返回 UserHook 错误。后端上限在 Prepare 核对。
     pub fn with_tenant_quotas(
         mut self,
         quotas: std::collections::BTreeMap<String, u64>,
@@ -838,7 +836,10 @@ impl OutboxApplicationPlan {
             ));
         }
         for (aggregate_type, channel) in &routes {
-            if aggregate_type.is_empty() || !valid_channel_name(channel) {
+            if aggregate_type.is_empty()
+                || aggregate_type.len() > 128
+                || !valid_channel_name(channel)
+            {
                 return Err(outbox_error(
                     ApplicationPhase::UserHook,
                     "outbox channel routes must be canonical",
@@ -912,6 +913,8 @@ impl OutboxApplicationPlan {
     }
 
     /// 业务作用：显式允许毒丸达到预算后进入死信集合，避免永久阻塞后续事件。
+    ///
+    /// MySQL 的全表和按 lane 投递均需可空的 `dead_at` 列，即使未启用保留清理，缺列也会拒绝 Ready。
     ///
     /// 参数说明：
     /// - `max_attempts`：同一首个失败事件进入死信前的正数失败轮次。
@@ -2089,7 +2092,6 @@ pub(crate) struct OutboxComponent {
     settings: Option<OutboxSettings>,
     /// 所有受管投递任务共用、在 Ready 移交的整体就绪贡献项。
     contributor: Option<ReadinessContributor>,
-    /// 已组合投递和清理循环、等待 Runner 取出执行的任务。
     /// 仅使用直接调用的 Saga 客户端时不启用持久发布；仍拒绝未绑定计划的业务事件规则。
     inactive_direct_client: bool,
 }
@@ -2152,8 +2154,8 @@ impl ApplicationComponent for OutboxComponent {
                 self.inactive_direct_client = true;
                 return Ok(());
             }
-            let settings = read_outbox_settings(context.application(), ApplicationPhase::Start)?;
-            let contributor = context.application().register_readiness(
+            let settings = read_outbox_settings(application, ApplicationPhase::Start)?;
+            let contributor = application.register_readiness(
                 ComponentId::Outbox,
                 Arc::<str>::from("outbox:dispatcher"),
                 ReadinessPolicy {
@@ -2165,6 +2167,92 @@ impl ApplicationComponent for OutboxComponent {
             )?;
             self.settings = Some(settings);
             self.contributor = Some(contributor);
+            Ok(())
+        })
+    }
+
+    /// 业务作用：在 DI 工厂和 initializer 能取得写入句柄前绑定配额与分片，保留建表和对账窗口。
+    ///
+    /// 参数说明：
+    /// - `context`：已完成数据库 Prepare 的本轮应用，提供封口后的用户计划与数据源目录。
+    ///
+    /// 返回：写入策略已与实际后端一致时成功，来源或进程策略冲突时终止启动，不启动投递任务。
+    fn prepare<'a>(
+        &'a mut self,
+        context: &'a mut crate::PrepareContext<'_>,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            if self.inactive_direct_client {
+                return Ok(());
+            }
+            let application = context.application();
+            let settings = self.settings.as_ref().ok_or_else(|| {
+                outbox_error(ApplicationPhase::Prepare, "outbox settings are missing")
+            })?;
+            // 只复制写入所需的数据。异步取池前释放锁，不能取走 Ready 仍须合并的发布计划。
+            #[cfg_attr(not(any(feature = "saga", feature = "saga-pgsql")), allow(unused_mut))]
+            let mut policies: Vec<_> = application
+                .outbox_runtime()
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .flatten()
+                .map(|plan| OutboxWritePolicy {
+                    datasource: plan
+                        .datasource_ref
+                        .clone()
+                        .unwrap_or_else(|| settings.datasource_ref.clone()),
+                    quotas: plan.tenant_quotas.clone(),
+                    routes: plan
+                        .channels
+                        .as_ref()
+                        .map(|channels| channels.routes.clone()),
+                })
+                .collect();
+            #[cfg(any(feature = "saga", feature = "saga-pgsql"))]
+            if application
+                .ensure_component_declared(
+                    ComponentId::Saga,
+                    ApplicationPhase::Prepare,
+                    "Saga Outbox write policy",
+                )
+                .is_ok()
+            {
+                // 受管 Saga 到 Ready 才移交发布端。提前计入这些事务域，避免独立计划越界影响它们。
+                for datasource in crate::saga::managed_outbox_datasources(application)? {
+                    policies.push(OutboxWritePolicy {
+                        datasource,
+                        ..Default::default()
+                    });
+                }
+            }
+            // 进程策略不能按数据源隔离。必须先检查全部计划，再做不可撤销的目录安装。
+            if policies.len() > 1
+                && policies
+                    .iter()
+                    .any(|policy| policy.routes.is_some() || policy.quotas.is_some())
+            {
+                return Err(outbox_error(
+                    ApplicationPhase::Prepare,
+                    "multi-datasource Outbox plans cannot share process-wide channel routes or tenant quotas",
+                ));
+            }
+            for policy in policies {
+                let outbox = create_managed_outbox(
+                    application,
+                    &policy.datasource,
+                    ApplicationPhase::Prepare,
+                )
+                .await?;
+                policy.install(outbox.backend).map_err(|error| {
+                    outbox_source_error(
+                        ApplicationPhase::Prepare,
+                        "outbox write policy could not be installed",
+                        error,
+                    )
+                })?;
+            }
             Ok(())
         })
     }
@@ -2261,7 +2349,9 @@ impl ApplicationComponent for OutboxComponent {
                     ));
                 }
                 // 每个 datasource 都独立完成真实连接与结构门禁，任何一个失败都不能回退到默认库。
-                let outbox = create_managed_outbox(&application, &datasource).await?;
+                let outbox =
+                    create_managed_outbox(&application, &datasource, ApplicationPhase::Ready)
+                        .await?;
                 let probe_budget = context
                     .remaining()
                     .min(Duration::from_millis(settings.operation_timeout_ms));
@@ -2281,7 +2371,7 @@ impl ApplicationComponent for OutboxComponent {
                             error,
                         )
                     })?;
-                verify_outbox_schema(&outbox, &datasource, false)
+                verify_outbox_schema(&outbox, &datasource, &plan)
                     .await
                     .map_err(|error| {
                         outbox_source_error(
@@ -2290,34 +2380,8 @@ impl ApplicationComponent for OutboxComponent {
                             error,
                         )
                     })?;
-                if let Some(quotas) = plan.tenant_quotas.take() {
-                    install_tenant_quotas(outbox.backend, quotas).map_err(|error| {
-                        outbox_source_error(
-                            ApplicationPhase::Ready,
-                            "outbox tenant quotas could not be installed",
-                            error,
-                        )
-                    })?;
-                    verify_outbox_schema(&outbox, &datasource, true)
-                        .await
-                        .map_err(|error| {
-                            outbox_source_error(
-                                ApplicationPhase::Ready,
-                                "outbox tenant quota schema is incomplete",
-                                error,
-                            )
-                        })?;
-                }
                 let lanes = match plan.channels.take() {
                     Some(channel_plan) => {
-                        install_channel_routes(outbox.backend, channel_plan.routes.clone())
-                            .map_err(|error| {
-                                outbox_source_error(
-                                    ApplicationPhase::Ready,
-                                    "outbox channel routes could not be installed",
-                                    error,
-                                )
-                            })?;
                         let lanes: Vec<Arc<LaneRuntime>> = channel_plan
                             .lanes
                             .iter()
@@ -2943,6 +3007,7 @@ fn read_outbox_settings(
             outbox_source_error(phase, "invalid outbox configuration section", error)
         })?,
         None => {
+            #[cfg_attr(not(any(feature = "saga", feature = "saga-pgsql")), allow(unused_mut))]
             let mut settings = OutboxSettings::default();
             #[cfg(any(feature = "saga", feature = "saga-pgsql"))]
             if let Some(datasource) =

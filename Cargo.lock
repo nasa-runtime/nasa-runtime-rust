@@ -2249,7 +2249,7 @@ version = "2.0.1"
 dependencies = [
  "async-trait",
  "naaudit 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "naoutbox-mysql",
  "natx",
 ]
 
@@ -2261,7 +2261,7 @@ checksum = "29b93aa214cce626d00aed529d302839751862ceaedd249732e44e7a52a32a7d"
 dependencies = [
  "async-trait",
  "naaudit 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "naoutbox-mysql",
  "natx",
 ]
 
@@ -3353,19 +3353,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "naoutbox-mysql"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f5e6c47232fa33a57aa2a3e415f3506871fbc765844d94603e681629c29aa2c"
-dependencies = [
- "async-trait",
- "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "natx",
- "sqlx",
- "tokio",
-]
-
-[[package]]
 name = "naoutbox-pgsql"
 version = "2.0.1"
 dependencies = [
@@ -3470,7 +3457,7 @@ dependencies = [
  "naobject 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naopenapi 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "naoutbox-mysql",
  "naoutbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "napart 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-runtime 2.0.3 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3561,7 +3548,7 @@ dependencies = [
  "naobject 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naopenapi 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "naoutbox-mysql",
  "naoutbox-pgsql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "napart 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "napp",
@@ -3724,7 +3711,7 @@ dependencies = [
  "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nainbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "naoutbox-mysql",
  "nasaga-backend 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-mysql 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -3750,7 +3737,7 @@ dependencies = [
  "nainbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nainbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "naoutbox-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
- "naoutbox-mysql 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "naoutbox-mysql",
  "nasaga-backend 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-core 2.0.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "nasaga-mysql 2.0.2 (registry+https://github.com/rust-lang/crates.io-index)",
