@@ -14,8 +14,8 @@ Ready 会核对当前库的事件表引擎，无法确认时拒绝继续。业�
 
 新事件的 INSERT 显式设置 `dispatched=0`、`dead=0`、`attempts=0` 和 `dispatched_at=NULL`。
 所有追加都写入 `channel`，未分片时使用 `global`。普通追加不依赖死信时间列，已提供 `dead_at`
-的表应将该列默认值设为 `NULL`，不得带 `ON UPDATE CURRENT_TIMESTAMP`。自动更新时间会让成功行
-同时出现死信时间，受管启动会在首次投递前拒绝此结构。`append_transactional`
+的表须将该列默认值设为 `NULL`。`dispatched_at` 和已有的 `dead_at` 都须可空，且不得自动更新。
+自动赋时可能使投递或失败记录留下相互矛盾的时间，受管启动会在首次投递前拒绝此结构。`append_transactional`
 成功说明 INSERT 已执行且已登记提交后唤醒，事务仍由调用方提交。若有触发器可能改写事件，尤其是
 需要永久保留业务与事件绑定的场景，请在同库事务内按 `event_id` 回读并核对实际身份、路由、载荷
 和以上初值。缺行、身份不符或状态异常时回滚整笔业务，避免提交凭据阻止后续补发。
@@ -52,8 +52,8 @@ async fn create_order(order_id: i64) -> anyhow::Result<()> {
 不使用 Application 时，dispatcher 可通过 `dispatch_batch(publisher, limit)` 保序发布。选择
 `dispatch_batch_with_dlt(publisher, limit, max_attempts)` 时，毒丸达到阈值后移入死信，后续事件
 可以继续，这会明确放弃毒丸位置上的严格局部顺序。全表和按 lane 的死信策略均需可空的
-`dead_at`，与是否清理死信无关。独立调用方可在启动时用 `verify_outbox_dead_letter_schema_for`
-核验该列，受管计划会在 Ready 检查。
+`dead_at`，与是否清理死信无关。受管计划在 Ready 核对终态时间和 `attempts` 能否表示配置的阈值。
+独立运行者可以调用 `verify_outbox_dispatch_schema_for` 完成相同的事件表核验。
 
 Application 服务声明 `#[nasa::application("outbox")]`，并在启动钩子提交
 `OutboxApplicationPlan::new(publisher)` 后，由组件持续投递、退避、发布 readiness 和反向停机。Saga

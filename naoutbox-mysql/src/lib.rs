@@ -242,7 +242,7 @@ pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
 /// 参数说明：
 /// - `datasource`：是受管 Outbox 计划绑定的数据源。
 ///
-/// 返回：事件基表为 InnoDB、租户与通道宽度达标且死信时间不会自动更新时成功，名称、连接或结构不满足时返回脱敏错误。
+/// 返回：InnoDB 事件表的租户、通道与终态时间列符合写入合同时成功，否则返回脱敏错误。
 pub async fn verify_outbox_event_schema_for(
     datasource: impl AsRef<str>,
 ) -> Result<(), OutboxStoreError> {
@@ -262,13 +262,79 @@ pub async fn verify_outbox_dead_letter_schema_for(
 ) -> Result<(), OutboxStoreError> {
     let datasource = natx::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut conn = natx::conn_for(&datasource).await.map_err(map_err)?;
+    verify_required_dead_time_on(conn.as_mut()).await
+}
+
+/// 业务作用：在同一 MySQL 会话核对计划的通用写入、死信和计数容量合同。
+///
+/// 参数说明：
+/// - `datasource`：受管投递计划使用的数据源。
+/// - `max_attempts`：死信阈值，Block 策略传 None。
+/// - `delete_dead`：保留策略是否删除已处置的死信。
+///
+/// 返回：所选路径依赖的字段可以表示其持久状态时成功，缺列或容量不足时给出迁移提示。
+pub async fn verify_outbox_dispatch_schema_for(
+    datasource: impl AsRef<str>,
+    max_attempts: Option<u32>,
+    delete_dead: bool,
+) -> Result<(), OutboxStoreError> {
+    let datasource = natx::DatasourceRef::new(datasource).map_err(map_err)?;
+    let mut conn = natx::conn_for(&datasource).await.map_err(map_err)?;
+    verify_outbox_event_schema_on(conn.as_mut()).await?;
+    if max_attempts.is_some() || delete_dead {
+        // 首次永久拒绝和死信清理均依赖死信时刻，必须在发布任何事件前确认列存在。
+        verify_required_dead_time_on(conn.as_mut()).await?;
+    }
+    if let Some(limit) = max_attempts {
+        let counter: Option<(String, String)> = sqlx::query_as(
+            "SELECT DATA_TYPE, COLUMN_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'attempts' \
+               AND GENERATION_EXPRESSION = ''",
+        )
+        .fetch_optional(conn.as_mut())
+        .await
+        .map_err(map_err)?;
+        let supported = counter.is_some_and(|(data_type, column_type)| {
+            let unsigned = column_type.contains("unsigned");
+            let maximum = match (data_type.as_str(), unsigned) {
+                ("bigint", _) | ("int", true) => u32::MAX,
+                ("int", false) => i32::MAX as u32,
+                ("mediumint", true) => 16_777_215,
+                ("mediumint", false) => 8_388_607,
+                ("smallint", true) => u16::MAX.into(),
+                ("smallint", false) => i16::MAX as u32,
+                ("tinyint", true) => u8::MAX.into(),
+                ("tinyint", false) => i8::MAX as u32,
+                _ => 0,
+            };
+            limit > 0 && limit <= maximum
+        });
+        // 阈值不可写入时首个越界事件会反复占住队头，扩列完成前禁止启动投递。
+        if !supported {
+            return Err(OutboxStoreError::new(
+                "outbox_event.attempts cannot represent the retry budget (run outbox_attempts_capacity.up.sql)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 业务作用：确认死信路径使用的时刻列存在且只能由显式写入更新。
+///
+/// 参数说明：
+/// - `connection`：投递计划使用的数据库连接。
+///
+/// 返回：死信时间列可写且允许 NULL 时成功，否则提示补齐迁移。
+async fn verify_required_dead_time_on(
+    connection: &mut MySqlConnection,
+) -> Result<(), OutboxStoreError> {
     let columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'dead_at' \
          AND IS_NULLABLE = 'YES' AND DATA_TYPE IN ('timestamp', 'datetime') \
-         AND EXTRA NOT LIKE '%on update%'",
+         AND COLUMN_DEFAULT IS NULL AND EXTRA NOT LIKE '%on update%' AND GENERATION_EXPRESSION = ''",
     )
-    .fetch_one(conn.as_mut())
+    .fetch_one(connection)
     .await
     .map_err(map_err)?;
     // 失败处理无论是否达到阈值都要访问该列，缺失会让首个永久失败反复阻塞后续事件。
@@ -312,45 +378,65 @@ async fn verify_outbox_event_engine_on(
 /// 参数说明：
 /// - `connection`：Ready 阶段独占持有的数据库会话。
 ///
-/// 返回：InnoDB 事件基表的 tenant 和 channel 宽度达标且死信时间不会自动更新时成功，否则返回脱敏错误。
+/// 返回：InnoDB 事件基表的 tenant、channel 及终态时间列符合写入要求时成功，否则返回脱敏错误。
 async fn verify_outbox_event_schema_on(
     connection: &mut MySqlConnection,
 ) -> Result<(), OutboxStoreError> {
     // 生产库可由外部迁移建表，Ready 必须独立核验，不能假定已走过自举入口。
     verify_outbox_event_engine_on(connection).await?;
-    let (tenant_width, channel_width, automatic_dead_time): (Option<i64>, Option<i64>, i64) =
-        sqlx::query_as(
-            "SELECT MAX(IF(COLUMN_NAME = 'tenant', CHARACTER_MAXIMUM_LENGTH, NULL)), \
+    let (tenant_width, channel_width, dispatched_time, invalid_dead_time): (
+        Option<i64>,
+        Option<i64>,
+        i64,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT MAX(IF(COLUMN_NAME = 'tenant', CHARACTER_MAXIMUM_LENGTH, NULL)), \
                 MAX(IF(COLUMN_NAME = 'channel', CHARACTER_MAXIMUM_LENGTH, NULL)), \
-                COUNT(IF(COLUMN_NAME = 'dead_at' AND EXTRA LIKE '%on update%', 1, NULL)) \
+                COUNT(IF(COLUMN_NAME = 'dispatched_at' AND IS_NULLABLE = 'YES' \
+                    AND DATA_TYPE IN ('timestamp', 'datetime') \
+                    AND EXTRA NOT LIKE '%on update%' AND GENERATION_EXPRESSION = '', 1, NULL)), \
+                COUNT(IF(COLUMN_NAME = 'dead_at' AND NOT (IS_NULLABLE = 'YES' \
+                    AND DATA_TYPE IN ('timestamp', 'datetime') AND COLUMN_DEFAULT IS NULL \
+                    AND EXTRA NOT LIKE '%on update%' AND GENERATION_EXPRESSION = ''), 1, NULL)) \
          FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
-         AND COLUMN_NAME IN ('tenant', 'channel', 'dead_at')",
-        )
-        .fetch_one(connection)
-        .await
-        .map_err(map_err)?;
-    // 成功标记也会触发行级自动更新时间，制造互斥终态并导致下游反复收到同一消息。
-    if automatic_dead_time != 0 {
+         AND COLUMN_NAME IN ('tenant', 'channel', 'dispatched_at', 'dead_at')",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)?;
+    match tenant_width {
+        None => {
+            return Err(OutboxStoreError::new(
+                "outbox requires the outbox_event.tenant column (run outbox_event_tenant migration)",
+            ));
+        }
+        Some(width) if width < TENANT_COLUMN_MIN_WIDTH => {
+            return Err(OutboxStoreError::new(
+                "outbox_event.tenant must be at least VARCHAR(256) (run outbox_tenant_width migration)",
+            ));
+        }
+        Some(_) => {}
+    }
+    // 默认 global 同样显式写入 channel，按 lane 领取的索引则不属于普通写入合同。
+    if channel_width.is_none_or(|width| width < 64) {
         return Err(OutboxStoreError::new(
-            "outbox_event.dead_at must not use ON UPDATE",
+            "outbox requires outbox_event.channel of at least VARCHAR(64) (run outbox_channel_lanes migration)",
         ));
     }
-    match tenant_width {
-        None => Err(OutboxStoreError::new(
-            "outbox requires the outbox_event.tenant column (run outbox_event_tenant migration)",
-        )),
-        Some(width) if width < TENANT_COLUMN_MIN_WIDTH => {
-            Err(OutboxStoreError::new(
-                "outbox_event.tenant must be at least VARCHAR(256) (run outbox_tenant_width migration)",
-            ))
-        }
-        // 默认 global 同样显式写入 channel，按 lane 领取的索引则不属于普通写入合同。
-        Some(_) if channel_width.is_none_or(|width| width < 64) => Err(OutboxStoreError::new(
-            "outbox requires outbox_event.channel of at least VARCHAR(64) (run outbox_channel_lanes migration)",
-        )),
-        Some(_) => Ok(()),
+    // 追加已显式将 dispatched_at 写为 NULL；禁止自动更新时间，避免失败回写伪造投递时间。
+    if dispatched_time != 1 {
+        return Err(OutboxStoreError::new(
+            "outbox_event.dispatched_at must be a nullable time column without ON UPDATE",
+        ));
     }
+    if invalid_dead_time != 0 {
+        // 普通 Block 的旧结构可以没有 dead_at，因此兼容追加不引用它；已有列须以 NULL 开始。
+        return Err(OutboxStoreError::new(
+            "outbox_event.dead_at must be a nullable time column with DEFAULT NULL and without ON UPDATE",
+        ));
+    }
+    Ok(())
 }
 
 /// 租户列的最小合同宽度,与 `OutboxWriteContext`/Saga `TenantId` 的公开上界一致。
@@ -879,7 +965,10 @@ impl MySqlOutbox {
             .await
             .map_err(map_err)?;
             if width < TENANT_COLUMN_MIN_WIDTH {
-                sqlx::query(widen).execute(conn.as_mut()).await.map_err(map_err)?;
+                sqlx::query(widen)
+                    .execute(conn.as_mut())
+                    .await
+                    .map_err(map_err)?;
             }
         }
         sqlx::query(CREATE_DEAD_DISPOSAL_SQL)

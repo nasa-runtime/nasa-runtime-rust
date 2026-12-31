@@ -73,6 +73,58 @@ struct TxContext {
 /// task-local 中实际保存的事务上下文引用。
 type TxCtx = Arc<TxContext>;
 
+/// 业务作用：关键写入尚未完成时撤销当前事务的提交资格，覆盖错误、取消和展开。
+#[doc(hidden)]
+#[must_use]
+pub struct RollbackOnDrop {
+    context: Option<TxCtx>,
+}
+
+impl RollbackOnDrop {
+    /// 业务作用：在关键写入和提交后处理均已登记，或确认本轮没有改动时解除保护。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：消费本次守卫，事务已有的只回滚裁决保持有效。
+    pub fn complete(mut self) {
+        self.context = None;
+    }
+}
+
+impl Drop for RollbackOnDrop {
+    /// 业务作用：未完成的关键写入可能已在服务端生效，禁止外层单独提交业务事实。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：同步撤销提交资格，物理回滚由事务所有者负责。
+    fn drop(&mut self) {
+        if let Some(context) = &self.context {
+            // 被丢弃的写入 future 无法再执行异步补偿，必须在外层裁决前记录回滚要求。
+            let mut reason = context
+                .rollback_reason
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reason.get_or_insert_with(|| "required transaction write did not complete".to_owned());
+            context.rollback_only.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// 业务作用：为当前事务内不可部分提交的写入启用取消保护。
+///
+/// 参数说明: 无。
+///
+/// 返回：当前事务的保护守卫；没有事务时返回错误。
+#[doc(hidden)]
+pub fn rollback_on_drop() -> anyhow::Result<RollbackOnDrop> {
+    let context = CUR_TX.try_with(Clone::clone).map_err(|_| {
+        anyhow::anyhow!("rollback guard requires an ambient PostgreSQL transaction")
+    })?;
+    Ok(RollbackOnDrop {
+        context: Some(context),
+    })
+}
+
 // ── ambient 事务句柄:沿【调用栈】向下传播(scope 包住的那段 future 都能 try_with 取到)──
 //   注意:它是【任务内沿调用栈】传的,不是线程本地——async 跨线程也跟着走(tokio task_local 的语义)。
 tokio::task_local! {
@@ -1793,12 +1845,16 @@ async fn observed_conn_from(
             // 自治语句不能悄然加入外层事务，否则副作用可见性会随回滚改变。
             if mode == ConnectionMode::Never {
                 observation.reject(Rejection::TxForbidden);
-                anyhow::bail!("tx=never 的语句拒绝在 ambient 事务内执行(当前事务 datasource=`{tx_datasource}`)");
+                anyhow::bail!(
+                    "tx=never 的语句拒绝在 ambient 事务内执行(当前事务 datasource=`{tx_datasource}`)"
+                );
             }
             // 连接归属必须与事务一致，绝不能把跨库访问伪装成同一个本地事务。
             if tx_datasource != reference {
                 observation.reject(Rejection::CrossDatasource);
-                anyhow::bail!("当前事务 datasource=`{tx_datasource}` 不能获取 datasource=`{reference}` 的连接");
+                anyhow::bail!(
+                    "当前事务 datasource=`{tx_datasource}` 不能获取 datasource=`{reference}` 的连接"
+                );
             }
             let mut wait = observation.transaction_slot();
             match slot.try_lock_owned() {
@@ -1820,7 +1876,9 @@ async fn observed_conn_from(
             // 强制事务操作失去上下文时必须拒绝，不能降级到立即提交的连接。
             if mode == ConnectionMode::Mandatory {
                 observation.reject(Rejection::TxRequired);
-                anyhow::bail!("mandatory_conn_for({reference}):当前不在 #[transactional] 事务中(关键写必须在事务内)");
+                anyhow::bail!(
+                    "mandatory_conn_for({reference}):当前不在 #[transactional] 事务中(关键写必须在事务内)"
+                );
             }
             let pool = match bound_pool {
                 Some(pool) => pool,

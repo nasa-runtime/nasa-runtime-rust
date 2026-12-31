@@ -5,7 +5,7 @@
 global 或单 lane 权威。原批次入口通过 `FOR UPDATE SKIP LOCKED` 按稳定 `id` 升序领取候选，
 只确认下游已接收的成功前缀；显式聚合根轮转入口允许独立业务继续投递，同时保留失败聚合根的原头事件。
 两种读取策略均按精确 `id + event_id` 确认，复用租约、fencing 和事务内配额释放。
-回写事务在最后一次关联写入后核对成功前缀或首个失败事件的租户、通道、聚合身份、事件类型、
+回写事务在最后一次关联写入后结算延迟约束，再核对成功前缀或首个失败事件的租户、通道、聚合身份、事件类型、
 正文、追踪上下文、次数和终态时间，并复核相关账本。若触发器保留旧行或改写内容，整批回写
 回滚并返回错误。下游可能已收到消息，须按 `event_id` 去重，重试需等待原租约释放或到期。
 
@@ -41,7 +41,11 @@ async fn create_order(order_id: i64) -> anyhow::Result<()> {
 
 - 写侧固定 default 或命名 datasource；关键双写使用 `append_transactional`，缺少 ambient transaction
   或 datasource 不一致时在 SQL 前拒绝。
-- `ON CONFLICT` 只声明 `outbox_event_event_id_key`；其它约束错误不会被当成幂等追加成功。
+- 事件写入明确设置待投递初值，只有同 `event_id` 的持久内容、租户与通道一致才接受重放。
+  `ON CONFLICT` 只以完整 `event_id` 的立即唯一索引为仲裁，其它唯一约束错误继续向上传递。
+  同源追加开始后，存储失败或取消会令外层事务只可回滚。正常配额耗尽仍由调用方裁决。
+- 同源追加在最后一次关联写入后核对事件和账本，保留调用方事务的约束执行时点。部署方需要确保
+  提交时才执行的业务约束或触发器不会改写 Outbox 事件及其配额账本。
 - global dispatcher 与每个 lane 使用独立 owner 行。取得 owner 会递增 fencing token；失权 owner 不能
   标记成功、累计死信预算或执行保留删除。
 - 每条发布前都会续租并复验 fencing token；单条发布等待上限为 25 秒，超时按 `Transient` 保留重投。

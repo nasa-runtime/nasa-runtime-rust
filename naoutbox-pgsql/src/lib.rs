@@ -21,7 +21,7 @@ use naoutbox_core::{
     OutboxPublisher, OutboxRetentionPolicy, OutboxWriteContext, TENANT_QUOTA_EXCEEDED_REASON,
 };
 pub use naoutbox_core::{OutboxStoreError, RetentionRoundReport};
-use sqlx::{PgConnection, PgPool, Postgres, Row as _, Transaction};
+use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Row as _, Transaction};
 use tokio::sync::watch;
 
 const OWNER_LEASE_MS: i64 = 30 * 1_000;
@@ -395,6 +395,22 @@ async fn verify_outbox_event_schema_on(
         ],
     )
     .await?;
+    // 冲突仲裁必须覆盖完整 event_id 且立即生效，约束或索引改名不影响该合同。
+    let has_event_id_arbiter: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(i.indimmediate), FALSE) FROM pg_index i \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attname = 'event_id' \
+         WHERE i.indrelid = 'outbox_event'::regclass AND i.indisunique \
+           AND i.indisvalid AND i.indislive AND i.indpred IS NULL \
+           AND i.indnkeyatts = 1 AND i.indkey[0] = a.attnum",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    if !has_event_id_arbiter {
+        return Err(OutboxStoreError::new(
+            "outbox_event requires an immediate unique index on event_id",
+        ));
+    }
     // INTEGER 旧库只接受能表示的预算，大阈值必须先扩列，避免队头永久溢出。
     let (counter, dead_time): (bool, bool) = sqlx::query_as(
         "SELECT COUNT(*) FILTER (WHERE attname = 'attempts' AND attgenerated = '' \
@@ -653,29 +669,32 @@ impl PgOutbox {
     ///
     /// 返回：事务内写入并登记 after-commit，或事务外独立提交时成功；输入或数据库失败返回错误。
     pub async fn append(&self, event: &OutboxEvent) -> Result<(), OutboxStoreError> {
-        validate_event(event)?;
-        let transactional = natx_pgsql::in_transaction();
-        if transactional {
-            self.require_ambient_datasource()?;
+        if natx_pgsql::in_transaction() {
+            return self.append_transactional(event).await;
         }
+        validate_event(event)?;
+        let channel = channel_of(&event.aggregate_type);
         let mut connection = natx_pgsql::conn_for(&self.datasource)
             .await
             .map_err(map_err)?;
-        let inserted =
-            Self::append_on_with_tenant(connection.as_mut(), event, naoutbox_core::SYSTEM_TENANT)
-                .await?;
-        drop(connection);
-        if !inserted {
-            return Ok(());
-        }
-        if transactional {
-            // 唤醒只能跟随最外层事务的明确提交；登记失败必须向上传递，让调用方回滚本轮事件写入。
-            register_commit_notification(
-                self.datasource.as_str(),
-                channel_of(&event.aggregate_type),
-            )?;
-        } else {
-            notify_committed_append(self.datasource.as_str(), channel_of(&event.aggregate_type));
+        let mut transaction = connection.as_mut().begin().await.map_err(map_err)?;
+        // 独立追加拥有整个事务，可提前结算约束触发器，使回读覆盖数据库中的最终事件状态。
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_err)?;
+        let inserted = Self::append_on(
+            &mut transaction,
+            event,
+            naoutbox_core::SYSTEM_TENANT,
+            channel,
+            None,
+        )
+        .await?;
+        // 数据库确认提交之后才能唤醒投递，提交应答丢失时由轮询读取持久事实。
+        commit_transaction(transaction).await?;
+        if inserted {
+            notify_committed_append(self.datasource.as_str(), channel);
         }
         Ok(())
     }
@@ -685,25 +704,10 @@ impl PgOutbox {
     /// 参数说明：
     /// - `event`：必须与当前业务事实原子提交的待发布事件。
     ///
-    /// 返回：INSERT 和 after-commit 登记成功时完成；事务缺失、跨库或数据库失败返回错误。
+    /// 返回：事件核实并登记提交后唤醒时成功；写入异常或中途取消使当前事务只可回滚。
     pub async fn append_transactional(&self, event: &OutboxEvent) -> Result<(), OutboxStoreError> {
-        validate_event(event)?;
-        self.require_ambient_datasource()?;
-        let mut connection = natx_pgsql::mandatory_conn_for(&self.datasource)
+        self.append_in_ambient(event, naoutbox_core::SYSTEM_TENANT, None)
             .await
-            .map_err(map_err)?;
-        let inserted =
-            Self::append_on_with_tenant(connection.as_mut(), event, naoutbox_core::SYSTEM_TENANT)
-                .await?;
-        drop(connection);
-        if inserted {
-            // 事务提交前不开放本进程投递唤醒，避免 dispatcher 观察到尚未成为持久事实的事件。
-            register_commit_notification(
-                self.datasource.as_str(),
-                channel_of(&event.aggregate_type),
-            )?;
-        }
-        Ok(())
     }
 
     /// 业务作用：在同源事务内按受信租户上下文原子预留配额并追加事件。
@@ -712,136 +716,145 @@ impl PgOutbox {
     /// - `context`：已认证入口构造的租户上下文。
     /// - `event`：必须与业务事实原子提交的事件。
     ///
-    /// 返回：预留、事件写入和 after-commit 登记全部完成时成功；配额或数据库失败返回错误。
+    /// 返回：追加或核实重放时成功；正常耗尽配额由调用方裁决，存储失败或取消使事务只可回滚。
     pub async fn append_transactional_with_context(
         &self,
         context: &OutboxWriteContext,
         event: &OutboxEvent,
     ) -> Result<(), OutboxStoreError> {
+        self.append_in_ambient(
+            event,
+            context.tenant(),
+            outbox_tenant_quota_of(context.tenant()),
+        )
+        .await
+    }
+
+    /// 业务作用：在 ambient transaction 中持有关键写入保护，直至事件、配额与唤醒登记均已结算。
+    ///
+    /// 参数说明：
+    /// - `event`：与业务事实共同提交的事件。
+    /// - `tenant`：经当前入口确认的租户身份。
+    /// - `cap`：受信租户的已配置配额。
+    ///
+    /// 返回：核验和唤醒登记成功时允许外层按原规则裁决；未完成的写入只允许回滚。
+    async fn append_in_ambient(
+        &self,
+        event: &OutboxEvent,
+        tenant: &str,
+        cap: Option<u64>,
+    ) -> Result<(), OutboxStoreError> {
         validate_event(event)?;
         self.require_ambient_datasource()?;
+        let channel = channel_of(&event.aggregate_type);
+        // SQL 即便在 future 被丢弃后也可能于服务端生效，保护必须覆盖取连接、写入与唤醒登记。
+        let guard = natx_pgsql::rollback_on_drop().map_err(map_err)?;
         let mut connection = natx_pgsql::mandatory_conn_for(&self.datasource)
             .await
             .map_err(map_err)?;
-        let mut quota_reserved = false;
-        if let Some(cap) = outbox_tenant_quota_of(context.tenant()) {
-            let cap = i64::try_from(cap).map_err(map_err)?;
-            let already_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM outbox_event WHERE event_id = $1)",
-            )
-            .bind(&event.event_id)
-            .fetch_one(connection.as_mut())
-            .await
-            .map_err(map_err)?;
-            if already_exists {
-                return Ok(());
-            }
-            // 账本行先创建并锁定，条件自增与事件 INSERT 共享事务，配额上限不会被并发穿透。
-            sqlx::query(
-                "INSERT INTO outbox_tenant_quota (tenant_id, in_flight) VALUES ($1, 0) \
-                 ON CONFLICT (tenant_id) DO NOTHING",
-            )
-            .bind(context.tenant())
-            .execute(connection.as_mut())
-            .await
-            .map_err(map_err)?;
-            let reserved = sqlx::query(
-                "UPDATE outbox_tenant_quota SET in_flight = in_flight + 1, \
-                 updated_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
-                 WHERE tenant_id = $1 AND initialized AND in_flight < $2",
-            )
-            .bind(context.tenant())
-            .bind(cap)
-            .execute(connection.as_mut())
-            .await
-            .map_err(map_err)?;
-            if reserved.rows_affected() == 0 {
-                // 配额行锁等待期间另一事务可能已经提交同一 event_id；该请求没有新增事实，
-                // 不应被当成配额拒绝，也不能再次占用额度。
-                let already_exists: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM outbox_event WHERE event_id = $1)",
-                )
-                .bind(&event.event_id)
-                .fetch_one(connection.as_mut())
-                .await
-                .map_err(map_err)?;
-                if already_exists {
-                    return Ok(());
-                }
-                let initialized: bool = sqlx::query_scalar(
-                    "SELECT initialized FROM outbox_tenant_quota WHERE tenant_id = $1",
-                )
-                .bind(context.tenant())
-                .fetch_one(connection.as_mut())
-                .await
-                .map_err(map_err)?;
-                if !initialized {
-                    return Err(OutboxStoreError::new(
-                        "outbox tenant quota ledger is not initialized",
-                    ));
-                }
-                QUOTA_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-                return Err(OutboxStoreError::new(TENANT_QUOTA_EXCEEDED_REASON));
-            }
-            quota_reserved = true;
-        }
-        let inserted =
-            Self::append_on_with_tenant(connection.as_mut(), event, context.tenant()).await?;
-        if quota_reserved && !inserted {
-            // 重复 event_id 没有新增待投递事实，必须在同一账本行锁下撤销本轮预留，
-            // 否则幂等重放会持续吞噬租户额度并最终拒绝真实新事件。
-            sqlx::query(
-                "UPDATE outbox_tenant_quota SET in_flight = in_flight - 1, \
-                 updated_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
-                 WHERE tenant_id = $1 AND in_flight > 0",
-            )
-            .bind(context.tenant())
-            .execute(connection.as_mut())
-            .await
-            .map_err(map_err)?;
-        }
+        let result = Self::append_on(connection.as_mut(), event, tenant, channel, cap).await;
         drop(connection);
-        if inserted {
-            // 配额预留与事件写入必须先由业务事务共同提交，随后才能发布可合并的唤醒信号。
-            register_commit_notification(
-                self.datasource.as_str(),
-                channel_of(&event.aggregate_type),
-            )?;
+        match result {
+            Ok(inserted) => {
+                if inserted {
+                    // 本地投递只能在业务事务确认提交后收到唤醒。
+                    register_commit_notification(self.datasource.as_str(), channel)?;
+                }
+                guard.complete();
+                Ok(())
+            }
+            Err(error) if error.reason == TENANT_QUOTA_EXCEEDED_REASON => {
+                // 此裁决在任何写入之前作出，外层可以按业务要求继续使用事务。
+                guard.complete();
+                Err(error)
+            }
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
-    /// 业务作用：在调用方连接内幂等写入完整事件，不改变事务提交所有权。
+    /// 业务作用：锁定配额基线，在同一事务写入事件和账本，并核对两项最终事实。
     ///
     /// 参数说明：
-    /// - `connection`：ambient transaction 或独立提交路径持有的 PostgreSQL 连接。
-    /// - `event`：已通过公共边界校验的事件。
-    /// - `tenant`：受信写入上下文给出的租户；兼容入口固定传 `system`。
+    /// - `connection`：必须处于独立追加事务或调用方的 ambient transaction 内。
+    /// - `event`：已通过入口校验的事件。
+    /// - `tenant`：当前写入入口确认的租户身份。
+    /// - `channel`：按当前路由策略解析的持久通道。
+    /// - `cap`：受信租户的配额上限，缺省表示无需访问账本。
     ///
-    /// 返回：目标 `event_id` 首次写入时为 `true`，已存在时为 `false`；其它约束与数据库失败返回错误。
-    async fn append_on_with_tenant(
+    /// 返回：核实的新事件返回 true，已核实的重复事件返回 false，缺少证据或数据库异常返回错误。
+    async fn append_on(
         connection: &mut PgConnection,
         event: &OutboxEvent,
         tenant: &str,
+        channel: &str,
+        cap: Option<u64>,
     ) -> Result<bool, OutboxStoreError> {
-        let result = sqlx::query(
-            "INSERT INTO outbox_event \
-             (event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, tenant, channel) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-             ON CONFLICT ON CONSTRAINT outbox_event_event_id_key DO NOTHING",
-        )
-        .bind(&event.event_id)
-        .bind(&event.aggregate_type)
-        .bind(&event.aggregate_id)
-        .bind(&event.event_type)
-        .bind(&event.payload)
-        .bind(&event.traceparent)
-        .bind(tenant)
-        .bind(channel_of(&event.aggregate_type))
-        .execute(connection)
-        .await
-        .map_err(map_err)?;
-        Ok(result.rows_affected() == 1)
+        let mut baseline = None;
+        if let Some(cap) = cap {
+            let cap = i64::try_from(cap).map_err(map_err)?;
+            // 配额更新与投递回写采用同一锁序。先锁账本再观察事件，确保同一租户的重放不重复占用额度。
+            let before = lock_initialized_quota(connection, tenant).await?;
+            if verify_appended_event(connection, event, tenant, channel, None, false).await? {
+                return Ok(false);
+            }
+            let before = before.filter(|before| *before >= 0).ok_or_else(|| {
+                OutboxStoreError::new("outbox tenant quota ledger is not initialized or is invalid")
+            })?;
+            if before >= cap {
+                QUOTA_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+                return Err(OutboxStoreError::new(TENANT_QUOTA_EXCEEDED_REASON));
+            }
+            set_append_quota(connection, tenant, before, before + 1).await?;
+            baseline = Some(before);
+        }
+
+        let has_dead_time = event_has_dead_time(connection).await?;
+        let sql = if has_dead_time {
+            "INSERT INTO outbox_event (event_id, aggregate_type, aggregate_id, event_type, payload, \
+             traceparent, tenant, channel, dispatched, attempts, dead, dispatched_at_ms, dead_at_ms) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, 0, FALSE, NULL, NULL) \
+             ON CONFLICT (event_id) DO NOTHING RETURNING id"
+        } else {
+            "INSERT INTO outbox_event (event_id, aggregate_type, aggregate_id, event_type, payload, \
+             traceparent, tenant, channel, dispatched, attempts, dead, dispatched_at_ms) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, 0, FALSE, NULL) \
+             ON CONFLICT (event_id) DO NOTHING RETURNING id"
+        };
+        let inserted: Option<i64> = sqlx::query_scalar(sql)
+            .bind(&event.event_id)
+            .bind(&event.aggregate_type)
+            .bind(&event.aggregate_id)
+            .bind(&event.event_type)
+            .bind(&event.payload)
+            .bind(&event.traceparent)
+            .bind(tenant)
+            .bind(channel)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(map_err)?;
+
+        if let Some(before) = baseline {
+            let expected = before + i64::from(inserted.is_some());
+            if inserted.is_none() {
+                // 唯一键竞争可能在预留后才结束。只退回仍能核对的本次预留，避免覆盖账本改写。
+                set_append_quota(connection, tenant, before + 1, before).await?;
+            }
+            if lock_initialized_quota(connection, tenant).await? != Some(expected) {
+                return Err(OutboxStoreError::new(
+                    "outbox quota state was not persisted",
+                ));
+            }
+        }
+
+        // 零行也可能是触发器跳过插入。最后一次关联写入之后按稳定身份核实，新行还必须保留待投递初值。
+        if !verify_appended_event(connection, event, tenant, channel, inserted, has_dead_time)
+            .await?
+        {
+            return Err(OutboxStoreError::new(
+                "outbox append state was not persisted",
+            ));
+        }
+        Ok(inserted.is_some())
     }
 
     /// 业务作用：读取全部可投递且非死信事件数量。
@@ -1288,13 +1301,7 @@ impl PgOutbox {
         }
         // 与对账、追加保持相同锁序，跨租户按稳定顺序锁定账本。缺失基线时禁止凭空归还名额。
         for (tenant, count) in &mut releases {
-            let before: Option<i64> = sqlx::query_scalar(
-                "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = $1 AND initialized FOR UPDATE",
-            )
-            .bind(*tenant)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(map_err)?;
+            let before = lock_initialized_quota(&mut transaction, tenant).await?;
             *count = before.filter(|before| *before >= *count).ok_or_else(|| {
                 OutboxStoreError::new("outbox quota ledger cannot cover delivery")
             })? - *count;
@@ -1350,29 +1357,21 @@ impl PgOutbox {
                 .map_err(map_err)?;
             }
         }
-        // RETURNING 可返回触发器保留的旧行。最后一次跨表写入之后再核对整批状态，避免部分释放。
-        for (tenant, expected) in releases {
-            let persisted: Option<i64> = sqlx::query_scalar(
-                "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = $1 AND initialized FOR UPDATE",
-            )
-            .bind(tenant)
-            .fetch_optional(&mut *transaction)
+        // 回写事务由投递端独占，可以在最终回读前结算延迟约束，避免提交时撤销已核实的终态。
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *transaction)
             .await
             .map_err(map_err)?;
-            if persisted != Some(expected) {
+        // RETURNING 可返回触发器保留的旧行。最后一次跨表写入之后再核对整批状态，避免部分释放。
+        for (tenant, expected) in releases {
+            if lock_initialized_quota(&mut transaction, tenant).await? != Some(expected) {
                 return Err(OutboxStoreError::new(
                     "outbox quota state was not persisted",
                 ));
             }
         }
         // 普通阻塞策略可沿用没有死信时间的旧表。已有该列时，成功事件不得同时带死信时间。
-        let has_dead_time: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'outbox_event'::regclass \
-             AND attname = 'dead_at_ms' AND NOT attisdropped)",
-        )
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(map_err)?;
+        let has_dead_time = event_has_dead_time(&mut transaction).await?;
         for (row, attempts, dead) in updates {
             verify_delivery(
                 &mut transaction,
@@ -1427,6 +1426,128 @@ async fn ensure_owner(
         return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
     }
     Ok(())
+}
+
+/// 业务作用：锁定租户账本并读取已初始化的计数，为事件与配额的原子写入提供基线。
+///
+/// 参数说明：
+/// - `connection`：持有本轮写入事务的连接。
+/// - `tenant`：受信租户身份。
+///
+/// 返回：账本已初始化时返回其当前计数，缺行或未初始化返回 None，存储错误向上传递。
+async fn lock_initialized_quota(
+    connection: &mut PgConnection,
+    tenant: &str,
+) -> Result<Option<i64>, OutboxStoreError> {
+    sqlx::query_scalar(
+        "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = $1 AND initialized FOR UPDATE",
+    )
+    .bind(tenant)
+    .fetch_optional(connection)
+    .await
+    .map_err(map_err)
+}
+
+/// 业务作用：在锁定的基线上预留或退回本次追加的名额，避免覆盖其它关联写入。
+///
+/// 参数说明：
+/// - `connection`：持有账本行锁的写入事务连接。
+/// - `tenant`：已初始化账本的受信租户。
+/// - `before`：本次调整前应观察到的计数。
+/// - `after`：本次调整后应持久化的计数。
+///
+/// 返回：唯一账本行受理写入时成功，基线漂移或数据库错误时拒绝提交，最终计数由调用方复查。
+async fn set_append_quota(
+    connection: &mut PgConnection,
+    tenant: &str,
+    before: i64,
+    after: i64,
+) -> Result<(), OutboxStoreError> {
+    let updated = sqlx::query(
+        "UPDATE outbox_tenant_quota SET in_flight = $3, \
+         updated_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
+         WHERE tenant_id = $1 AND initialized AND in_flight = $2",
+    )
+    .bind(tenant)
+    .bind(before)
+    .bind(after)
+    .execute(connection)
+    .await
+    .map_err(map_err)?;
+    if updated.rows_affected() != 1 {
+        return Err(OutboxStoreError::new("outbox quota changed during append"));
+    }
+    Ok(())
+}
+
+/// 业务作用：判断可选死信时刻列是否存在，兼容仅运行 Block 的旧表。
+///
+/// 参数说明：
+/// - `connection`：与事件读写使用同一搜索路径的事务连接。
+///
+/// 返回：死信时刻列可见时为真，结构无法读取时返回错误。
+async fn event_has_dead_time(connection: &mut PgConnection) -> Result<bool, OutboxStoreError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'outbox_event'::regclass \
+         AND attname = 'dead_at_ms' AND NOT attisdropped)",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)
+}
+
+/// 业务作用：证明首写或重放所对应的持久事件身份，拒绝同一事件 ID 指向不同业务内容。
+///
+/// 参数说明：
+/// - `connection`：当前追加事务的连接。
+/// - `event`：写入方提供的完整不可变事件。
+/// - `tenant`：已确认的租户。
+/// - `channel`：解析后的持久通道。
+/// - `inserted`：新行的数据库主键，重放时为空且允许事件已推进投递状态。
+/// - `has_dead_time`：事件表是否包含可选的死信时刻列。
+///
+/// 返回：找到完全匹配的事实返回真；缺行返回假；同键内容或新行初值异常时返回错误。
+async fn verify_appended_event(
+    connection: &mut PgConnection,
+    event: &OutboxEvent,
+    tenant: &str,
+    channel: &str,
+    inserted: Option<i64>,
+    has_dead_time: bool,
+) -> Result<bool, OutboxStoreError> {
+    const VERIFY: &str = "SELECT event_id COLLATE \"C\" = $1 \
+         AND aggregate_type COLLATE \"C\" = $2 AND aggregate_id COLLATE \"C\" = $3 \
+         AND event_type COLLATE \"C\" = $4 AND payload = $5 \
+         AND traceparent COLLATE \"C\" IS NOT DISTINCT FROM $6 \
+         AND tenant COLLATE \"C\" = $7 AND channel COLLATE \"C\" = $8 \
+         AND ($9::bigint IS NULL OR (id = $9 AND NOT dispatched AND NOT dead \
+              AND attempts = 0 AND dispatched_at_ms IS NULL";
+    let dead_time = if has_dead_time {
+        " AND dead_at_ms IS NULL"
+    } else {
+        ""
+    };
+    let sql = format!("{VERIFY}{dead_time})) FROM outbox_event WHERE event_id = $1");
+    let state: Option<Option<bool>> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(&event.event_id)
+        .bind(&event.aggregate_type)
+        .bind(&event.aggregate_id)
+        .bind(&event.event_type)
+        .bind(&event.payload)
+        .bind(&event.traceparent)
+        .bind(tenant)
+        .bind(channel)
+        .bind(inserted)
+        .fetch_optional(connection)
+        .await
+        .map_err(map_err)?;
+    match state {
+        Some(Some(true)) => Ok(true),
+        None => Ok(false),
+        Some(_) => Err(OutboxStoreError::new(
+            "outbox append event does not match durable state",
+        )),
+    }
 }
 
 /// 业务作用：按领取快照核对发布内容、路由和本事务写入的终态时间，防止同一身份重投不同正文。

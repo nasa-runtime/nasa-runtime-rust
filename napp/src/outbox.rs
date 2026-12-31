@@ -272,31 +272,29 @@ async fn verify_outbox_schema(
     datasource: &str,
     plan: &OutboxApplicationPlan,
 ) -> Result<(), naoutbox_core::OutboxStoreError> {
+    let max_attempts = match plan.poison_policy {
+        OutboxPoisonPolicy::Block => None,
+        OutboxPoisonPolicy::DeadLetter {
+            max_attempts,
+        } => Some(max_attempts),
+    };
     match outbox.backend {
         #[cfg(feature = "outbox")]
         OutboxBackend::MySql => {
-            naoutbox_mysql::verify_outbox_event_schema_for(datasource).await?;
-            // 首次永久拒绝就会写入死信时刻，不能等保留清理运行才发现旧表缺列。
-            if matches!(plan.poison_policy, OutboxPoisonPolicy::DeadLetter { .. })
-                || plan
-                    .retention
+            naoutbox_mysql::verify_outbox_dispatch_schema_for(
+                datasource,
+                max_attempts,
+                plan.retention
                     .as_ref()
-                    .is_some_and(|retention| retention.policy.delete_dead)
-            {
-                naoutbox_mysql::verify_outbox_dead_letter_schema_for(datasource).await?;
-            }
+                    .is_some_and(|retention| retention.policy.delete_dead),
+            )
+            .await?;
             if plan.tenant_quotas.is_some() {
                 naoutbox_mysql::verify_outbox_tenant_quota_schema_for(datasource).await?;
             }
         }
         #[cfg(feature = "outbox-pgsql")]
         OutboxBackend::PostgreSql => {
-            let max_attempts = match plan.poison_policy {
-                OutboxPoisonPolicy::Block => None,
-                OutboxPoisonPolicy::DeadLetter {
-                    max_attempts,
-                } => Some(max_attempts),
-            };
             // PostgreSQL 的清理查询始终解析两种终态时间，必须在启动投递前一并核实。
             naoutbox_pgsql::verify_outbox_dispatch_schema_for(
                 datasource,
@@ -2183,7 +2181,7 @@ impl ApplicationComponent for OutboxComponent {
     /// 参数说明：
     /// - `context`：已完成数据库 Prepare 的本轮应用，提供封口后的用户计划与数据源目录。
     ///
-    /// 返回：写入策略已与实际后端一致时成功，来源或进程策略冲突时终止启动，不启动投递任务。
+    /// 返回：存在发布计划且写入策略与实际后端一致时成功，缺计划或策略冲突时终止启动。
     fn prepare<'a>(
         &'a mut self,
         context: &'a mut crate::PrepareContext<'_>,
@@ -2233,6 +2231,13 @@ impl ApplicationComponent for OutboxComponent {
                         ..Default::default()
                     });
                 }
+            }
+            // 登记窗口已关闭。既没有独立计划也没有受管 Saga 事务域时，禁止 DI 或 initializer 取得可能沿用旧策略的句柄。
+            if policies.is_empty() {
+                return Err(outbox_error(
+                    ApplicationPhase::Prepare,
+                    "outbox component requires a publishing plan during the application startup hook",
+                ));
             }
             // 进程策略不能按数据源隔离。必须先检查全部计划，再做不可撤销的目录安装。
             if policies.len() > 1

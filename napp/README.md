@@ -105,7 +105,8 @@ async fn main(app: Application) -> anyhow::Result<()> {
 让业务组件通过 `#[resource]` 持有默认库的写入句柄。PostgreSQL 启用 `outbox-pgsql` 后在相同阶段调用
 `app.register(nasa::outbox::pgsql::PgOutbox::new())?`，字段写 `#[resource] outbox: nasa::outbox::pgsql::PgOutbox`。
 独立投递计划在同一 UserHook 用
-`app.configure_outbox(plan)?` 提交。依赖该计划的写入从 Prepare 后的 initializer 开始。
+`app.configure_outbox(plan)?` 提交。独立 Outbox 缺少计划时在 Prepare 结束前拒绝启动，
+依赖该计划的写入从 Prepare 后的 initializer 开始。
 先在事务外准备表结构，使用 MySQL 时还要确认业务表与 `outbox_event` 都使用 InnoDB。无租户归因时在同库事务中
 调用 `append_transactional`，租户业务用 `append_transactional_with_context` 传入受信身份。
 Outbox、Saga、RedisJob 等在 Ready 发布的业务门面通过运行期 getter 取得。
