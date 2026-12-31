@@ -2239,6 +2239,29 @@ impl ApplicationComponent for OutboxComponent {
                     "outbox component requires a publishing plan during the application startup hook",
                 ));
             }
+            // 默认继承与显式名称在冻结后可能指向同一事务域，必须在 initializer 可写之前统一裁决。
+            let mut sources = std::collections::BTreeSet::new();
+            for policy in &policies {
+                if !sources.insert(policy.datasource.as_str()) {
+                    return Err(outbox_error(
+                        ApplicationPhase::Prepare,
+                        "outbox plans resolve to the same datasource_ref",
+                    ));
+                }
+            }
+            if application
+                .outbox_runtime()
+                .routes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+                .any(|datasource| !sources.contains(datasource.as_str()))
+            {
+                return Err(outbox_error(
+                    ApplicationPhase::Prepare,
+                    "outbox business publisher has no datasource publishing plan",
+                ));
+            }
             // 进程策略不能按数据源隔离。必须先检查全部计划，再做不可撤销的目录安装。
             if policies.len() > 1
                 && policies
@@ -2635,26 +2658,18 @@ async fn run_dispatch_loop(
             ApplicationState::Ready => {}
         }
 
-        let operation = async {
-            match plan.poison_policy {
-                OutboxPoisonPolicy::Block => {
-                    outbox
-                        .dispatch_batch(plan.publisher.as_ref(), settings.batch_size)
-                        .await
-                }
-                OutboxPoisonPolicy::DeadLetter {
-                    max_attempts,
-                } => {
-                    outbox
-                        .dispatch_batch_with_dlt(
-                            plan.publisher.as_ref(),
-                            settings.batch_size,
-                            max_attempts,
-                        )
-                        .await
-                }
-            }
+        let max_attempts = match plan.poison_policy {
+            OutboxPoisonPolicy::Block => None,
+            OutboxPoisonPolicy::DeadLetter {
+                max_attempts,
+            } => Some(max_attempts),
         };
+        let operation = outbox.dispatch_round(
+            plan.publisher.as_ref(),
+            None,
+            settings.batch_size,
+            max_attempts,
+        );
         let outcome = tokio::time::timeout(
             Duration::from_millis(settings.operation_timeout_ms),
             operation,
@@ -2662,7 +2677,18 @@ async fn run_dispatch_loop(
         .await;
         state.rounds.fetch_add(1, Ordering::Relaxed);
         let healthy = match outcome {
-            Ok(Ok(report)) => {
+            Ok(Ok(None)) => {
+                // 没有可用投递证据时只按固定轮询让路，保留本轮之前的健康与失败状态。
+                wait_for_next_round(
+                    &mut application_states,
+                    &mut committed_appends,
+                    settings.poll_interval_ms,
+                    false,
+                )
+                .await;
+                continue;
+            }
+            Ok(Ok(Some(report))) => {
                 state
                     .published
                     .fetch_add(report.published as u64, Ordering::Relaxed);
@@ -2752,31 +2778,18 @@ async fn run_lane_dispatch_loop(
             ApplicationState::Ready => {}
         }
 
-        let operation = async {
-            match poison_policy {
-                OutboxPoisonPolicy::Block => {
-                    outbox
-                        .dispatch_batch_channel(
-                            publisher.as_ref(),
-                            &lane.channel,
-                            settings.batch_size,
-                        )
-                        .await
-                }
-                OutboxPoisonPolicy::DeadLetter {
-                    max_attempts,
-                } => {
-                    outbox
-                        .dispatch_batch_channel_with_dlt(
-                            publisher.as_ref(),
-                            &lane.channel,
-                            settings.batch_size,
-                            max_attempts,
-                        )
-                        .await
-                }
-            }
+        let max_attempts = match poison_policy {
+            OutboxPoisonPolicy::Block => None,
+            OutboxPoisonPolicy::DeadLetter {
+                max_attempts,
+            } => Some(max_attempts),
         };
+        let operation = outbox.dispatch_round(
+            publisher.as_ref(),
+            Some(&lane.channel),
+            settings.batch_size,
+            max_attempts,
+        );
         let outcome = tokio::time::timeout(
             Duration::from_millis(settings.operation_timeout_ms),
             operation,
@@ -2784,7 +2797,18 @@ async fn run_lane_dispatch_loop(
         .await;
         state.rounds.fetch_add(1, Ordering::Relaxed);
         let healthy = match outcome {
-            Ok(Ok(report)) => {
+            Ok(Ok(None)) => {
+                // 没有可用投递证据时只按固定轮询让路，保留本轮之前的健康与失败状态。
+                wait_for_next_round(
+                    &mut application_states,
+                    &mut committed_appends,
+                    settings.poll_interval_ms,
+                    false,
+                )
+                .await;
+                continue;
+            }
+            Ok(Ok(Some(report))) => {
                 state
                     .published
                     .fetch_add(report.published as u64, Ordering::Relaxed);

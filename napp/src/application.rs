@@ -2619,7 +2619,7 @@ impl Application {
     ///
     /// - `publisher`：负责下游投递及确认的共享实现，失败须区分可重试和永久拒绝。
     ///
-    /// 返回：UserHook 内登记成功；重复、非法名称或覆盖 Saga 保留协议均拒绝。Ready 核对对应计划存在，封口后不可变更。
+    /// 返回：UserHook 内登记成功；重复、非法名称或覆盖 Saga 保留协议均拒绝。Prepare 核对独立或受管 Saga 计划的事务域，Ready 在移交投递前复验。
     /// 业务目标继承计划的顺序、毒丸与重试策略；瞬态故障应返回 `OutboxPublishError::transient`。
     #[cfg(any(feature = "outbox", feature = "outbox-pgsql"))]
     pub fn register_outbox_publisher(

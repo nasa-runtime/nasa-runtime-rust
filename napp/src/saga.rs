@@ -4858,10 +4858,11 @@ pub(crate) fn managed_outbox_datasources(
     let role = settings
         .role
         .ok_or_else(|| saga_error(phase, "saga.role is required"))?;
-    Ok(role_datasource_refs(&settings, role, phase)?
+    // 多个 Saga 绑定可共用同一发布计划，Prepare 按该计划的事务域计一次，和 Ready 的移交口径一致。
+    let datasources: BTreeSet<_> = role_datasource_refs(&settings, role, phase)?
         .into_iter()
-        .map(str::to_owned)
-        .collect())
+        .collect();
+    Ok(datasources.into_iter().map(str::to_owned).collect())
 }
 
 /// 业务作用：识别无需本地事务域的 managed direct client，使隐式 DB 与 Outbox 生命周期保持无副作用。

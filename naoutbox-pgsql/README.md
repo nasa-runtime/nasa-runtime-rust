@@ -42,6 +42,7 @@ async fn create_order(order_id: i64) -> anyhow::Result<()> {
 - 写侧固定 default 或命名 datasource；关键双写使用 `append_transactional`，缺少 ambient transaction
   或 datasource 不一致时在 SQL 前拒绝。
 - 事件写入明确设置待投递初值，只有同 `event_id` 的持久内容、租户与通道一致才接受重放。
+  追加事务按事件身份串行核实已存事实；新写入必须由 INSERT 返回行身份并核实初值。
   `ON CONFLICT` 只以完整 `event_id` 的立即唯一索引为仲裁，其它唯一约束错误继续向上传递。
   同源追加开始后，存储失败或取消会令外层事务只可回滚。正常配额耗尽仍由调用方裁决。
 - 同源追加在最后一次关联写入后核对事件和账本，保留调用方事务的约束执行时点。部署方需要确保
@@ -108,6 +109,8 @@ Application 的受管 dispatcher 不会自动切换到该策略，使用者须�
   `verify_outbox_dispatch_schema_for(datasource, max_attempts, retention)`，其中 `None` 表示阻塞模式，
   `retention` 传入 `Some(&policy)` 或 `None`。投递依赖 `outbox_dispatch_owner` 的租约与 fencing 列，
   清理死信还需要 `outbox_dead_disposal` 记录处置凭据。启用配额时还需调用 `verify_outbox_tenant_quota_schema_for`。
+  `outbox_dispatch_owner` 需要 `(owner_role, lane)` 的立即唯一索引，事件表需要可生成的 `BIGINT id`
+  以及可保存 epoch 毫秒的 `BIGINT` 时间列，终态时间列必须可空。
 
 本 crate 不读取 Application YAML，也不自行启动后台任务。standalone 宿主需要显式初始化
 `natx-pgsql` registry、安装冻结策略并拥有 dispatcher 生命周期；通过 `nasa` 同时开启 `application` 与

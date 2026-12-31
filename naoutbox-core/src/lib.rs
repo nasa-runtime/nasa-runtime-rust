@@ -508,6 +508,19 @@ pub struct DispatchReport {
 }
 
 impl DispatchReport {
+    /// 业务作用：兼容只记录已领取事件的调用方，提供无候选的批次报告。
+    ///
+    /// 参数说明: 无。
+    ///
+    /// 返回：计数为零且没有发布错误的报告。
+    pub fn empty() -> Self {
+        Self {
+            published: 0,
+            total: 0,
+            first_error: None,
+        }
+    }
+
     /// 业务作用：是否整批投递完成。
     ///
     /// 参数说明: 无。
@@ -738,6 +751,35 @@ pub trait DurableOutboxDispatch: Send + Sync {
         limit: u32,
         max_attempts: u32,
     ) -> Result<DispatchReport, OutboxStoreError>;
+
+    /// 业务作用：执行可辨别投递权威的轮次，使健康观测只依赖实际接管后的结果。
+    ///
+    /// 参数说明：
+    /// - `publisher`：下游发布端。
+    /// - `channel`：缺省时竞争全表投递权威，有值时只竞争对应 lane。
+    /// - `limit`：本轮最多领取的事件数。
+    /// - `max_attempts`：有值时启用确定性死信预算。
+    ///
+    /// 返回：实际投递或确认空队列时返回 Some 报告，本轮无法领取或确认时返回 None。
+    /// 默认实现沿用既有投递接口，能区分权威的后端应覆盖本方法。
+    async fn dispatch_round(
+        &self,
+        publisher: &(dyn OutboxPublisher + Sync),
+        channel: Option<&str>,
+        limit: u32,
+        max_attempts: Option<u32>,
+    ) -> Result<Option<DispatchReport>, OutboxStoreError> {
+        match (channel, max_attempts) {
+            (None, None) => self.dispatch_batch(publisher, limit).await,
+            (None, Some(max)) => self.dispatch_batch_with_dlt(publisher, limit, max).await,
+            (Some(channel), None) => self.dispatch_batch_channel(publisher, channel, limit).await,
+            (Some(channel), Some(max)) => {
+                self.dispatch_batch_channel_with_dlt(publisher, channel, limit, max)
+                    .await
+            }
+        }
+        .map(Some)
+    }
 
     /// 业务作用：读取单个 lane 的可投递且非死信积压数。
     ///

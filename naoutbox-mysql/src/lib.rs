@@ -402,7 +402,7 @@ async fn verify_outbox_event_schema_on(
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
          AND COLUMN_NAME IN ('tenant', 'channel', 'dispatched_at', 'dead_at')",
     )
-    .fetch_one(connection)
+    .fetch_one(&mut *connection)
     .await
     .map_err(map_err)?;
     match tenant_width {
@@ -434,6 +434,79 @@ async fn verify_outbox_event_schema_on(
         // 普通 Block 的旧结构可以没有 dead_at，因此兼容追加不引用它；已有列须以 NULL 开始。
         return Err(OutboxStoreError::new(
             "outbox_event.dead_at must be a nullable time column with DEFAULT NULL and without ON UPDATE",
+        ));
+    }
+    verify_outbox_event_storage_on(connection).await
+}
+
+/// 业务作用：校验写入所需列和投递读取使用的主键、事件身份仲裁，避免接流后留下无法领取的事件。
+///
+/// 参数说明：
+/// - `connection`：与事件写入和投递绑定同一数据库的会话。
+///
+/// 返回：主键可生成并按 i64 解码、事件唯一性完整且必要列可用时成功，否则指出不兼容的结构。
+async fn verify_outbox_event_storage_on(
+    connection: &mut MySqlConnection,
+) -> Result<(), OutboxStoreError> {
+    let id: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'id' \
+           AND IS_NULLABLE = 'NO' AND EXTRA LIKE '%auto_increment%' \
+           AND DATA_TYPE IN ('tinyint', 'smallint', 'mediumint', 'int', 'bigint') \
+           AND COLUMN_TYPE NOT LIKE '%unsigned%'",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    if id != 1 {
+        return Err(OutboxStoreError::new(
+            "outbox_event.id must be a signed AUTO_INCREMENT integer for dispatch",
+        ));
+    }
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
+           AND (COLUMN_NAME = 'created_at' AND COLUMN_DEFAULT IS NOT NULL \
+             OR COLUMN_NAME <> 'created_at' AND GENERATION_EXPRESSION = '' \
+                 AND (COLUMN_NAME <> 'traceparent' OR IS_NULLABLE = 'YES') \
+                 AND (COLUMN_NAME <> 'attempts' OR DATA_TYPE IN ('tinyint','smallint','mediumint','int','bigint')))",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    for column in [
+        "event_id",
+        "aggregate_type",
+        "aggregate_id",
+        "event_type",
+        "payload",
+        "traceparent",
+        "attempts",
+        "dispatched",
+        "dead",
+        "created_at",
+    ] {
+        if !columns.iter().any(|name| name == column) {
+            return Err(OutboxStoreError::new(format!(
+                "outbox_event.{column} is missing or incompatible with insert and dispatch",
+            )));
+        }
+    }
+    // 唯一前缀、联合唯一键及生成表达式均无法替代完整 event_id 仲裁；索引名可以调整。
+    let (primary, unique_event): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(IF(index_name = 'PRIMARY' AND column_name = 'id', 1, NULL)), \
+                COUNT(IF(column_name = 'event_id', 1, NULL)) \
+         FROM (SELECT INDEX_NAME AS index_name, MAX(COLUMN_NAME) AS column_name \
+               FROM information_schema.STATISTICS \
+               WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND NON_UNIQUE = 0 \
+               GROUP BY INDEX_NAME HAVING COUNT(*) = 1 AND COUNT(SUB_PART) = 0) AS full_unique",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)?;
+    if primary != 1 || unique_event == 0 {
+        return Err(OutboxStoreError::new(
+            "outbox_event requires a single-column id primary key and a full single-column unique index on event_id",
         ));
     }
     Ok(())
@@ -576,7 +649,7 @@ const CREATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox_event ( \
      dead TINYINT NOT NULL DEFAULT 0, \
      dead_at TIMESTAMP(6) NULL, \
      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, \
-     dispatched_at TIMESTAMP NULL, \
+     dispatched_at TIMESTAMP(6) NULL, \
      PRIMARY KEY (id), \
      UNIQUE KEY uk_event_id (event_id), \
      KEY idx_dispatchable (dispatched, dead, id), \
@@ -1308,22 +1381,9 @@ impl MySqlOutbox {
     where
         P: OutboxPublisher + ?Sized,
     {
-        let Some(mut dispatch_claim) = self.try_claim_dispatcher().await? else {
-            return Ok(DispatchReport {
-                published: 0,
-                total: 0,
-                first_error: None,
-            });
-        };
-        let pending = Self::poll_pending(dispatch_claim.connection(), limit).await?;
-        let events: Vec<OutboxEvent> = pending.iter().map(|row| row.event.clone()).collect();
-        let report = dispatch_in_order(&events, publisher).await;
-        if report.published > 0 {
-            Self::mark_dispatched_exact(dispatch_claim.connection(), &pending[..report.published])
-                .await?;
-        }
-        dispatch_claim.release().await;
-        Ok(report)
+        self.dispatch_inner(publisher, None, limit, None)
+            .await
+            .map(|report| report.unwrap_or_else(DispatchReport::empty))
     }
 
     /// 业务作用：在保序投递之上累计首个失败事件的预算，达到阈值后将其移入本地死信集合。
@@ -1350,43 +1410,73 @@ impl MySqlOutbox {
     where
         P: OutboxPublisher + ?Sized,
     {
-        if max_attempts == 0 {
+        self.dispatch_inner(publisher, None, limit, Some(max_attempts))
+            .await
+            .map(|report| report.unwrap_or_else(DispatchReport::empty))
+    }
+
+    /// 业务作用：统一全表与 lane 的 claim、发布及首失败裁决，并保留是否取得权威的证据。
+    ///
+    /// 参数说明：
+    /// - `publisher`：至少一次投递的下游接收端。
+    /// - `channel`：独立 lane 名，缺省表示全表投递。
+    /// - `limit`：本轮最多领取的事件数。
+    /// - `max_attempts`：有值时只对确定性拒绝累计死信预算。
+    ///
+    /// 返回：未取得 claim 时返回 None，取得 claim 后返回 Some 报告，存储或配置异常返回错误。
+    async fn dispatch_inner<P>(
+        &self,
+        publisher: &P,
+        channel: Option<&str>,
+        limit: u32,
+        max_attempts: Option<u32>,
+    ) -> Result<Option<DispatchReport>, OutboxStoreError>
+    where
+        P: OutboxPublisher + ?Sized,
+    {
+        if max_attempts == Some(0) {
             return Err(OutboxStoreError::new(
                 "max_attempts must be greater than zero",
             ));
         }
-        let Some(mut dispatch_claim) = self.try_claim_dispatcher().await? else {
-            return Ok(DispatchReport {
-                published: 0,
-                total: 0,
-                first_error: None,
-            });
+        if channel.is_some_and(|channel| !valid_channel_name(channel)) {
+            return Err(OutboxStoreError::new("invalid outbox channel name"));
+        }
+        // 获取全表或 lane 的独占会话后才领取事件，让路的轮次没有恢复投递的证据。
+        let claim = match channel {
+            Some(channel) => self.try_claim_channel(channel).await?,
+            None => self.try_claim_dispatcher().await?,
         };
-        let pending = Self::poll_pending(dispatch_claim.connection(), limit).await?;
+        let Some(mut claim) = claim else {
+            return Ok(None);
+        };
+        let pending = match channel {
+            Some(channel) => Self::poll_pending_channel(claim.connection(), channel, limit).await?,
+            None => Self::poll_pending(claim.connection(), limit).await?,
+        };
         let events: Vec<OutboxEvent> = pending.iter().map(|row| row.event.clone()).collect();
         let report = dispatch_in_order(&events, publisher).await;
         if report.published > 0 {
-            Self::mark_dispatched_exact(dispatch_claim.connection(), &pending[..report.published])
+            Self::mark_dispatched_exact(claim.connection(), &pending[..report.published]).await?;
+        }
+        // 远端结果不明时保留原待投递事件，只有确定性拒绝才计入死信预算。
+        if let Some(max_attempts) = max_attempts {
+            if report
+                .first_error
+                .as_ref()
+                .is_some_and(|error| !error.is_transient())
+                && report.published < pending.len()
+            {
+                Self::record_failed_attempt(
+                    claim.connection(),
+                    &pending[report.published],
+                    max_attempts,
+                )
                 .await?;
+            }
         }
-        // 首个确定性失败行在数据库事务内累计尝试并确认实际状态。
-        // 瞬态/结果不确定失败豁免死信预算:消息保留待投递,不计 attempts 不标死——
-        // 远端可能已提交,离开投递流等于放弃后续收敛。只有确定性失败进入预算裁决。
-        if report
-            .first_error
-            .as_ref()
-            .is_some_and(|error| !error.is_transient())
-            && report.published < pending.len()
-        {
-            Self::record_failed_attempt(
-                dispatch_claim.connection(),
-                &pending[report.published],
-                max_attempts,
-            )
-            .await?;
-        }
-        dispatch_claim.release().await;
-        Ok(report)
+        claim.release().await;
+        Ok(Some(report))
     }
 
     /// 业务作用：读取本地死信集合数量，供毒丸策略告警和人工恢复决策使用。
@@ -1608,7 +1698,7 @@ impl MySqlOutbox {
         let dead_time = has_dead_time(&mut tx).await?;
         for row in rows {
             let result = sqlx::query(
-                "UPDATE outbox_event SET dispatched = 1, dispatched_at = CURRENT_TIMESTAMP \
+                "UPDATE outbox_event SET dispatched = 1, dispatched_at = CURRENT_TIMESTAMP(6) \
                  WHERE dispatched = 0 AND dead = 0 AND dispatched_at IS NULL AND id = ? AND attempts = ? \
                  AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
                  AND CAST(tenant AS BINARY) = CAST(? AS BINARY)",
@@ -1832,24 +1922,9 @@ impl MySqlOutbox {
     where
         P: OutboxPublisher + ?Sized,
     {
-        if !valid_channel_name(channel) {
-            return Err(OutboxStoreError::new("invalid outbox channel name"));
-        }
-        let Some(mut claim) = self.try_claim_channel(channel).await? else {
-            return Ok(DispatchReport {
-                published: 0,
-                total: 0,
-                first_error: None,
-            });
-        };
-        let pending = Self::poll_pending_channel(claim.connection(), channel, limit).await?;
-        let events: Vec<OutboxEvent> = pending.iter().map(|row| row.event.clone()).collect();
-        let report = dispatch_in_order(&events, publisher).await;
-        if report.published > 0 {
-            Self::mark_dispatched_exact(claim.connection(), &pending[..report.published]).await?;
-        }
-        claim.release().await;
-        Ok(report)
+        self.dispatch_inner(publisher, Some(channel), limit, None)
+            .await
+            .map(|report| report.unwrap_or_else(DispatchReport::empty))
     }
 
     /// 业务作用：单 lane 的毒丸死信投递变体——首失败行计预算,达到上限移入死信,
@@ -1872,44 +1947,9 @@ impl MySqlOutbox {
     where
         P: OutboxPublisher + ?Sized,
     {
-        if max_attempts == 0 {
-            return Err(OutboxStoreError::new(
-                "max_attempts must be greater than zero",
-            ));
-        }
-        if !valid_channel_name(channel) {
-            return Err(OutboxStoreError::new("invalid outbox channel name"));
-        }
-        let Some(mut claim) = self.try_claim_channel(channel).await? else {
-            return Ok(DispatchReport {
-                published: 0,
-                total: 0,
-                first_error: None,
-            });
-        };
-        let pending = Self::poll_pending_channel(claim.connection(), channel, limit).await?;
-        let events: Vec<OutboxEvent> = pending.iter().map(|row| row.event.clone()).collect();
-        let report = dispatch_in_order(&events, publisher).await;
-        if report.published > 0 {
-            Self::mark_dispatched_exact(claim.connection(), &pending[..report.published]).await?;
-        }
-        // 瞬态/结果不确定失败豁免死信预算:消息保留待投递,不计 attempts 不标死——
-        // 远端可能已提交,离开投递流等于放弃后续收敛。只有确定性失败进入预算裁决。
-        if report
-            .first_error
-            .as_ref()
-            .is_some_and(|error| !error.is_transient())
-            && report.published < pending.len()
-        {
-            Self::record_failed_attempt(
-                claim.connection(),
-                &pending[report.published],
-                max_attempts,
-            )
-            .await?;
-        }
-        claim.release().await;
-        Ok(report)
+        self.dispatch_inner(publisher, Some(channel), limit, Some(max_attempts))
+            .await
+            .map(|report| report.unwrap_or_else(DispatchReport::empty))
     }
 
     /// 业务作用：读取单个 lane 仍可投递的事件数量，供按 lane 的积压观测。
@@ -1977,6 +2017,26 @@ impl DurableOutboxAppend for MySqlOutbox {
 
 #[async_trait::async_trait]
 impl DurableOutboxDispatch for MySqlOutbox {
+    /// 业务作用：为受管健康观测区分实际投递轮次和未取得独占权威的让路。
+    ///
+    /// 参数说明：
+    /// - `publisher`：下游接收端。
+    /// - `channel`：独立 lane，缺省时按全表投递。
+    /// - `limit`：本轮最大领取数。
+    /// - `max_attempts`：启用死信时的失败预算。
+    ///
+    /// 返回：未取得权威时返回 None；实际轮次返回 Some 报告；参数非法或存储失败返回错误。
+    async fn dispatch_round(
+        &self,
+        publisher: &(dyn OutboxPublisher + Sync),
+        channel: Option<&str>,
+        limit: u32,
+        max_attempts: Option<u32>,
+    ) -> Result<Option<DispatchReport>, OutboxStoreError> {
+        self.dispatch_inner(publisher, channel, limit, max_attempts)
+            .await
+    }
+
     /// 业务作用：从本数据源已提交事件计算指定合同的最老排队时间。
     ///
     /// 参数说明：

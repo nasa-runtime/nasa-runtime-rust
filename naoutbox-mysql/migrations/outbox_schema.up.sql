@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS outbox_event (
     dead TINYINT NOT NULL DEFAULT 0,
     dead_at TIMESTAMP(6) NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    dispatched_at TIMESTAMP NULL,
+    dispatched_at TIMESTAMP(6) NULL,
     PRIMARY KEY (id),
     UNIQUE KEY uk_event_id (event_id),
     KEY idx_dispatchable (dispatched, dead, id),
