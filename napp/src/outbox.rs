@@ -250,15 +250,10 @@ impl OutboxWritePolicy {
                 self.routes.unwrap_or_default(),
             ),
             #[cfg(feature = "outbox-pgsql")]
-            OutboxBackend::PostgreSql => {
-                if let Some(quotas) = self.quotas {
-                    naoutbox_pgsql::install_outbox_tenant_quotas(quotas)?;
-                }
-                if let Some(routes) = self.routes {
-                    naoutbox_pgsql::install_channel_routes(routes)?;
-                }
-                Ok(())
-            }
+            OutboxBackend::PostgreSql => naoutbox_pgsql::install_outbox_write_policy(
+                self.quotas.unwrap_or_default(),
+                self.routes.unwrap_or_default(),
+            ),
         }
     }
 }
@@ -296,7 +291,19 @@ async fn verify_outbox_schema(
         }
         #[cfg(feature = "outbox-pgsql")]
         OutboxBackend::PostgreSql => {
-            naoutbox_pgsql::verify_outbox_event_schema_for(datasource).await?;
+            let max_attempts = match plan.poison_policy {
+                OutboxPoisonPolicy::Block => None,
+                OutboxPoisonPolicy::DeadLetter {
+                    max_attempts,
+                } => Some(max_attempts),
+            };
+            // PostgreSQL 的清理查询始终解析两种终态时间，必须在启动投递前一并核实。
+            naoutbox_pgsql::verify_outbox_dispatch_schema_for(
+                datasource,
+                max_attempts,
+                plan.retention.as_ref().map(|retention| &retention.policy),
+            )
+            .await?;
             if plan.tenant_quotas.is_some() {
                 naoutbox_pgsql::verify_outbox_tenant_quota_schema_for(datasource).await?;
             }

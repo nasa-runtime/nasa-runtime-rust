@@ -5,6 +5,9 @@
 global 或单 lane 权威。原批次入口通过 `FOR UPDATE SKIP LOCKED` 按稳定 `id` 升序领取候选，
 只确认下游已接收的成功前缀；显式聚合根轮转入口允许独立业务继续投递，同时保留失败聚合根的原头事件。
 两种读取策略均按精确 `id + event_id` 确认，复用租约、fencing 和事务内配额释放。
+回写事务在最后一次关联写入后核对成功前缀或首个失败事件的租户、通道、聚合身份、事件类型、
+正文、追踪上下文、次数和终态时间，并复核相关账本。若触发器保留旧行或改写内容，整批回写
+回滚并返回错误。下游可能已收到消息，须按 `event_id` 去重，重试需等待原租约释放或到期。
 
 ## 初始化与使用
 
@@ -74,7 +77,10 @@ Application 的受管 dispatcher 不会自动切换到该策略，使用者须�
 
 ## lane、配额与保留
 
-lane 路由和租户配额都是显式安装的进程级冻结策略。未安装路由时全部事件进入 `global`；列入配额的租户
+受管应用在 UserHook 登记计划，Prepare 在 DI 工厂和 initializer 前一起核对并安装两项策略。
+独立宿主可在开放写入前调用 `install_outbox_write_policy(quotas, routes)`。任一项非空时冻结两项，
+启动失败后同进程也须重放原内容。省略非空项或换值会导致整份计划被拒绝，拒绝不会部分安装新配置。
+未安装路由时全部事件进入 `global`。未设配额的租户投递和死信无需访问账本。列入配额的租户
 必须先在同源事务中完成账本对账，再使用 `append_transactional_with_context` 和受信租户上下文
 原子预留名额；兼容写入入口不承担该预留。投递或进入死信与名额释放同事务提交。
 同一 `event_id` 的幂等追加不新增待投递事实、不重复占用配额，也不产生无效提交唤醒。
@@ -87,6 +93,17 @@ lane 路由和租户配额都是显式安装的进程级冻结策略。未安装
 
 生产结构由 migration 创建；`ensure_schema` 只用于显式自举。时间统一存 epoch milliseconds，业务布尔
 使用 PostgreSQL `BOOLEAN`，payload 使用 `BYTEA`。
+
+- 新库使用 `migrations/create_outbox.sql`。通用写入需要 `tenant` 和 `channel`，即使不分片也要提供通道列。
+- 死信策略或保留清理需要可空的 `dead_at_ms BIGINT`。即使只清理成功行，候选查询仍会解析该列。
+  普通阻塞模式且未启用清理时可以省略该列。
+- 新表的 `attempts BIGINT` 支持全部正数 `u32` 死信阈值。存量 `INTEGER` 列仅支持不超过 2147483647 的阈值。
+  提高预算前先停写、暂停投递并备份，在维护窗口执行 `migrations/widen_outbox_attempts.sql`。
+  扩列需要独占表锁，可能重写表。核实计数及非负约束后再恢复流量，自举不会自动扩列。
+- 受管应用在 Ready 核对上述依赖。独立应用可在首轮投递前调用
+  `verify_outbox_dispatch_schema_for(datasource, max_attempts, retention)`，其中 `None` 表示阻塞模式，
+  `retention` 传入 `Some(&policy)` 或 `None`。投递依赖 `outbox_dispatch_owner` 的租约与 fencing 列，
+  清理死信还需要 `outbox_dead_disposal` 记录处置凭据。启用配额时还需调用 `verify_outbox_tenant_quota_schema_for`。
 
 本 crate 不读取 Application YAML，也不自行启动后台任务。standalone 宿主需要显式初始化
 `natx-pgsql` registry、安装冻结策略并拥有 dispatcher 生命周期；通过 `nasa` 同时开启 `application` 与

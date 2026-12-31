@@ -232,7 +232,7 @@ fn tenant_quotas_enabled() -> bool {
 ///
 /// 参数说明: 无。
 ///
-/// 返回：事件表为 InnoDB 基表且租户与通道列宽度达标时成功，结构不符或读取失败时返回脱敏错误。
+/// 返回：事件基表为 InnoDB、租户与通道宽度达标且死信时间不会自动更新时成功，结构不符或读取失败时返回脱敏错误。
 pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
     verify_outbox_event_schema_for(natx::DEFAULT_DATASOURCE).await
 }
@@ -242,7 +242,7 @@ pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
 /// 参数说明：
 /// - `datasource`：是受管 Outbox 计划绑定的数据源。
 ///
-/// 返回：事件表为 InnoDB 基表且租户与通道列宽度达标时成功，名称、连接或结构不满足时返回脱敏错误。
+/// 返回：事件基表为 InnoDB、租户与通道宽度达标且死信时间不会自动更新时成功，名称、连接或结构不满足时返回脱敏错误。
 pub async fn verify_outbox_event_schema_for(
     datasource: impl AsRef<str>,
 ) -> Result<(), OutboxStoreError> {
@@ -256,7 +256,7 @@ pub async fn verify_outbox_event_schema_for(
 /// 参数说明：
 /// - `datasource`：投递计划实际绑定的数据源。
 ///
-/// 返回：当前库存在可空的死信时间列时成功，缺列或类型不兼容时提示迁移，连接失败时返回脱敏错误。
+/// 返回：当前库存在可空且不会自动更新的死信时间列时成功，缺列或类型不兼容时提示迁移，连接失败时返回脱敏错误。
 pub async fn verify_outbox_dead_letter_schema_for(
     datasource: impl AsRef<str>,
 ) -> Result<(), OutboxStoreError> {
@@ -265,7 +265,8 @@ pub async fn verify_outbox_dead_letter_schema_for(
     let columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'dead_at' \
-         AND IS_NULLABLE = 'YES' AND DATA_TYPE IN ('timestamp', 'datetime')",
+         AND IS_NULLABLE = 'YES' AND DATA_TYPE IN ('timestamp', 'datetime') \
+         AND EXTRA NOT LIKE '%on update%'",
     )
     .fetch_one(conn.as_mut())
     .await
@@ -311,22 +312,30 @@ async fn verify_outbox_event_engine_on(
 /// 参数说明：
 /// - `connection`：Ready 阶段独占持有的数据库会话。
 ///
-/// 返回：InnoDB 事件基表的 tenant 和 channel 列存在且宽度达标时成功，否则返回脱敏错误。
+/// 返回：InnoDB 事件基表的 tenant 和 channel 宽度达标且死信时间不会自动更新时成功，否则返回脱敏错误。
 async fn verify_outbox_event_schema_on(
     connection: &mut MySqlConnection,
 ) -> Result<(), OutboxStoreError> {
     // 生产库可由外部迁移建表，Ready 必须独立核验，不能假定已走过自举入口。
     verify_outbox_event_engine_on(connection).await?;
-    let (tenant_width, channel_width): (Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT MAX(IF(COLUMN_NAME = 'tenant', CHARACTER_MAXIMUM_LENGTH, NULL)), \
-                MAX(IF(COLUMN_NAME = 'channel', CHARACTER_MAXIMUM_LENGTH, NULL)) \
+    let (tenant_width, channel_width, automatic_dead_time): (Option<i64>, Option<i64>, i64) =
+        sqlx::query_as(
+            "SELECT MAX(IF(COLUMN_NAME = 'tenant', CHARACTER_MAXIMUM_LENGTH, NULL)), \
+                MAX(IF(COLUMN_NAME = 'channel', CHARACTER_MAXIMUM_LENGTH, NULL)), \
+                COUNT(IF(COLUMN_NAME = 'dead_at' AND EXTRA LIKE '%on update%', 1, NULL)) \
          FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
-         AND COLUMN_NAME IN ('tenant', 'channel')",
-    )
-    .fetch_one(connection)
-    .await
-    .map_err(map_err)?;
+         AND COLUMN_NAME IN ('tenant', 'channel', 'dead_at')",
+        )
+        .fetch_one(connection)
+        .await
+        .map_err(map_err)?;
+    // 成功标记也会触发行级自动更新时间，制造互斥终态并导致下游反复收到同一消息。
+    if automatic_dead_time != 0 {
+        return Err(OutboxStoreError::new(
+            "outbox_event.dead_at must not use ON UPDATE",
+        ));
+    }
     match tenant_width {
         None => Err(OutboxStoreError::new(
             "outbox requires the outbox_event.tenant column (run outbox_event_tenant migration)",
@@ -496,9 +505,85 @@ const CREATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox_event ( \
 #[derive(Debug, Clone)]
 struct PendingRow {
     id: i64,
+    channel: String,
     /// 成功回写只能保留领取时的失败历史，不能接受触发器或其它写入方改动计数。
     attempts: i64,
     event: OutboxEvent,
+}
+
+/// 事务最终应保存的事件。受信追加的租户取自上下文，投递结果的租户和通道取自领取快照。
+struct ExpectedEvent<'a> {
+    id: i64,
+    event: &'a OutboxEvent,
+    tenant: &'a str,
+    channel: &'a str,
+    attempts: i64,
+    dispatched: bool,
+    /// 仅阻塞策略使用的旧表允许缺少死信时间列。
+    dead: Option<bool>,
+}
+
+impl ExpectedEvent<'_> {
+    /// 业务作用：在最后一条可能触发跨表写入的语句之后，按字节复核事件内容与投递状态。
+    ///
+    /// 参数说明：
+    /// - `connection`：仍持有事件行锁的写入事务连接。
+    ///
+    /// 返回：完整事件与预期一致时返回真，缺行或漂移返回假，读取失败返回脱敏错误。
+    async fn matches(&self, connection: &mut MySqlConnection) -> Result<bool, OutboxStoreError> {
+        // 排序规则可能忽略大小写或尾空格。正文在数据库内比较，避免回传大载荷。
+        const VERIFY: &str = "SELECT 1 FROM outbox_event WHERE id = ? \
+            AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
+            AND CAST(tenant AS BINARY) = CAST(? AS BINARY) \
+            AND CAST(channel AS BINARY) = CAST(? AS BINARY) \
+            AND CAST(aggregate_type AS BINARY) = CAST(? AS BINARY) \
+            AND CAST(aggregate_id AS BINARY) = CAST(? AS BINARY) \
+            AND CAST(event_type AS BINARY) = CAST(? AS BINARY) \
+            AND CAST(payload AS BINARY) = CAST(? AS BINARY) \
+            AND CAST(traceparent AS BINARY) <=> CAST(? AS BINARY) \
+            AND attempts = ? AND dispatched = ? AND (dispatched_at IS NOT NULL) = ? AND dead = ?";
+        let suffix = match self.dead {
+            None => "",
+            Some(true) => " AND dead_at IS NOT NULL",
+            Some(false) => " AND dead_at IS NULL",
+        };
+        let sql = format!("{VERIFY}{suffix} FOR UPDATE");
+        let matched = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(self.id)
+            .bind(&self.event.event_id)
+            .bind(self.tenant)
+            .bind(self.channel)
+            .bind(&self.event.aggregate_type)
+            .bind(&self.event.aggregate_id)
+            .bind(&self.event.event_type)
+            .bind(&self.event.payload)
+            .bind(&self.event.traceparent)
+            .bind(self.attempts)
+            .bind(self.dispatched)
+            .bind(self.dispatched)
+            .bind(self.dead.unwrap_or(false))
+            .fetch_optional(connection)
+            .await
+            .map_err(map_err)?;
+        Ok(matched.is_some())
+    }
+}
+
+/// 业务作用：区分普通阻塞策略的旧表与具备死信时间的事件表，避免可选列成为无条件 SQL 依赖。
+///
+/// 参数说明：
+/// - `connection`：实际写入事件的同库事务连接。
+///
+/// 返回：存在死信时间列时返回真，缺列返回假，元数据不可读时中止回写。
+async fn has_dead_time(connection: &mut MySqlConnection) -> Result<bool, OutboxStoreError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'dead_at'",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)?;
+    Ok(count != 0)
 }
 
 /// 绑定 MySQL session advisory lock 的 dispatcher 连接。
@@ -862,7 +947,7 @@ impl MySqlOutbox {
 
     /// 业务作用：在当前事务内追加事件，使用受信上下文确定租户归因及在飞事件上限。
     ///
-    /// 设限租户先锁账本，确认额度预留实际落库后才写事件。业务回滚时预留和事件一起撤销。
+    /// 设限租户先锁账本并预留，追加后核对事件和账本。业务回滚时预留和事件一起撤销。
     /// 未列出的租户不记账、不设限。投递或死信裁决与名额释放同事务提交。
     ///
     /// 参数说明：
@@ -896,7 +981,29 @@ impl MySqlOutbox {
                 // 保存点在 future 被丢弃时撤销尚未完成的预留与追加。
                 let mut write = conn.as_mut().begin().await.map_err(map_err)?;
                 Self::store_tenant_quota(&mut write, context.tenant(), current + 1).await?;
-                Self::append_on_with_tenant(&mut write, event, context.tenant()).await?;
+                let id = Self::append_on_with_tenant(&mut write, event, context.tenant()).await?;
+                // 旧表可能未生成行号，不能用零号历史行确认本次追加。
+                if id <= 0 {
+                    return Err(OutboxStoreError::new(
+                        "outbox insert did not generate an event row id",
+                    ));
+                }
+                // INSERT 触发器可能撤销已预留的名额，必须在释放保存点前同时确认账本和新事件。
+                Self::verify_tenant_quota(&mut write, context.tenant(), current + 1).await?;
+                let expected = ExpectedEvent {
+                    id,
+                    event,
+                    tenant: context.tenant(),
+                    channel: channel_of(&event.aggregate_type),
+                    attempts: 0,
+                    dispatched: false,
+                    dead: has_dead_time(&mut write).await?.then_some(false),
+                };
+                if !expected.matches(&mut write).await? {
+                    return Err(OutboxStoreError::new(
+                        "outbox pending event was not persisted",
+                    ));
+                }
                 write.commit().await.map_err(map_err)?;
                 Ok(true)
             }))
@@ -984,6 +1091,7 @@ impl MySqlOutbox {
             let actual = u64::try_from(actual).map_err(map_err)?;
             // 对账在持有账本锁时写入基线，Ready 只接受经回读确认的初始化状态。
             Self::store_tenant_quota(&mut write, tenant, actual).await?;
+            Self::verify_tenant_quota(&mut write, tenant, actual).await?;
             write.commit().await.map_err(map_err)?;
             Ok(actual)
         }))
@@ -1040,7 +1148,8 @@ impl MySqlOutbox {
     ) -> Result<(), OutboxStoreError> {
         // 未携带受信上下文的历史路径固定映射 system 租户:租户身份只能由已认证
         // 上下文填充,这里不读取 payload 或 header 里的任何自报身份。
-        Self::append_on_with_tenant(connection, event, naoutbox_core::SYSTEM_TENANT).await
+        Self::append_on_with_tenant(connection, event, naoutbox_core::SYSTEM_TENANT).await?;
+        Ok(())
     }
 
     /// 业务作用：在调用方提供的连接内写入带租户归因的完整 Outbox 事件行。
@@ -1050,16 +1159,16 @@ impl MySqlOutbox {
     /// - `event`：已具备稳定事件身份的待发布事件。
     /// - `tenant`：受信写入上下文解析出的租户，普通追加使用 system。
     ///
-    /// 返回：待投递事件的 INSERT 成功时完成，数据库失败返回脱敏错误，由外层决定提交或回滚。
+    /// 返回：成功时返回本次 INSERT 生成的数据库行号，数据库失败时返回脱敏错误。
     async fn append_on_with_tenant(
         connection: &mut MySqlConnection,
         event: &OutboxEvent,
         tenant: &str,
-    ) -> Result<(), OutboxStoreError> {
+    ) -> Result<i64, OutboxStoreError> {
         // 冻结路由按 aggregate_type 确定 lane。新事件还没经过 dispatcher，显式设置初值，
         // 避免旧表默认值导致跳过投递或耗尽重试次数。仅使用 Block 且不清理死信的旧表可能没有 dead_at，
         // 普通追加不引用该列，启用时由迁移提供 NULL 默认值。
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO outbox_event \
              (event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, tenant, channel, \
               dispatched, dead, attempts, dispatched_at) \
@@ -1076,7 +1185,7 @@ impl MySqlOutbox {
         .execute(connection)
         .await
         .map_err(map_err)?;
-        Ok(())
+        i64::try_from(inserted.last_insert_id()).map_err(map_err)
     }
 
     /// 业务作用：读取仍可投递的持久事件数量，供积压指标和恢复决策使用。
@@ -1229,65 +1338,58 @@ impl MySqlOutbox {
         } else {
             None
         };
-        let attempts: Option<i64> = sqlx::query_scalar(
-            "SELECT CAST(attempts AS SIGNED) FROM outbox_event \
-             WHERE id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
-             AND CAST(tenant AS BINARY) = CAST(? AS BINARY) \
-             AND dispatched = 0 AND dead = 0 FOR UPDATE",
-        )
-        .bind(failed.id)
-        .bind(&failed.event.event_id)
-        .bind(tenant)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_err)?;
-        // 发布结果只能作用于本轮原事件，缺行或异常次数都不能当作完成。
-        let Some(attempts) = attempts
-            .filter(|value| *value >= 0)
-            .and_then(|value| value.checked_add(1))
-        else {
-            return Err(OutboxStoreError::new(
-                "outbox failed event or attempts changed",
-            ));
-        };
+        let attempts = failed
+            .attempts
+            .checked_add(1)
+            .ok_or_else(|| OutboxStoreError::new("outbox attempts exhausted"))?;
         let becomes_dead = attempts >= i64::from(max_attempts);
-        sqlx::query(
+        // 失败裁决只能推进实际领取的那一轮，不能把其它写入方的新次数当成本次基线。
+        let result = sqlx::query(
             "UPDATE outbox_event SET attempts = ?, dead = ?, \
-             dead_at = IF(?, CURRENT_TIMESTAMP(6), dead_at) WHERE id = ?",
+             dead_at = IF(?, CURRENT_TIMESTAMP(6), dead_at) \
+             WHERE id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
+             AND CAST(tenant AS BINARY) = CAST(? AS BINARY) AND attempts = ? \
+             AND dispatched = 0 AND dead = 0 AND dispatched_at IS NULL AND dead_at IS NULL",
         )
         .bind(attempts)
         .bind(becomes_dead)
         .bind(becomes_dead)
         .bind(failed.id)
+        .bind(&failed.event.event_id)
+        .bind(tenant)
+        .bind(failed.attempts)
         .execute(&mut *tx)
         .await
         .map_err(map_err)?;
-        // 不论是否有账本，都必须确认当前行身份、失败次数以及死信时间，才可停止重试。
-        let persisted: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM outbox_event WHERE id = ? \
-             AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
-             AND CAST(tenant AS BINARY) = CAST(? AS BINARY) \
-             AND dispatched = 0 AND dispatched_at IS NULL AND dead = ? AND attempts = ? \
-             AND (dead_at IS NOT NULL) = ?",
-        )
-        .bind(failed.id)
-        .bind(&failed.event.event_id)
-        .bind(tenant)
-        .bind(becomes_dead)
-        .bind(attempts)
-        .bind(becomes_dead)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_err)?;
-        if persisted != 1 {
+        if let Some(before) = quota_before {
+            // 当前事件仍在飞，空账本表明对账基线已失效，禁止把欠账当成成功归还。
+            if before == 0 {
+                return Err(OutboxStoreError::new(
+                    "outbox quota ledger cannot cover delivery",
+                ));
+            }
+            let expected = before - u64::from(becomes_dead);
+            if becomes_dead {
+                // 达到阈值才释放额度。账本回写也可能触发事件更新，必须随后复核最终行。
+                Self::store_tenant_quota(&mut tx, tenant, expected).await?;
+            }
+            Self::verify_tenant_quota(&mut tx, tenant, expected).await?;
+        }
+        let expected = ExpectedEvent {
+            id: failed.id,
+            event: &failed.event,
+            tenant,
+            channel: &failed.channel,
+            attempts,
+            dispatched: false,
+            dead: Some(becomes_dead),
+        };
+        // 重试和死信都必须保留发布时的身份与正文，漂移时回滚计数以及可能的额度归还。
+        if result.rows_affected() != 1 || !expected.matches(&mut tx).await? {
             tx.rollback().await.map_err(map_err)?;
             return Err(OutboxStoreError::new(
                 "outbox failure state was not persisted",
             ));
-        }
-        if let Some(before) = quota_before.filter(|_| becomes_dead) {
-            // 死信终态和实际归还的名额必须一起提交，旧账本欠账时不得下溢。
-            Self::store_tenant_quota(&mut tx, tenant, before.saturating_sub(1)).await?;
         }
         tx.commit().await.map_err(map_err)
     }
@@ -1305,7 +1407,7 @@ impl MySqlOutbox {
     ) -> Result<Vec<PendingRow>, OutboxStoreError> {
         let rows = sqlx::query(
             "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, \
-             tenant, CAST(attempts AS SIGNED) AS attempts \
+             tenant, channel, CAST(attempts AS SIGNED) AS attempts \
              FROM outbox_event WHERE dispatched = 0 AND dead = 0 ORDER BY id ASC LIMIT ?",
         )
         .bind(limit)
@@ -1330,7 +1432,7 @@ impl MySqlOutbox {
     ) -> Result<Vec<PendingRow>, OutboxStoreError> {
         let rows = sqlx::query(
             "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, \
-             tenant, CAST(attempts AS SIGNED) AS attempts \
+             tenant, channel, CAST(attempts AS SIGNED) AS attempts \
              FROM outbox_event WHERE channel = ? AND dispatched = 0 AND dead = 0 \
              ORDER BY id ASC LIMIT ?",
         )
@@ -1372,6 +1474,7 @@ impl MySqlOutbox {
             };
             pending.push(PendingRow {
                 id,
+                channel: row.try_get("channel").map_err(map_err)?,
                 attempts,
                 event,
             });
@@ -1408,31 +1511,16 @@ impl MySqlOutbox {
         // 对账先锁账本再读事件。跨租户批次按相同顺序预先取得账本锁，再更新任何事件。
         for (tenant, count) in &mut releases {
             let before = Self::lock_initialized_tenant_quota(&mut tx, tenant).await?;
-            *count = before.saturating_sub(*count);
+            // 欠账时无法确认释放数量，整批保留待投递状态，等待重新对账。
+            *count = before.checked_sub(*count).ok_or_else(|| {
+                OutboxStoreError::new("outbox quota ledger cannot cover delivery")
+            })?;
         }
-        // 仅使用 Block 且不清理死信的旧库可以没有 dead_at。有该列时核对它仍为空。
-        let dead_at: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = 'dead_at'",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_err)?;
-        const VERIFY_STATE: &str = "SELECT COUNT(*) FROM outbox_event \
-             WHERE id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
-             AND CAST(tenant AS BINARY) = CAST(? AS BINARY) AND dispatched = 1 AND dead = 0 \
-             AND dispatched_at IS NOT NULL AND attempts = ?";
-        let with_dead_at;
-        let verify = if dead_at != 0 {
-            with_dead_at = format!("{VERIFY_STATE} AND dead_at IS NULL");
-            &with_dead_at
-        } else {
-            VERIFY_STATE
-        };
+        let dead_time = has_dead_time(&mut tx).await?;
         for row in rows {
             let result = sqlx::query(
                 "UPDATE outbox_event SET dispatched = 1, dispatched_at = CURRENT_TIMESTAMP \
-                 WHERE dispatched = 0 AND dead = 0 AND id = ? AND attempts = ? \
+                 WHERE dispatched = 0 AND dead = 0 AND dispatched_at IS NULL AND id = ? AND attempts = ? \
                  AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
                  AND CAST(tenant AS BINARY) = CAST(? AS BINARY)",
             )
@@ -1443,25 +1531,36 @@ impl MySqlOutbox {
             .execute(&mut *tx)
             .await
             .map_err(map_err)?;
-            // MySQL 可把触发器处理后的空更新报告为命中行。提交前确认读到相同身份及完整终态。
-            let persisted: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(verify))
-                .bind(row.id)
-                .bind(&row.event.event_id)
-                .bind(&row.event.tenant)
-                .bind(row.attempts)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(map_err)?;
-            if result.rows_affected() != 1 || persisted != 1 {
-                tx.rollback().await.map_err(map_err)?;
+            // 任一领取行不再匹配都不能归还本批名额，事务退出时一并撤销已写的前缀。
+            if result.rows_affected() != 1 {
                 return Err(OutboxStoreError::new(
                     "outbox dispatched state was not persisted",
                 ));
             }
         }
-        // 成功前缀全部核对后再写入并确认配额归还，任一租户失败则整组回写回滚。
+        for (tenant, in_flight) in &releases {
+            Self::store_tenant_quota(&mut tx, tenant, *in_flight).await?;
+        }
+        // 最后一笔归还也可能改写之前的事件。所有变更完成后再核对整批，任一漂移均撤销全部回写。
         for (tenant, in_flight) in releases {
-            Self::store_tenant_quota(&mut tx, tenant, in_flight).await?;
+            Self::verify_tenant_quota(&mut tx, tenant, in_flight).await?;
+        }
+        for row in rows {
+            let expected = ExpectedEvent {
+                id: row.id,
+                event: &row.event,
+                tenant: &row.event.tenant,
+                channel: &row.channel,
+                attempts: row.attempts,
+                dispatched: true,
+                dead: dead_time.then_some(false),
+            };
+            if !expected.matches(&mut tx).await? {
+                tx.rollback().await.map_err(map_err)?;
+                return Err(OutboxStoreError::new(
+                    "outbox dispatched state was not persisted",
+                ));
+            }
         }
         tx.commit().await.map_err(map_err)
     }
@@ -1508,14 +1607,14 @@ impl MySqlOutbox {
         }
     }
 
-    /// 业务作用：写入已锁定账本的预期在飞数，确认实际值后才允许提交关联业务。
+    /// 业务作用：写入已锁定账本的预期在飞数，调用方须在所有关联写入完成后复核。
     ///
     /// 参数说明：
     /// - `connection`：已锁定本次账本行的同库事务连接。
     /// - `tenant`：完整的租户身份。
     /// - `in_flight`：根据当前锁定的事实计算出的预期在飞数。
     ///
-    /// 返回：精确账本行保留预期数值和初始化标志时成功，未持久化或数据库异常时返回脱敏错误。
+    /// 返回：更新语句成功时完成，数据库异常时返回脱敏错误。
     async fn store_tenant_quota(
         connection: &mut MySqlConnection,
         tenant: &str,
@@ -1531,6 +1630,22 @@ impl MySqlOutbox {
         .execute(&mut *connection)
         .await
         .map_err(map_err)?;
+        Ok(())
+    }
+
+    /// 业务作用：核对所有关联写入完成后的账本，防止触发器抵消预留或释放。
+    ///
+    /// 参数说明：
+    /// - `connection`：持有账本行锁的同库事务连接。
+    /// - `tenant`：完整的受信租户身份。
+    /// - `in_flight`：按事务开始时锁定的账本及本次变更计算的最终在飞数。
+    ///
+    /// 返回：账本已初始化且计数精确相符时成功，缺行、漂移或读取异常时拒绝提交。
+    async fn verify_tenant_quota(
+        connection: &mut MySqlConnection,
+        tenant: &str,
+        in_flight: u64,
+    ) -> Result<(), OutboxStoreError> {
         // MySQL 可以报告命中行数，触发器撤销计数或初始化时仍须返回错误并回滚。
         if Self::lock_tenant_quota(connection, tenant).await? != Some((in_flight, 1)) {
             return Err(OutboxStoreError::new(

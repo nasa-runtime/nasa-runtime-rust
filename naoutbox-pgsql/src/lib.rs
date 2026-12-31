@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS outbox_event (
     tenant TEXT COLLATE "C" NOT NULL DEFAULT 'system' CHECK (octet_length(tenant) BETWEEN 1 AND 256),
     channel TEXT COLLATE "C" NOT NULL DEFAULT 'global' CHECK (octet_length(channel) BETWEEN 1 AND 64),
     dispatched BOOLEAN NOT NULL DEFAULT FALSE,
-    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    attempts BIGINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     dead BOOLEAN NOT NULL DEFAULT FALSE,
     dead_at_ms BIGINT CHECK (dead_at_ms >= 0),
     created_at_ms BIGINT NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)
@@ -95,6 +95,8 @@ CREATE TABLE IF NOT EXISTS outbox_dead_disposal (
 /// 未安装通道路由时使用的默认 lane。
 pub const DEFAULT_CHANNEL: &str = "global";
 
+/// 独立安装与受管安装共用写锁，避免冲突的后续计划只留下部分配置。
+static POLICY_INSTALL: Mutex<()> = Mutex::new(());
 static CHANNEL_ROUTES: OnceLock<BTreeMap<String, String>> = OnceLock::new();
 static TENANT_QUOTAS: OnceLock<BTreeMap<String, u64>> = OnceLock::new();
 static QUOTA_REJECTIONS: AtomicU64 = AtomicU64::new(0);
@@ -123,18 +125,82 @@ pub fn valid_channel_name(channel: &str) -> bool {
 ///
 /// 返回：首次安装或同值重放成功；输入非法或与既有冻结值不同时返回错误。
 pub fn install_channel_routes(routes: BTreeMap<String, String>) -> Result<(), OutboxStoreError> {
-    for (aggregate_type, channel) in &routes {
+    install_policy(None, Some(routes))
+}
+
+/// 业务作用：在首次受管写入前同时核对两项进程策略，防止重启时沿用本轮未声明的策略。
+///
+/// 参数说明：
+/// - `quotas`：规范租户到正数在飞上限的映射，上限须能存入 BIGINT，空表表示不设限。
+/// - `routes`：本轮完整聚合路由，空表表示全部使用默认通道。
+///
+/// 返回：两项均合法且与已冻结内容兼容时完成，冲突时不写入任一新目录。两项都为空时只核对已有内容。
+/// 调用方须在放行业务写入前完成安装，启动中止也不撤销已生效的进程策略。
+pub fn install_outbox_write_policy(
+    quotas: BTreeMap<String, u64>,
+    routes: BTreeMap<String, String>,
+) -> Result<(), OutboxStoreError> {
+    install_policy(Some(quotas), Some(routes))
+}
+
+/// 业务作用：将单项登记与整份登记串行化，保留独立调用方分步安装的能力。
+///
+/// 参数说明：
+/// - `quotas`：需核对的租户上限，缺省时不触及该目录。
+/// - `routes`：需核对的聚合路由，缺省时不触及该目录。
+///
+/// 返回：指定目录均可安装时冻结内容，非法配置或进程内冲突时返回稳定错误。
+fn install_policy(
+    quotas: Option<BTreeMap<String, u64>>,
+    routes: Option<BTreeMap<String, String>>,
+) -> Result<(), OutboxStoreError> {
+    for (aggregate_type, channel) in routes.iter().flatten() {
         if aggregate_type.is_empty() || aggregate_type.len() > 128 || !valid_channel_name(channel) {
             return Err(OutboxStoreError::new(
                 "channel routes require bounded aggregate types and canonical channel names",
             ));
         }
     }
-    let installed = CHANNEL_ROUTES.get_or_init(|| routes.clone());
-    if installed != &routes {
+    for (tenant, cap) in quotas.iter().flatten() {
+        if OutboxWriteContext::new(tenant.clone()).is_err() || *cap == 0 || *cap > i64::MAX as u64 {
+            return Err(OutboxStoreError::new(
+                "tenant quotas require canonical tenant names and PostgreSQL BIGINT limits",
+            ));
+        }
+    }
+    // 旧计划可能已有提交的事件。必须在第一次不可撤销的安装前排除两类冲突。
+    let _guard = POLICY_INSTALL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if routes
+        .as_ref()
+        .zip(CHANNEL_ROUTES.get())
+        .is_some_and(|(new, old)| new != old)
+    {
         return Err(OutboxStoreError::new(
             "channel routes are frozen for the process lifetime",
         ));
+    }
+    if quotas
+        .as_ref()
+        .zip(TENANT_QUOTAS.get())
+        .is_some_and(|(new, old)| new != old)
+    {
+        return Err(OutboxStoreError::new(
+            "tenant quotas are frozen for the process lifetime",
+        ));
+    }
+    // 未选择策略的应用只核对没有遗留限制，不抢占独立调用方首次显式安装的机会。
+    if quotas.as_ref().is_some_and(BTreeMap::is_empty)
+        && routes.as_ref().is_some_and(BTreeMap::is_empty)
+    {
+        return Ok(());
+    }
+    if let Some(quotas) = quotas {
+        TENANT_QUOTAS.get_or_init(|| quotas);
+    }
+    if let Some(routes) = routes {
+        CHANNEL_ROUTES.get_or_init(|| routes);
     }
     Ok(())
 }
@@ -159,20 +225,7 @@ pub fn channel_of(aggregate_type: &str) -> &'static str {
 ///
 /// 返回：首次安装或同值重放成功；身份、上限非法或配置改变时返回错误。
 pub fn install_outbox_tenant_quotas(quotas: BTreeMap<String, u64>) -> Result<(), OutboxStoreError> {
-    for (tenant, cap) in &quotas {
-        if OutboxWriteContext::new(tenant.clone()).is_err() || *cap == 0 || *cap > i64::MAX as u64 {
-            return Err(OutboxStoreError::new(
-                "tenant quotas require canonical tenant names and PostgreSQL BIGINT limits",
-            ));
-        }
-    }
-    let installed = TENANT_QUOTAS.get_or_init(|| quotas.clone());
-    if installed != &quotas {
-        return Err(OutboxStoreError::new(
-            "tenant quotas are frozen for the process lifetime",
-        ));
-    }
-    Ok(())
+    install_policy(Some(quotas), None)
 }
 
 /// 业务作用：读取受信租户的冻结在飞上限。
@@ -209,7 +262,7 @@ fn tenant_quotas_enabled() -> bool {
 ///
 /// 参数说明: 无。
 ///
-/// 返回：`outbox_event.tenant` 存在时成功；连接或结构缺失时返回脱敏错误。
+/// 返回：`outbox_event` 具备通用事件列时成功；连接或结构缺失时返回脱敏错误。
 pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
     verify_outbox_event_schema_for(natx_pgsql::DEFAULT_DATASOURCE).await
 }
@@ -219,35 +272,150 @@ pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
 /// 参数说明：
 /// - `datasource`：是受管计划绑定的规范 datasource 名。
 ///
-/// 返回：当前 schema 中存在租户归因列时成功；名称、连接或结构不满足时失败。
+/// 返回：当前 schema 中具备通用事件列时成功；名称、连接或结构不满足时失败。
 pub async fn verify_outbox_event_schema_for(
     datasource: impl AsRef<str>,
 ) -> Result<(), OutboxStoreError> {
     let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
-    verify_outbox_event_schema_on(connection.as_mut()).await
+    verify_outbox_event_schema_on(connection.as_mut(), None, false).await
 }
 
-/// 业务作用：复用已取得的 PostgreSQL 会话检查事件表租户列，避免组合门禁重复占用连接池。
+/// 业务作用：在首次外部发布前按计划核验事件结构和可表示的失败预算。
 ///
 /// 参数说明：
-/// - `connection`：是 Ready 阶段当前 datasource 的独占会话。
+/// - `datasource`：投递实际使用的 PostgreSQL 数据源。
+/// - `max_attempts`：死信阈值，未设置时按阻塞模式校验。
+/// - `retention`：可选的保留清理计划，决定是否需要死信时间与处置凭据。
 ///
-/// 返回：列存在时成功；缺列或查询失败时返回稳定错误。
+/// 返回：计划引用的列存在且计数范围足够时成功，缺列、类型不兼容或连接失败时拒绝启动。
+pub async fn verify_outbox_dispatch_schema_for(
+    datasource: impl AsRef<str>,
+    max_attempts: Option<u32>,
+    retention: Option<&OutboxRetentionPolicy>,
+) -> Result<(), OutboxStoreError> {
+    let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
+    let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
+    let connection = connection.as_mut();
+    verify_outbox_event_schema_on(connection, max_attempts, retention.is_some()).await?;
+    // 投递必须先领取 owner。缺少租约或 fencing 列时不能通过就绪门禁。
+    verify_columns(
+        connection,
+        "outbox_dispatch_owner",
+        &[
+            "owner_role",
+            "lane",
+            "owner_id",
+            "fencing_token",
+            "lease_until_ms",
+        ],
+    )
+    .await?;
+    if retention.is_some_and(|policy| policy.delete_dead) {
+        // 删除死信必须在同一事务留下批准与归档凭据，不能在首次处置时才发现缺表。
+        verify_columns(
+            connection,
+            "outbox_dead_disposal",
+            &["event_id", "approval", "receipt_event_id", "disposed_at_ms"],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// 业务作用：按运行时搜索路径核对指定 SQL 依赖，错误只包含固定的表名和列名。
+///
+/// 参数说明：
+/// - `connection`：投递数据源的当前会话。
+/// - `table`：后端 SQL 实际引用的表。
+/// - `columns`：所选计划必须具备的列。
+///
+/// 返回：所有必需列均可见时成功，缺少表或列时报告首个缺失项，查询失败时返回脱敏错误。
+async fn verify_columns(
+    connection: &mut PgConnection,
+    table: &'static str,
+    columns: &[&str],
+) -> Result<(), OutboxStoreError> {
+    let found: Vec<String> = sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute WHERE attrelid = to_regclass($1) \
+         AND attnum > 0 AND NOT attisdropped",
+    )
+    .bind(table)
+    .fetch_all(connection)
+    .await
+    .map_err(map_err)?;
+    // 表不可见时不能把空集合解释成可选结构，调用方已按计划筛选过依赖。
+    if found.is_empty() {
+        return Err(OutboxStoreError::new(format!(
+            "outbox requires the {table} table"
+        )));
+    }
+    for &column in columns {
+        if !found.iter().any(|name| name == column) {
+            return Err(OutboxStoreError::new(format!(
+                "outbox requires the {table}.{column} column"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 业务作用：按实际 SQL 的名称解析规则检查可见事件表，防止校验与投递落在不同 schema。
+///
+/// 参数说明：
+/// - `connection`：当前数据源的独占会话。
+/// - `max_attempts`：启用死信时允许的最大失败次数。
+/// - `retention`：保留清理即便只删除成功行也需要解析两种终态时间。
+///
+/// 返回：通用列和可选列符合计划时成功，依赖缺失或无法核实时返回脱敏错误。
 async fn verify_outbox_event_schema_on(
     connection: &mut PgConnection,
+    max_attempts: Option<u32>,
+    retention: bool,
 ) -> Result<(), OutboxStoreError> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
-         WHERE table_schema = current_schema() AND table_name = 'outbox_event' \
-         AND column_name = 'tenant')",
+    // 全局通道也显式写入 channel，缺少身份或投递列时不能放行首笔业务写入。
+    verify_columns(
+        connection,
+        "outbox_event",
+        &[
+            "id",
+            "event_id",
+            "aggregate_type",
+            "aggregate_id",
+            "event_type",
+            "payload",
+            "traceparent",
+            "tenant",
+            "channel",
+            "created_at_ms",
+            "dispatched",
+            "dispatched_at_ms",
+            "dead",
+            "attempts",
+        ],
     )
+    .await?;
+    // INTEGER 旧库只接受能表示的预算，大阈值必须先扩列，避免队头永久溢出。
+    let (counter, dead_time): (bool, bool) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE attname = 'attempts' AND attgenerated = '' \
+             AND (atttypid = 'bigint'::regtype OR ($1 AND atttypid = 'integer'::regtype))) = 1, \
+         COUNT(*) FILTER (WHERE attname = 'dead_at_ms' AND atttypid = 'bigint'::regtype \
+             AND NOT attnotnull AND attgenerated = '') = 1 \
+         FROM pg_attribute WHERE attrelid = to_regclass('outbox_event') AND NOT attisdropped",
+    )
+    .bind(max_attempts.is_none_or(|limit| i32::try_from(limit).is_ok()))
     .fetch_one(connection)
     .await
     .map_err(map_err)?;
-    if !exists {
+    if !counter {
         return Err(OutboxStoreError::new(
-            "outbox requires the outbox_event.tenant column",
+            "outbox_event.attempts cannot represent the retry budget (run widen_outbox_attempts migration)",
+        ));
+    }
+    // 任何保留查询都会解析死信列，缺列时会连同成功事件的清理一起失败。
+    if (max_attempts.is_some() || retention) && !dead_time {
+        return Err(OutboxStoreError::new(
+            "outbox requires nullable BIGINT outbox_event.dead_at_ms for dead letters or retention",
         ));
     }
     Ok(())
@@ -276,18 +444,13 @@ pub async fn verify_outbox_tenant_quota_schema_for(
     }
     let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
-    verify_outbox_event_schema_on(connection.as_mut()).await?;
-    let has_ledger: bool = sqlx::query_scalar(
-        "SELECT to_regclass(current_schema() || '.outbox_tenant_quota') IS NOT NULL",
+    verify_outbox_event_schema_on(connection.as_mut(), None, false).await?;
+    verify_columns(
+        connection.as_mut(),
+        "outbox_tenant_quota",
+        &["tenant_id", "in_flight", "initialized", "updated_at_ms"],
     )
-    .fetch_one(connection.as_mut())
-    .await
-    .map_err(map_err)?;
-    if !has_ledger {
-        return Err(OutboxStoreError::new(
-            "outbox tenant quotas require the outbox_tenant_quota table",
-        ));
-    }
+    .await?;
     if let Some(quotas) = TENANT_QUOTAS.get() {
         for tenant in quotas.keys() {
             let initialized: Option<bool> = sqlx::query_scalar(
@@ -328,6 +491,8 @@ impl Default for PgOutbox {
 /// 业务作用：把 PostgreSQL 内部行身份与已校验的公开 Outbox 事件绑定供顺序投递。
 struct PendingRow {
     id: i64,
+    channel: String,
+    attempts: i64,
     event: OutboxEvent,
 }
 
@@ -1029,7 +1194,7 @@ impl PgOutbox {
             Some(channel) => {
                 sqlx::query(
                     "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, \
-                 traceparent, tenant FROM outbox_event \
+                 traceparent, tenant, channel, attempts::bigint FROM outbox_event \
                  WHERE channel = $1 AND NOT dispatched AND NOT dead ORDER BY id ASC \
                  LIMIT $2 FOR UPDATE SKIP LOCKED",
                 )
@@ -1041,7 +1206,7 @@ impl PgOutbox {
             None => {
                 sqlx::query(
                     "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, \
-                 traceparent, tenant FROM outbox_event \
+                 traceparent, tenant, channel, attempts::bigint FROM outbox_event \
                  WHERE NOT dispatched AND NOT dead ORDER BY id ASC \
                  LIMIT $1 FOR UPDATE SKIP LOCKED",
                 )
@@ -1067,28 +1232,7 @@ impl PgOutbox {
         claim: &OwnerClaim,
         rows: &[PendingRow],
     ) -> Result<(), OutboxStoreError> {
-        let mut transaction = claim.pool.begin().await.map_err(map_err)?;
-        // 外部发布成功不等于仍有数据库写权；先复验 fencing，避免旧 owner 确认新 owner 的事件。
-        ensure_owner(&mut transaction, claim).await?;
-        for row in rows {
-            let tenant: Option<String> = sqlx::query_scalar(
-                "UPDATE outbox_event SET dispatched = TRUE, \
-                 dispatched_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
-                 WHERE id = $1 AND event_id = $2 AND NOT dispatched AND NOT dead RETURNING tenant",
-            )
-            .bind(row.id)
-            .bind(&row.event.event_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(map_err)?;
-            let Some(tenant) = tenant else {
-                return Err(OutboxStoreError::new(
-                    "outbox success prefix no longer matches pending facts",
-                ));
-            };
-            release_quota(&mut transaction, &tenant).await?;
-        }
-        commit_transaction(transaction).await
+        self.persist_delivery(claim, rows, None).await
     }
 
     /// 业务作用：在 owner fencing 下累计确定性首失败，并在阈值到达时原子释放租户名额。
@@ -1105,32 +1249,140 @@ impl PgOutbox {
         row: &PendingRow,
         max_attempts: u32,
     ) -> Result<(), OutboxStoreError> {
+        self.persist_delivery(claim, std::slice::from_ref(row), Some(max_attempts))
+            .await
+    }
+
+    /// 业务作用：在同一受 fencing 保护的事务内写入投递结果，并核对最终事件与配额。
+    ///
+    /// 参数说明：
+    /// - `claim`：本轮数据库授予的投递权威。
+    /// - `rows`：下游确认的成功前缀，或唯一的首个永久失败事件。
+    /// - `max_attempts`：仅失败回写提供死信阈值，成功回写保留领取时的失败次数。
+    ///
+    /// 返回：全部事实核实且明确提交时成功，失权、事件漂移或额度不一致时中止整批回写。
+    async fn persist_delivery(
+        &self,
+        claim: &OwnerClaim,
+        rows: &[PendingRow],
+        max_attempts: Option<u32>,
+    ) -> Result<(), OutboxStoreError> {
         let mut transaction = claim.pool.begin().await.map_err(map_err)?;
-        // 失败预算会改变死信与租户配额，必须在同一事务内先确认当前 owner 权威。
+        // 网络调用期间租约可能已转移。先锁定当前 owner，旧持有者不得改变事件或释放名额。
         ensure_owner(&mut transaction, claim).await?;
-        let result = sqlx::query(
-            "UPDATE outbox_event SET attempts = attempts + 1, \
-             dead = attempts + 1 >= $1, \
-             dead_at_ms = CASE WHEN attempts + 1 >= $1 THEN \
-                 FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT ELSE dead_at_ms END \
-             WHERE id = $2 AND event_id = $3 AND NOT dispatched AND NOT dead \
-             RETURNING tenant, dead",
+        let mut releases = BTreeMap::new();
+        let dispatched = max_attempts.is_none();
+        let mut updates = Vec::with_capacity(rows.len());
+        for row in rows {
+            let attempts = row
+                .attempts
+                .checked_add(i64::from(max_attempts.is_some()))
+                .ok_or_else(|| OutboxStoreError::new("outbox attempts exhausted"))?;
+            let dead = max_attempts.is_some_and(|limit| attempts >= i64::from(limit));
+            let tenant = row.event.tenant.as_str();
+            // 未配置配额的部署可以省略账本。未达阈值的失败仍然占用原来的名额。
+            if outbox_tenant_quota_of(tenant).is_some() {
+                *releases.entry(tenant).or_insert(0_i64) += i64::from(dead || dispatched);
+            }
+            updates.push((row, attempts, dead));
+        }
+        // 与对账、追加保持相同锁序，跨租户按稳定顺序锁定账本。缺失基线时禁止凭空归还名额。
+        for (tenant, count) in &mut releases {
+            let before: Option<i64> = sqlx::query_scalar(
+                "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = $1 AND initialized FOR UPDATE",
+            )
+            .bind(*tenant)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(map_err)?;
+            *count = before.filter(|before| *before >= *count).ok_or_else(|| {
+                OutboxStoreError::new("outbox quota ledger cannot cover delivery")
+            })? - *count;
+        }
+        // 成功与失败共用事务时间，最终回读可精确识别被改写的终态时间。仅失败裁决依赖死信列。
+        for (row, attempts, dead) in &updates {
+            let sql = if dispatched {
+                "UPDATE outbox_event SET dispatched = TRUE, \
+                 dispatched_at_ms = FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT \
+                 WHERE id = $1 AND event_id = $2 AND attempts::bigint = $3 \
+                 AND NOT dispatched AND NOT dead AND dispatched_at_ms IS NULL"
+            } else {
+                "UPDATE outbox_event SET attempts = $4::bigint, dead = $5, \
+                 dead_at_ms = CASE WHEN $5 THEN \
+                    FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT END \
+                 WHERE id = $1 AND event_id = $2 AND attempts::bigint = $3 \
+                 AND NOT dispatched AND NOT dead AND dispatched_at_ms IS NULL AND dead_at_ms IS NULL"
+            };
+            let query = sqlx::query(sql)
+                .bind(row.id)
+                .bind(&row.event.event_id)
+                .bind(row.attempts);
+            let query = if dispatched {
+                query
+            } else {
+                query.bind(*attempts).bind(*dead)
+            };
+            // 行已被推进或删除时整批作废，不能把另一轮次的结果计入当前确认。
+            if query
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_err)?
+                .rows_affected()
+                != 1
+            {
+                return Err(OutboxStoreError::new(
+                    "outbox delivery no longer matches pending facts",
+                ));
+            }
+        }
+        // 成功或进入死信才退出待投递集合，尚可重试的失败只核对原账本。
+        if dispatched || updates.iter().any(|(_, _, dead)| *dead) {
+            for (tenant, expected) in &releases {
+                sqlx::query(
+                    "UPDATE outbox_tenant_quota SET in_flight = $2, \
+                     updated_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
+                     WHERE tenant_id = $1 AND initialized",
+                )
+                .bind(*tenant)
+                .bind(*expected)
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_err)?;
+            }
+        }
+        // RETURNING 可返回触发器保留的旧行。最后一次跨表写入之后再核对整批状态，避免部分释放。
+        for (tenant, expected) in releases {
+            let persisted: Option<i64> = sqlx::query_scalar(
+                "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = $1 AND initialized FOR UPDATE",
+            )
+            .bind(tenant)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(map_err)?;
+            if persisted != Some(expected) {
+                return Err(OutboxStoreError::new(
+                    "outbox quota state was not persisted",
+                ));
+            }
+        }
+        // 普通阻塞策略可沿用没有死信时间的旧表。已有该列时，成功事件不得同时带死信时间。
+        let has_dead_time: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'outbox_event'::regclass \
+             AND attname = 'dead_at_ms' AND NOT attisdropped)",
         )
-        .bind(i64::from(max_attempts))
-        .bind(row.id)
-        .bind(&row.event.event_id)
-        .fetch_optional(&mut *transaction)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(map_err)?;
-        let Some(result) = result else {
-            return Err(OutboxStoreError::new(
-                "outbox failed event no longer matches pending facts",
-            ));
-        };
-        let tenant: String = result.try_get("tenant").map_err(map_err)?;
-        let dead: bool = result.try_get("dead").map_err(map_err)?;
-        if dead {
-            release_quota(&mut transaction, &tenant).await?;
+        for (row, attempts, dead) in updates {
+            verify_delivery(
+                &mut transaction,
+                row,
+                attempts,
+                dispatched,
+                dead,
+                has_dead_time,
+            )
+            .await?;
         }
         commit_transaction(transaction).await
     }
@@ -1177,37 +1429,80 @@ async fn ensure_owner(
     Ok(())
 }
 
-/// 业务作用：在事件离开可投递集合的同一事务内释放已有租户账本名额。
+/// 业务作用：按领取快照核对发布内容、路由和本事务写入的终态时间，防止同一身份重投不同正文。
 ///
 /// 参数说明：
-/// - `transaction`：持有事件状态变更的 PostgreSQL 事务。
-/// - `tenant`：事件持久列中的受信租户归因。
+/// - `connection`：持有 owner 和事件行锁的事务连接。
+/// - `row`：实际交给下游的原事件及持久通道。
+/// - `attempts`：本次应留下的确定性失败次数。
+/// - `dispatched`：是否得到下游成功确认。
+/// - `dead`：本次失败是否到达死信阈值。
+/// - `has_dead_time`：当前事件表是否提供死信时间列。
 ///
-/// 返回：账本不存在或幂等释放时成功；数据库失败返回错误并回滚事件状态变化。
-async fn release_quota(
-    transaction: &mut Transaction<'_, Postgres>,
-    tenant: &str,
+/// 返回：最终行完整匹配时成功，缺行、被改写或读取失败时拒绝提交。
+async fn verify_delivery(
+    connection: &mut PgConnection,
+    row: &PendingRow,
+    attempts: i64,
+    dispatched: bool,
+    dead: bool,
+    has_dead_time: bool,
 ) -> Result<(), OutboxStoreError> {
-    sqlx::query(
-        "UPDATE outbox_tenant_quota SET in_flight = in_flight - 1, \
-         updated_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
-         WHERE tenant_id = $1 AND in_flight > 0",
-    )
-    .bind(tenant)
-    .execute(&mut **transaction)
-    .await
-    .map_err(map_err)?;
+    const VERIFY: &str = "SELECT 1 FROM outbox_event WHERE id = $1 AND event_id = $2 \
+        AND tenant = $3 AND channel = $4 AND aggregate_type = $5 AND aggregate_id = $6 \
+        AND event_type = $7 AND payload = $8 AND traceparent IS NOT DISTINCT FROM $9 \
+        AND attempts::bigint = $10 AND dispatched = $11 AND dead = $12 \
+        AND dispatched_at_ms IS NOT DISTINCT FROM CASE WHEN $11 THEN \
+            FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT END";
+    let sql = if has_dead_time {
+        format!(
+            "{VERIFY} AND dead_at_ms IS NOT DISTINCT FROM CASE WHEN $12 THEN \
+            FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT END"
+        )
+    } else {
+        VERIFY.to_owned()
+    };
+    let event = &row.event;
+    let found = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(row.id)
+        .bind(&event.event_id)
+        .bind(&event.tenant)
+        .bind(&row.channel)
+        .bind(&event.aggregate_type)
+        .bind(&event.aggregate_id)
+        .bind(&event.event_type)
+        .bind(&event.payload)
+        .bind(&event.traceparent)
+        .bind(attempts)
+        .bind(dispatched)
+        .bind(dead)
+        .fetch_optional(connection)
+        .await
+        .map_err(map_err)?;
+    // 已发布的原始内容与终态必须一并存续，不能让触发器的替代行成为下次投递依据。
+    if found.is_none() {
+        return Err(OutboxStoreError::new(
+            "outbox delivery state was not persisted",
+        ));
+    }
     Ok(())
 }
 
-/// 业务作用：把 PostgreSQL 行解析为后端中立事件并保留数据库主键。
+/// 业务作用：为派发与保留清理提取事件快照，保留持久行号、通道及原始失败次数。
 ///
 /// 参数说明：
-/// - `row`：按稳定 `id` 查询得到的待投递行。
+/// - `row`：已按派发或清理条件选定的完整事件行。
 ///
 /// 返回：字段类型与 schema 一致时返回候选；漂移或损坏返回脱敏错误。
 fn parse_pending(row: sqlx::postgres::PgRow) -> Result<PendingRow, OutboxStoreError> {
+    let attempts: i64 = row.try_get("attempts").map_err(map_err)?;
+    // 负计数不能进入发布环节，否则后续重试预算与已发生的投递无法对应。
+    if attempts < 0 {
+        return Err(OutboxStoreError::new("outbox event has negative attempts"));
+    }
     Ok(PendingRow {
+        attempts,
+        channel: row.try_get("channel").map_err(map_err)?,
         id: row.try_get("id").map_err(map_err)?,
         event: OutboxEvent {
             event_id: row.try_get("event_id").map_err(map_err)?,

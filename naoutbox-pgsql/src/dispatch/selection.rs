@@ -138,7 +138,7 @@ pub(super) async fn load(
     let mut transaction = begin(claim).await?;
     // NOWAIT拒绝被锁的原头行；SKIP LOCKED在这里会越过同根顺序，不能改为投递后继事件。
     let selected = sqlx::query(
-        "SELECT id,event_id,aggregate_type,aggregate_id,event_type,traceparent,tenant, \
+        "SELECT id,event_id,aggregate_type,aggregate_id,event_type,traceparent,tenant,channel,attempts::bigint, \
          octet_length(payload) AS payload_length, \
          CASE WHEN octet_length(payload)<=$3 THEN payload ELSE NULL END AS payload \
          FROM outbox_event WHERE id=$1 AND event_id=$2 AND NOT dispatched AND NOT dead \

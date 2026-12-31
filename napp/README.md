@@ -102,9 +102,11 @@ async fn main(app: Application) -> anyhow::Result<()> {
 字段注入。例如 Service 在 Prepare 后能取得 `ManagedRedisProxy`，业务发布要等 Ready。
 
 启用 `outbox` 时，可以在 Service 的 UserHook 中调用 `app.register(nasa::outbox::MySqlOutbox::new())?`，
-让业务组件通过 `#[resource]` 持有默认库的写入句柄。独立投递计划在同一 UserHook 用
+让业务组件通过 `#[resource]` 持有默认库的写入句柄。PostgreSQL 启用 `outbox-pgsql` 后在相同阶段调用
+`app.register(nasa::outbox::pgsql::PgOutbox::new())?`，字段写 `#[resource] outbox: nasa::outbox::pgsql::PgOutbox`。
+独立投递计划在同一 UserHook 用
 `app.configure_outbox(plan)?` 提交。依赖该计划的写入从 Prepare 后的 initializer 开始。
-先在事务外准备表结构，确认业务表与 `outbox_event` 都使用 InnoDB。无租户归因时在同库事务中
+先在事务外准备表结构，使用 MySQL 时还要确认业务表与 `outbox_event` 都使用 InnoDB。无租户归因时在同库事务中
 调用 `append_transactional`，租户业务用 `append_transactional_with_context` 传入受信身份。
 Outbox、Saga、RedisJob 等在 Ready 发布的业务门面通过运行期 getter 取得。
 
@@ -1357,9 +1359,14 @@ Inbox 幂等、持久状态机和显式补偿，不提供跨服务 ACID、物理
 投递端在 Ready 核对事件表、所需的账本及死信结构后才开始工作。多数据源计划不能使用进程级配额
 或分片路由，受管 Saga 将接管的事务域也计入该限制。
 
-MySQL 写入策略在进程内冻结。即使后续启动失败，initializer 也可能已提交事件。同进程重试须保留
+MySQL 与 PostgreSQL 分别在进程内冻结写入策略。即使后续启动失败，initializer 也可能已提交事件。同进程重试须保留
 相同配额和路由，省略已有非空策略或替换内容会在 Prepare 失败。变更策略时，先处理历史在飞事件，
-再按新部署切换。MySQL 上限为 `0` 可禁止新增，PostgreSQL 仅接受正数且不可超过有符号 BIGINT 上限。
+再按新部署切换。两项策略先一起核对，冲突计划不会安装其中任何一项。MySQL 上限为 `0` 可禁止新增，PostgreSQL 仅接受正数且不可超过有符号 BIGINT 上限。
+
+未分片的写入也需要 `outbox_event.channel`。MySQL 的 `dead_at` 不得带自动更新属性。
+PostgreSQL 的死信或保留清理计划需要可空的 `dead_at_ms BIGINT`。旧表的 `attempts INTEGER`
+只能配合不超过 2147483647 的死信阈值，更大的阈值须先扩为 `BIGINT`。普通 `Block` 且未开启
+保留清理时可保留没有死信时间列的旧表。未设配额的投递无需账本。
 
 设限租户的全部写入须使用 `append_transactional_with_context`。首次启用前，在受控窗口内调用
 `reconcile_outbox_tenant_quota`，按当前在飞事件初始化账本，零上限租户也需要对账。

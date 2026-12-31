@@ -354,7 +354,7 @@ impl PgOutbox {
             .unwrap_or(-1);
         let rows = sqlx::query(
             "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, \
-             tenant, CASE WHEN dead THEN 1 ELSE 0 END AS candidate_kind, \
+             tenant, channel, attempts::bigint, CASE WHEN dead THEN 1 ELSE 0 END AS candidate_kind, \
              CASE WHEN dead THEN dead_at_ms ELSE dispatched_at_ms END AS lifecycle_at_ms \
              FROM outbox_event WHERE \
              (dispatched AND NOT dead AND dispatched_at_ms IS NOT NULL AND dispatched_at_ms <= $1) \
@@ -374,18 +374,7 @@ impl PgOutbox {
             .map(|row| {
                 let kind: i32 = row.try_get("candidate_kind").map_err(map_err)?;
                 let lifecycle_at_ms: i64 = row.try_get("lifecycle_at_ms").map_err(map_err)?;
-                let pending = PendingRow {
-                    id: row.try_get("id").map_err(map_err)?,
-                    event: OutboxEvent {
-                        event_id: row.try_get("event_id").map_err(map_err)?,
-                        aggregate_type: row.try_get("aggregate_type").map_err(map_err)?,
-                        aggregate_id: row.try_get("aggregate_id").map_err(map_err)?,
-                        event_type: row.try_get("event_type").map_err(map_err)?,
-                        payload: row.try_get("payload").map_err(map_err)?,
-                        traceparent: row.try_get("traceparent").map_err(map_err)?,
-                        tenant: row.try_get("tenant").map_err(map_err)?,
-                    },
-                };
+                let pending = super::parse_pending(row)?;
                 Ok(RetentionCandidate {
                     row: pending,
                     kind: if kind == 1 {

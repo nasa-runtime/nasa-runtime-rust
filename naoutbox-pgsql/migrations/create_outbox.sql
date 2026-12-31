@@ -9,7 +9,7 @@ CREATE TABLE outbox_event (
     tenant TEXT COLLATE "C" NOT NULL DEFAULT 'system' CHECK (octet_length(tenant) BETWEEN 1 AND 256),
     channel TEXT COLLATE "C" NOT NULL DEFAULT 'global' CHECK (octet_length(channel) BETWEEN 1 AND 64),
     dispatched BOOLEAN NOT NULL DEFAULT FALSE,
-    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    attempts BIGINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
     dead BOOLEAN NOT NULL DEFAULT FALSE,
     dead_at_ms BIGINT CHECK (dead_at_ms >= 0),
     created_at_ms BIGINT NOT NULL DEFAULT (FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)

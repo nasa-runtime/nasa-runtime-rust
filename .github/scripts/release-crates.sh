@@ -192,7 +192,7 @@ patch_candidates() {
         nadis-derive|nadisc-consul|namapper-macro|nanacos|napp-macro|\
         nadis|nafka|rest-discovery|\
         nadisc-runtime|natx|natx-pgsql|naws|\
-        nagrpc|namapper|namapper-pgsql|naoutbox-mysql|napp|nasa)
+        nagrpc|namapper|namapper-pgsql|naoutbox-mysql|naoutbox-pgsql|napp|nasa)
           printf '%s\n' "$item"
           ;;
       esac

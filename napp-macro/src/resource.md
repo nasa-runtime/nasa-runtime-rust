@@ -131,6 +131,15 @@ Mapper 的 `datasource` 仍选择数据库，REST Mapping 的 `qualifier` 仍选
   业务表和事件表的 InnoDB 引擎，再在同源事务中调用 `append_transactional`。租户事件须用
   `append_transactional_with_context` 传入受信身份，设限租户须先对账。登记句柄不会创建表，
   dispatcher 到 Ready 验表成功后才启动。
+- **PostgreSQL Outbox 写入端**。启用 `outbox-pgsql`，在 Service UserHook 内登记
+  `app.register(nasa::outbox::pgsql::PgOutbox::new())?`，默认库字段写
+  `#[resource] outbox: nasa::outbox::pgsql::PgOutbox`。若写入 `orders` 数据源，改用
+  `app.register_named("events", nasa::outbox::pgsql::PgOutbox::with_datasource("orders")?)?`，
+  字段写 `#[resource(name = "events")] outbox: nasa::outbox::pgsql::PgOutbox`。独立投递计划在
+  同一 UserHook 用 `app.configure_outbox(plan.with_datasource_ref("orders")?)?` 绑定同一数据源。
+  Prepare 核对完整路由与租户配额，冲突会在组件工厂执行前终止。业务在 initializer 或运行期使用
+  同源 PostgreSQL 事务，设限租户先完成账本对账，再通过 `append_transactional_with_context`
+  写入。登记写入句柄不会自动建表或开始投递。
 - **发现与出站 gRPC**。`app.discovery()?` 提供 `DiscoveryDirectory`；按逻辑连接选择可共享的 REST 客户端，
   或启用 `grpc-discovery` 后用 `grpc_factory` 获取 `DiscoveryGrpcFactory`，再登记所选句柄。客户端使用固定的
   发现连接和服务别名。业务自建的仓储、API 客户端或其他适配器使用相同的登记方式。
