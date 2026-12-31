@@ -106,7 +106,8 @@ async fn main(app: Application) -> anyhow::Result<()> {
 `app.register(nasa::outbox::pgsql::PgOutbox::new())?`，字段写 `#[resource] outbox: nasa::outbox::pgsql::PgOutbox`。
 独立投递计划在同一 UserHook 用
 `app.configure_outbox(plan)?` 提交。Prepare 核对独立与受管 Saga 计划的实际数据源，拒绝缺少计划、
-重复事务域或没有计划归属的业务发布目标。依赖计划的写入从 Prepare 后的 initializer 开始。
+重复事务域或没有计划归属的业务发布目标。不同数据源引用必须解析到不同物理事件表，
+同一表的不同业务目标由一个发布计划登记路由。依赖计划的写入从 Prepare 后的 initializer 开始。
 先在事务外准备表结构，使用 MySQL 时还要确认业务表与 `outbox_event` 都使用 InnoDB。无租户归因时在同库事务中
 调用 `append_transactional`，租户业务用 `append_transactional_with_context` 传入受信身份。
 Outbox、Saga、RedisJob 等在 Ready 发布的业务门面通过运行期 getter 取得。

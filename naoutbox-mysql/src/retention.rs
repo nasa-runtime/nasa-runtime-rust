@@ -15,7 +15,10 @@
 
 use std::time::Instant;
 
-use naoutbox_core::{OutboxArchive, OutboxEvent, OutboxRetentionPolicy, RetentionRoundReport};
+use naoutbox_core::{
+    confirm_archive_receipt, OutboxArchive, OutboxEvent, OutboxRetentionPolicy,
+    RetentionRoundReport,
+};
 use sqlx::{pool::PoolConnection, MySql, MySqlConnection, Row as _};
 
 use crate::{map_err, MySqlOutbox, OutboxStoreError};
@@ -574,7 +577,7 @@ impl MySqlOutbox {
         Ok(InnerEnd::Completed)
     }
 
-    /// 业务作用：为一批候选完成"归档收据在手"的删除前置，返回可进入最终复验的候选前缀长度。 收据获取顺序固定:先 `receipt_of` 重查（回包丢失后的幂等恢复），未归档才真实写入； 任一行拿不到收据即停止收集（保序：后续行留待下一轮），绝不跳行删除。
+    /// 业务作用：为一批候选完成"归档收据在手"的删除前置，返回可进入最终复验的候选前缀长度。 收据获取顺序固定:先 `receipt_for_event` 重查（回包丢失后的幂等恢复），未归档才真实写入； 任一行拿不到收据即停止收集（保序：后续行留待下一轮），绝不跳行删除。
     ///
     /// 参数说明：
     /// - `require_receipt`：本批是否必须取得匹配事件身份的归档收据。
@@ -613,33 +616,20 @@ impl MySqlOutbox {
                 break;
             }
             let remaining = deadline - now;
-            let settled = tokio::time::timeout(remaining, async {
-                // 回包丢失恢复:先重查收据,已归档则不重写;未归档才执行幂等写入。
-                let receipt = match archive
-                    .receipt_of(&candidate.event.event_id)
-                    .await
-                    .map_err(|error| OutboxStoreError::new(error.reason.clone()))?
-                {
-                    Some(receipt) => receipt,
-                    None => archive
-                        .archive(&candidate.event)
-                        .await
-                        .map_err(|error| OutboxStoreError::new(error.reason.clone()))?,
-                };
-                Ok::<_, OutboxStoreError>(receipt)
-            })
+            // 回包丢失后先复验归档端的完整事件，只有确定未归档时才发起写入。
+            let settled = tokio::time::timeout(
+                remaining,
+                confirm_archive_receipt(archive, &candidate.event),
+            )
             .await;
-            let receipt = match settled {
-                Ok(receipt) => receipt?,
+            match settled {
+                Ok(result) => {
+                    result?;
+                }
                 Err(_) => {
                     report.budget_exhausted = true;
                     break;
                 }
-            };
-            if receipt.event_id != candidate.event.event_id {
-                return Err(OutboxStoreError::new(
-                    "archive receipt does not match the event identity",
-                ));
             }
             report.archived += 1;
             cleared += 1;
@@ -786,6 +776,7 @@ async fn delete_candidates_committed(
         window.time_column,
     );
     let mut deleted = 0;
+    let mut disposals = Vec::new();
     for candidate in candidates {
         // 归档期间没有持有事件行锁。删除谓词锁住当前行，并以同一终态、时间和内容核对归档事实。
         let result = before_commit!(deadline, async {
@@ -811,19 +802,44 @@ async fn delete_candidates_committed(
         }
         deleted += result.rows_affected();
         if let Some(approval) = approval {
-            // 只有本事务确实删除了死信才写处置凭据，两项变更同提交或同回滚。
-            before_commit!(deadline, async {
-                sqlx::query(
-                    "INSERT INTO outbox_dead_disposal (event_id, approval, receipt_event_id) \
-                     VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE approval = VALUES(approval)",
-                )
-                .bind(&candidate.event.event_id)
-                .bind(approval)
-                .bind(&candidate.event.event_id)
-                .execute(&mut *connection)
-                .await
-                .map_err(map_delete_err)
-            });
+            let event_id = candidate.event.event_id.as_str();
+            // 保留既有处置账目的原始批准与收据，冲突时回滚源行删除和本批的其它写入。
+            match before_commit!(deadline, disposal_matches(connection, event_id, approval)) {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(OutboxStoreError::new(
+                        "outbox dead disposal conflicts with the archive receipt",
+                    ))
+                }
+                None => {
+                    let inserted = before_commit!(deadline, async {
+                        sqlx::query(
+                            "INSERT INTO outbox_dead_disposal (event_id, approval, receipt_event_id) VALUES (?, ?, ?)",
+                        )
+                        .bind(event_id)
+                        .bind(approval)
+                        .bind(event_id)
+                        .execute(&mut *connection)
+                        .await
+                        .map_err(map_delete_err)
+                    });
+                    if inserted.rows_affected() != 1 {
+                        return Err(OutboxStoreError::new(
+                            "outbox dead disposal was not inserted",
+                        ));
+                    }
+                }
+            }
+            disposals.push((event_id, approval));
+        }
+    }
+    // 最后一个候选的删除也可能触发处置表写入，必须在所有关联写入完成后核对整批凭据。
+    for (event_id, approval) in disposals {
+        if before_commit!(deadline, disposal_matches(connection, event_id, approval)) != Some(true)
+        {
+            return Err(OutboxStoreError::new(
+                "outbox dead disposal was not persisted",
+            ));
         }
     }
     // 发出 COMMIT 后等待明确答复，避免截止时间掩盖数据库可能已完成的删除。
@@ -835,4 +851,29 @@ async fn delete_candidates_committed(
         .await
         .map_err(map_commit_err)?;
     Ok(TxOutcome::Committed(deleted))
+}
+
+/// 业务作用：锁定死信处置记录，并按完整字节复核事件身份、批准和收据。
+///
+/// 参数说明：
+/// - `connection`：源事件删除和死信处置共用的事务连接。
+/// - `event_id`：源事件的稳定 ID，也是已验证收据的事件身份。
+/// - `approval`：清理策略提供的独立批准标识。
+///
+/// 返回：无记录返回 None，已有记录返回是否精确匹配，读取失败时拒绝提交。
+async fn disposal_matches(
+    connection: &mut MySqlConnection,
+    event_id: &str,
+    approval: &str,
+) -> Result<Option<bool>, OutboxStoreError> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT event_id, approval, receipt_event_id FROM outbox_dead_disposal WHERE event_id = ? FOR UPDATE",
+    )
+    .bind(event_id)
+    .fetch_optional(connection)
+    .await
+    .map_err(map_delete_err)?;
+    Ok(row.map(|(id, actual_approval, receipt_id)| {
+        id == event_id && actual_approval == approval && receipt_id == event_id
+    }))
 }

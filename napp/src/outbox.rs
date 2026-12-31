@@ -129,6 +129,72 @@ impl std::ops::Deref for ManagedOutbox {
     }
 }
 
+/// 业务作用：校验一个受管发布计划对应一个实际事件表，避免连接别名争用同一批持久事件。
+///
+/// 参数说明：
+/// - `phase`：本次结构核对所属的启动阶段。
+/// - `sources`：已冻结的计划数据源和实际后端。
+///
+/// 返回：实际目标互不重叠时成功；重复目标或数据库身份无法核实则拒绝启动。
+async fn verify_distinct_outbox_tables<'a>(
+    phase: ApplicationPhase,
+    sources: impl ExactSizeIterator<Item = (&'a str, OutboxBackend)>,
+) -> ApplicationResult<()> {
+    if sources.len() < 2 {
+        return Ok(());
+    }
+    #[cfg(feature = "outbox")]
+    let mut mysql_databases = std::collections::BTreeSet::new();
+    #[cfg(feature = "outbox-pgsql")]
+    let probe = rand::random::<i64>();
+    #[cfg(feature = "outbox-pgsql")]
+    let mut pg_held = Vec::new();
+    for (datasource, backend) in sources {
+        let distinct = match backend {
+            #[cfg(feature = "outbox")]
+            OutboxBackend::MySql => {
+                let database = naoutbox_mysql::outbox_startup_database(datasource)
+                    .await
+                    .map_err(|error| {
+                        outbox_source_error(
+                            phase,
+                            "outbox physical database could not be verified",
+                            error,
+                        )
+                    })?;
+                mysql_databases.insert(database)
+            }
+            #[cfg(feature = "outbox-pgsql")]
+            OutboxBackend::PostgreSql => {
+                let claim = naoutbox_pgsql::claim_outbox_startup_namespace(datasource, probe)
+                    .await
+                    .map_err(|error| {
+                        outbox_source_error(
+                            phase,
+                            "outbox physical namespace could not be verified",
+                            error,
+                        )
+                    })?;
+                // 每个已核对的命名空间都持锁到本次检查完成，后续连接才能发现实际重叠。
+                match claim {
+                    Some(claim) => {
+                        pg_held.push(claim);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        };
+        if !distinct {
+            return Err(outbox_error(
+                phase,
+                "outbox plans resolve to the same physical event table",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 业务作用：按当前编译能力校验 lane 名，保证配置在具体 adapter 安装前得到一致裁决。
 ///
 /// 参数说明：
@@ -2273,6 +2339,7 @@ impl ApplicationComponent for OutboxComponent {
                     "multi-datasource Outbox plans cannot share process-wide channel routes or tenant quotas",
                 ));
             }
+            let mut resolved = Vec::with_capacity(policies.len());
             for policy in policies {
                 let outbox = create_managed_outbox(
                     application,
@@ -2280,7 +2347,18 @@ impl ApplicationComponent for OutboxComponent {
                     ApplicationPhase::Prepare,
                 )
                 .await?;
-                policy.install(outbox.backend).map_err(|error| {
+                resolved.push((policy, outbox.backend));
+            }
+            // 写入策略冻结和 DI 发布前先核对物理表，连接别名不得把不同发布端接到同一队列上。
+            verify_distinct_outbox_tables(
+                ApplicationPhase::Prepare,
+                resolved
+                    .iter()
+                    .map(|(policy, backend)| (policy.datasource.as_str(), *backend)),
+            )
+            .await?;
+            for (policy, backend) in resolved {
+                policy.install(backend).map_err(|error| {
                     outbox_source_error(
                         ApplicationPhase::Prepare,
                         "outbox write policy could not be installed",
@@ -2442,6 +2520,14 @@ impl ApplicationComponent for OutboxComponent {
                 prepared.push((outbox, plan, datasource_settings, lanes));
             }
 
+            // initializer 可能刚完成建表，移交发布权限前按实际解析出的表再核对一次。
+            verify_distinct_outbox_tables(
+                ApplicationPhase::Ready,
+                published_outboxes
+                    .iter()
+                    .map(|(name, outbox)| (name.as_str(), outbox.backend)),
+            )
+            .await?;
             // 指标源在 lane 计划冻结后注册,最坏序列数因此可精确承诺:
             // 21 个无 label family 各一条 + 每个冻结 channel lane 四条。
             let worst_case_series = OUTBOX_FIXED_METRIC_SERIES.saturating_add(

@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Mutex;
+use std::{future::Future, pin::Pin, sync::Mutex};
 
 /// 持久 Outbox 的脱敏合同错误；不携带 SQL、凭据、endpoint 或事件正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,7 +380,8 @@ impl std::error::Error for OutboxArchiveError {}
 /// 把待清理事件写入归档端的合同。
 ///
 /// **删除的前置是收据**：`archive` 必须按 `event_id` 幂等——重复归档同一事件不产生第二份
-/// 记录；回包丢失时清理执行器用 `receipt_of` 重查而不是盲目重写，也绝不在无收据时删源行。
+/// 记录。已有同 ID 且内容冲突时返回错误。回包丢失时清理执行器用 `receipt_for_event`
+/// 复验归档事实；只有确认本次快照的收据才能用于删除。
 /// 归档 payload 沿用原分类加密与授权，不进日志。
 #[async_trait::async_trait]
 pub trait OutboxArchive {
@@ -402,6 +403,57 @@ pub trait OutboxArchive {
         &self,
         event_id: &str,
     ) -> Result<Option<ArchiveReceipt>, OutboxArchiveError>;
+
+    /// 业务作用：在删除前证明已保存的归档与当前完整事件一致。
+    ///
+    /// 参数说明：
+    /// - `event`：已领取、待清理的完整事件快照。
+    ///
+    /// 返回：归档事实与快照一致时返回收据，确定缺失时返回 None，内容冲突或证据不足时返回错误。
+    /// 仅支持按 ID 查收据的实现默认保留已有归档的源记录，直到能提供内容复验证据。
+    fn receipt_for_event<'a>(
+        &'a self,
+        event: &'a OutboxEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ArchiveReceipt>, OutboxArchiveError>> + Send + 'a>>
+    {
+        let receipt = self.receipt_of(&event.event_id);
+        Box::pin(async move {
+            // 旧收据只能证明该 ID 曾归档，无法授权删除当前快照。
+            if receipt.await?.is_some() {
+                return Err(OutboxArchiveError::new(
+                    "archive receipt cannot verify the event contents",
+                ));
+            }
+            Ok(None)
+        })
+    }
+}
+
+/// 业务作用：先复验已归档事实，再为明确缺失的事件取得新收据，以保护跨轮重试中的源记录。
+///
+/// 参数说明：
+/// - `archive`：遵循事件内容复验合同的归档端。
+/// - `event`：待清理的完整事件快照。
+///
+/// 返回：归档端确认当前事件且收据身份一致时成功，存储失败或冲突时拒绝删除。
+pub async fn confirm_archive_receipt<A: OutboxArchive + ?Sized>(
+    archive: &A,
+    event: &OutboxEvent,
+) -> Result<ArchiveReceipt, OutboxStoreError> {
+    let receipt = match archive.receipt_for_event(event).await {
+        Ok(Some(receipt)) => receipt,
+        Ok(None) => archive
+            .archive(event)
+            .await
+            .map_err(|error| OutboxStoreError::new(error.reason))?,
+        Err(error) => return Err(OutboxStoreError::new(error.reason)),
+    };
+    if receipt.event_id != event.event_id {
+        return Err(OutboxStoreError::new(
+            "archive receipt identity does not match the outbox event",
+        ));
+    }
+    Ok(receipt)
 }
 
 // ───────────────────────────── dispatcher(轮询投递核心)─────────────────────────────

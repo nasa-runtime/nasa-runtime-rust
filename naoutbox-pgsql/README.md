@@ -2,8 +2,8 @@
 
 `naoutbox-pgsql` 把业务事实与等待投递的事件写入同一个命名 PostgreSQL datasource 和 ambient transaction，
 消除“业务已提交但消息没有持久化”的窗口。dispatcher 以数据库 owner 租约和递增 fencing token 取得
-global 或单 lane 权威。原批次入口通过 `FOR UPDATE SKIP LOCKED` 按稳定 `id` 升序领取候选，
-只确认下游已接收的成功前缀；显式聚合根轮转入口允许独立业务继续投递，同时保留失败聚合根的原头事件。
+global 或单 lane 权威。普通批次按稳定 `id` 升序确定候选，一旦本批中有待投递行无法加锁就让路，保留原就绪判断。
+批次只确认下游已接收的成功前缀。显式聚合根轮转入口允许独立业务继续投递，同时保留失败聚合根的原头事件。
 两种读取策略均按精确 `id + event_id` 确认，复用租约、fencing 和事务内配额释放。
 回写事务在最后一次关联写入后结算延迟约束，再核对成功前缀或首个失败事件的租户、通道、聚合身份、事件类型、
 正文、追踪上下文、次数和终态时间，并复核相关账本。若触发器保留旧行或改写内容，整批回写
@@ -92,7 +92,9 @@ Application 的受管 dispatcher 不会自动切换到该策略，使用者须�
 
 保留清理只处理达到最小年龄的已投递行，或具备独立批准和归档收据的死信。待投递行永不进入候选；
 删除使用有界批次、精确主键集合和 retention owner fencing，不运行无界 `DELETE`。owner 竞争、候选查询、
-归档等待和提交前删除步骤都受单轮时间预算约束；预算耗尽时源行保留，下一轮先复验可能已经生成的归档收据。
+归档等待、取连接和提交前步骤共用单轮期限。预算耗尽时回滚未提交的删除，发送 COMMIT 后等待明确结果。
+清理前核对现行事件与归档快照和年龄条件；跨轮恢复要用 `receipt_for_event` 复验证据，仅有事件 ID 的旧收据
+不足以授权删除。死信删除与批准及收据的最终核验在同一事务中完成。
 
 ## 配置与观测
 
@@ -109,8 +111,8 @@ Application 的受管 dispatcher 不会自动切换到该策略，使用者须�
   `verify_outbox_dispatch_schema_for(datasource, max_attempts, retention)`，其中 `None` 表示阻塞模式，
   `retention` 传入 `Some(&policy)` 或 `None`。投递依赖 `outbox_dispatch_owner` 的租约与 fencing 列，
   清理死信还需要 `outbox_dead_disposal` 记录处置凭据。启用配额时还需调用 `verify_outbox_tenant_quota_schema_for`。
-  `outbox_dispatch_owner` 需要 `(owner_role, lane)` 的立即唯一索引，事件表需要可生成的 `BIGINT id`
-  以及可保存 epoch 毫秒的 `BIGINT` 时间列，终态时间列必须可空。
+  `outbox_dispatch_owner` 需要 `(owner_role, lane)` 的立即唯一索引以及可写的非空 `BIGINT` 租约和令牌列。
+  事件表的 `BIGINT id` 必须使用 identity 或序列默认值，追踪字段和 `BIGINT` 终态时间列必须可空。
 
 本 crate 不读取 Application YAML，也不自行启动后台任务。standalone 宿主需要显式初始化
 `natx-pgsql` registry、安装冻结策略并拥有 dispatcher 生命周期；通过 `nasa` 同时开启 `application` 与

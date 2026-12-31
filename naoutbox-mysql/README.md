@@ -14,7 +14,8 @@ Ready 会核对当前库的事件表引擎，无法确认时拒绝继续。业�
 
 `outbox_event.id` 必须是单列主键、带符号整数且可自增，供 dispatcher 按 `i64` 读取。
 `event_id` 必须有完整的单列唯一索引。清理最终核对归档使用的事件身份、内容、终态时间及保留期，
-只为实际删除的死信写入处置凭据。
+只为实际删除的死信写入和复验处置凭据。已有归档须通过 `receipt_for_event` 核对完整内容，已有处置
+凭据有冲突时保留源行。`traceparent` 使用可空字符列，供投递端读取和转发非空追踪上下文。
 
 新事件的 INSERT 显式设置 `dispatched=0`、`dead=0`、`attempts=0` 和 `dispatched_at=NULL`。
 所有追加都写入 `channel`，未分片时使用 `global`。普通追加不依赖死信时间列，已提供 `dead_at`

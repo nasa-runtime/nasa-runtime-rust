@@ -6,7 +6,8 @@
 use std::time::Instant;
 
 use naoutbox_core::{
-    ArchiveReceipt, OutboxArchive, OutboxEvent, OutboxRetentionPolicy, RetentionRoundReport,
+    confirm_archive_receipt, ArchiveReceipt, OutboxArchive, OutboxRetentionPolicy,
+    RetentionRoundReport,
 };
 use sqlx::Row as _;
 
@@ -230,7 +231,7 @@ impl PgOutbox {
                             Some(receipt)
                         }
                         Err(_) => {
-                            // 归档调用被截止时不删除源行；下一轮先用 receipt_of 复验远端可能已落地的事实。
+                            // 归档调用被截止时不删除源行；下一轮先用 receipt_for_event 复验远端可能已落地的事实。
                             report.budget_exhausted = true;
                             break;
                         }
@@ -266,14 +267,14 @@ impl PgOutbox {
                 }
                 Err(error) => return Err(error),
             };
-            let mut deleted_any = false;
+            let mut deferred_candidate = false;
             for ((candidate, _receipt), was_deleted) in
                 candidates.iter().zip(&receipts).zip(deleted)
             {
                 if !was_deleted {
+                    deferred_candidate = true;
                     continue;
                 }
-                deleted_any = true;
                 match candidate.kind {
                     CandidateKind::Dispatched => {
                         report.deleted_dispatched = report.deleted_dispatched.saturating_add(1);
@@ -283,7 +284,8 @@ impl PgOutbox {
                     }
                 }
             }
-            if !deleted_any {
+            if deferred_candidate {
+                // 保留变化后的行，交给下一轮重新核对年龄和已有归档证据。
                 break;
             }
         }
@@ -408,119 +410,180 @@ impl PgOutbox {
         candidates: &[RetentionCandidate],
         receipts: &[Option<ArchiveReceipt>],
     ) -> Result<Vec<bool>, OutboxStoreError> {
-        let remaining_ms = remaining_millis(deadline)
-            .ok_or_else(|| OutboxStoreError::new(RETENTION_BUDGET_EXHAUSTED_REASON))?;
-        let mut transaction = claim.pool.begin().await.map_err(map_err)?;
-        let lock_wait_ms = remaining_ms.min(5_000);
-        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-            .bind(format!("{lock_wait_ms}ms"))
-            .execute(&mut *transaction)
-            .await
-            .map_err(map_delete_error)?;
-        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-            .bind(format!("{remaining_ms}ms"))
-            .execute(&mut *transaction)
-            .await
-            .map_err(map_delete_error)?;
-        // 删除与处置证据是不可逆治理动作，必须在已收紧超时的同一事务内再次复验 fencing。
-        ensure_owner(&mut transaction, claim).await?;
-        let mut deleted = Vec::with_capacity(candidates.len());
-        for (candidate, receipt) in candidates.iter().zip(receipts) {
-            let affected = match candidate.kind {
-                CandidateKind::Dispatched => {
-                    if policy.archive_required && receipt.is_none() {
-                        return Err(OutboxStoreError::new(
-                            "dispatched retention requires an archive receipt",
-                        ));
-                    }
-                    sqlx::query(
-                        "DELETE FROM outbox_event WHERE id = $1 AND event_id = $2 \
-                         AND dispatched AND NOT dead AND dispatched_at_ms = $3 \
-                         AND dispatched_at_ms <= $4",
-                    )
-                    .bind(candidate.row.id)
-                    .bind(&candidate.row.event.event_id)
-                    .bind(candidate.lifecycle_at_ms)
-                    .bind(now_ms.saturating_sub(policy.dispatched_min_age_ms))
+        let budget_error = || OutboxStoreError::new(RETENTION_BUDGET_EXHAUSTED_REASON);
+        // 从取连接开始使用同一个截止点；超时会丢弃事务，已执行的删除与凭据都随之回滚。
+        let (transaction, deleted) = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            async {
+                let mut transaction = claim.pool.begin().await.map_err(map_err)?;
+                let remaining_ms = remaining_millis(deadline).ok_or_else(budget_error)?;
+                sqlx::query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)")
+                    .bind(format!("{}ms", remaining_ms.min(5_000)))
+                    .bind(format!("{remaining_ms}ms"))
                     .execute(&mut *transaction)
                     .await
-                    .map_err(map_delete_error)?
-                    .rows_affected()
-                }
-                CandidateKind::Dead => {
-                    let receipt = receipt.as_ref().ok_or_else(|| {
-                        OutboxStoreError::new("dead-letter retention requires an archive receipt")
-                    })?;
-                    let approval = policy.dead_approval.as_deref().ok_or_else(|| {
-                        OutboxStoreError::new("dead-letter retention requires approval")
-                    })?;
-                    let affected = sqlx::query(
-                        "DELETE FROM outbox_event WHERE id = $1 AND event_id = $2 \
-                         AND dead AND NOT dispatched AND dead_at_ms = $3 AND dead_at_ms <= $4",
-                    )
-                    .bind(candidate.row.id)
-                    .bind(&candidate.row.event.event_id)
-                    .bind(candidate.lifecycle_at_ms)
-                    .bind(now_ms.saturating_sub(policy.dead_min_age_ms.unwrap_or(i64::MAX)))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(map_delete_error)?
-                    .rows_affected();
-                    if affected == 1 {
-                        // 处置证据与源行删除共享事务，不能留下“已处置但源行仍存在”的半完成状态。
-                        sqlx::query(
-                            "INSERT INTO outbox_dead_disposal \
-                             (event_id, approval, receipt_event_id, disposed_at_ms) \
-                             VALUES ($1, $2, $3, $4) ON CONFLICT (event_id) DO UPDATE SET \
-                             approval = EXCLUDED.approval, receipt_event_id = EXCLUDED.receipt_event_id, \
-                             disposed_at_ms = EXCLUDED.disposed_at_ms",
-                        )
-                        .bind(&candidate.row.event.event_id)
-                        .bind(approval)
-                        .bind(&receipt.event_id)
-                        .bind(now_ms)
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(map_delete_error)?;
-                    }
-                    affected
-                }
-            };
-            deleted.push(affected == 1);
+                    .map_err(map_delete_error)?;
+                // 先锁定并复验 owner，失权的清理实例无权删除任何候选或写入处置事实。
+                ensure_owner(&mut transaction, claim).await?;
+                let deleted = delete_and_verify(
+                    &mut transaction,
+                    policy,
+                    now_ms,
+                    candidates,
+                    receipts,
+                ).await?;
+                Ok::<_, OutboxStoreError>((transaction, deleted))
+            },
+        ).await.map_err(|_| budget_error())??;
+        // COMMIT 发出前最后检查期限，发出后必须等待真实应答。
+        if Instant::now() >= deadline {
+            return Err(budget_error());
         }
         transaction.commit().await.map_err(map_commit_error)?;
         Ok(deleted)
     }
 }
 
-/// 业务作用：取得或复验某事件的幂等归档收据，回包丢失时先重查而不盲目重写。
+/// 业务作用：在当前持锁事务内，以归档时的完整事件和终态核对删除资格，并结算实际删除的死信凭据。
 ///
 /// 参数说明：
-/// - `archive`：幂等归档端。
-/// - `event`：待取得归档证据的完整事件。
+/// - `connection`：已复验清理 owner 的事务连接。
+/// - `policy`：冻结保留策略。
+/// - `now_ms`：本轮固定的 epoch 毫秒时刻。
+/// - `candidates`：领取的有界候选快照。
+/// - `receipts`：与候选一一对应的归档结果。
 ///
-/// 返回：收据身份与事件一致时成功；归档失败、缺失或身份不一致返回脱敏错误。
-async fn confirm_archive_receipt<A>(
-    archive: &A,
-    event: &OutboxEvent,
-) -> Result<ArchiveReceipt, OutboxStoreError>
-where
-    A: OutboxArchive + ?Sized,
-{
-    let receipt = match archive.receipt_of(&event.event_id).await {
-        Ok(Some(receipt)) => receipt,
-        Ok(None) => archive
-            .archive(event)
+/// 返回：每个候选的实际删除结果；收据、处置凭据或数据库校验失败时禁止提交。
+async fn delete_and_verify(
+    connection: &mut sqlx::PgConnection,
+    policy: &OutboxRetentionPolicy,
+    now_ms: i64,
+    candidates: &[RetentionCandidate],
+    receipts: &[Option<ArchiveReceipt>],
+) -> Result<Vec<bool>, OutboxStoreError> {
+    let mut deleted = Vec::with_capacity(candidates.len());
+    let mut disposals = Vec::new();
+    for (candidate, receipt) in candidates.iter().zip(receipts) {
+        let (terminal_predicate, min_age) = match candidate.kind {
+            CandidateKind::Dispatched => (
+                "dispatched AND NOT dead AND dispatched_at_ms = $3 AND dispatched_at_ms <= $4",
+                policy.dispatched_min_age_ms,
+            ),
+            CandidateKind::Dead => (
+                "dead AND NOT dispatched AND dead_at_ms = $3 AND dead_at_ms <= $4",
+                policy.dead_min_age_ms.unwrap_or(i64::MAX),
+            ),
+        };
+        if (policy.archive_required || candidate.kind == CandidateKind::Dead) && receipt.is_none() {
+            return Err(OutboxStoreError::new(
+                "retention requires a matching archive receipt",
+            ));
+        }
+        let event = &candidate.row.event;
+        let sql = format!(
+            "DELETE FROM outbox_event WHERE id = $1 AND event_id COLLATE \"C\" = $2 AND {terminal_predicate} \
+             AND aggregate_type COLLATE \"C\" = $5 AND aggregate_id COLLATE \"C\" = $6 \
+             AND event_type COLLATE \"C\" = $7 AND payload = $8 \
+             AND traceparent COLLATE \"C\" IS NOT DISTINCT FROM $9 \
+             AND tenant COLLATE \"C\" = $10 AND channel COLLATE \"C\" = $11 AND attempts::bigint = $12"
+        );
+        // 归档期间未持行锁，DELETE 必须复验现行的内容、身份、终态和原保留截止。
+        let affected = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(candidate.row.id)
+            .bind(&event.event_id)
+            .bind(candidate.lifecycle_at_ms)
+            .bind(now_ms.saturating_sub(min_age))
+            .bind(&event.aggregate_type)
+            .bind(&event.aggregate_id)
+            .bind(&event.event_type)
+            .bind(&event.payload)
+            .bind(&event.traceparent)
+            .bind(&event.tenant)
+            .bind(&candidate.row.channel)
+            .bind(candidate.row.attempts)
+            .execute(&mut *connection)
             .await
-            .map_err(|error| OutboxStoreError::new(error.reason))?,
-        Err(error) => return Err(OutboxStoreError::new(error.reason)),
-    };
-    if receipt.event_id != event.event_id {
-        return Err(OutboxStoreError::new(
-            "archive receipt identity does not match the outbox event",
-        ));
+            .map_err(map_delete_error)?
+            .rows_affected();
+        deleted.push(affected == 1);
+        if affected == 1 && candidate.kind == CandidateKind::Dead {
+            let approval = policy
+                .dead_approval
+                .as_deref()
+                .ok_or_else(|| OutboxStoreError::new("dead-letter retention requires approval"))?;
+            let receipt = receipt.as_ref().ok_or_else(|| {
+                OutboxStoreError::new("dead-letter retention requires an archive receipt")
+            })?;
+            // 仅为本次实际删除的死信持久化处置事实，先核实已有记录，禁止覆盖历史冲突。
+            match disposal_matches(connection, &event.event_id, approval, &receipt.event_id).await?
+            {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(OutboxStoreError::new(
+                        "outbox dead disposal conflicts with the archive receipt",
+                    ))
+                }
+                None => {
+                    let inserted = sqlx::query(
+                        "INSERT INTO outbox_dead_disposal (event_id, approval, receipt_event_id, disposed_at_ms) VALUES ($1, $2, $3, $4)",
+                    )
+                    .bind(&event.event_id)
+                    .bind(approval)
+                    .bind(&receipt.event_id)
+                    .bind(now_ms)
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(map_delete_error)?;
+                    if inserted.rows_affected() != 1 {
+                        return Err(OutboxStoreError::new(
+                            "outbox dead disposal was not inserted",
+                        ));
+                    }
+                }
+            }
+            disposals.push((event.event_id.as_str(), approval, receipt.event_id.as_str()));
+        }
     }
-    Ok(receipt)
+    // 清理事务独占约束时序；结算延迟触发器后再核对，防止提交时改写处置凭据。
+    sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+        .execute(&mut *connection)
+        .await
+        .map_err(map_delete_error)?;
+    for (event_id, approval, receipt_id) in disposals {
+        if disposal_matches(connection, event_id, approval, receipt_id).await? != Some(true) {
+            return Err(OutboxStoreError::new(
+                "outbox dead disposal was not persisted",
+            ));
+        }
+    }
+    Ok(deleted)
+}
+
+/// 业务作用：锁定并逐字核对死信处置账目的身份、批准和收据。
+///
+/// 参数说明：
+/// - `connection`：删除与处置共用的事务连接。
+/// - `event_id`：实际删除的源事件 ID。
+/// - `approval`：本次生效的独立批准。
+/// - `receipt_id`：已与归档快照匹配的收据身份。
+///
+/// 返回：缺行返回 None，匹配或冲突返回相应布尔值，存储失败时拒绝提交。
+async fn disposal_matches(
+    connection: &mut sqlx::PgConnection,
+    event_id: &str,
+    approval: &str,
+    receipt_id: &str,
+) -> Result<Option<bool>, OutboxStoreError> {
+    sqlx::query_scalar(
+        "SELECT event_id COLLATE \"C\" = $1 AND approval COLLATE \"C\" = $2 AND receipt_event_id COLLATE \"C\" = $3 \
+         FROM outbox_dead_disposal WHERE event_id = $1 FOR UPDATE",
+    )
+    .bind(event_id)
+    .bind(approval)
+    .bind(receipt_id)
+    .fetch_optional(connection)
+    .await
+    .map_err(map_delete_error)
 }
 
 /// 业务作用：把剩余墙钟预算转换为 PostgreSQL 可接受的正毫秒上限。

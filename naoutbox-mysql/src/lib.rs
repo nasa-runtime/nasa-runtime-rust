@@ -237,6 +237,26 @@ pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
     verify_outbox_event_schema_for(natx::DEFAULT_DATASOURCE).await
 }
 
+/// 业务作用：读取 MySQL 事件基表所在的物理实例与数据库，用于排除指向同一表的多个发布计划。
+///
+/// 参数说明：
+/// - `datasource`：待核对的受管数据源。
+///
+/// 返回：服务器身份和按服务器规则规范化的当前库名，连接或身份不可用时返回错误。
+#[doc(hidden)]
+pub async fn outbox_startup_database(
+    datasource: &str,
+) -> Result<(String, String), OutboxStoreError> {
+    let mut connection = natx::conn_for(datasource).await.map_err(map_err)?;
+    sqlx::query_as(
+        "SELECT CAST(@@server_uuid AS CHAR), \
+         CASE WHEN @@lower_case_table_names = 0 THEN DATABASE() ELSE LOWER(DATABASE()) END",
+    )
+    .fetch_one(connection.as_mut())
+    .await
+    .map_err(map_err)
+}
+
 /// 业务作用：在指定 datasource 上校验 Outbox 通用事件表合同。
 ///
 /// 参数说明：
@@ -468,7 +488,9 @@ async fn verify_outbox_event_storage_on(
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
            AND (COLUMN_NAME = 'created_at' AND COLUMN_DEFAULT IS NOT NULL \
              OR COLUMN_NAME <> 'created_at' AND GENERATION_EXPRESSION = '' \
-                 AND (COLUMN_NAME <> 'traceparent' OR IS_NULLABLE = 'YES') \
+                 AND (COLUMN_NAME <> 'traceparent' OR (IS_NULLABLE = 'YES' \
+                     AND DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext') \
+                     AND CHARACTER_SET_NAME <> 'binary' AND CHARACTER_MAXIMUM_LENGTH >= 64)) \
                  AND (COLUMN_NAME <> 'attempts' OR DATA_TYPE IN ('tinyint','smallint','mediumint','int','bigint')))",
     )
     .fetch_all(&mut *connection)

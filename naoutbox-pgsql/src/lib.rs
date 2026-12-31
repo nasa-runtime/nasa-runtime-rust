@@ -267,6 +267,41 @@ pub async fn verify_outbox_event_schema() -> Result<(), OutboxStoreError> {
     verify_outbox_event_schema_for(natx_pgsql::DEFAULT_DATASOURCE).await
 }
 
+/// 业务作用：为同一启动轮次探测 PostgreSQL 投递事件表所属的实际命名空间。
+///
+/// 参数说明：
+/// - `datasource`：待核对的受管数据源。
+/// - `probe`：同一次计划核对共用的随机值。
+///
+/// 返回：事务句柄持有本次探测锁，发现同库同命名空间已被占用时返回 None，连接或解析失败返回错误。
+#[doc(hidden)]
+pub async fn claim_outbox_startup_namespace(
+    datasource: &str,
+    probe: i64,
+) -> Result<Option<Transaction<'static, Postgres>>, OutboxStoreError> {
+    let pool = natx_pgsql::pool_for_datasource(datasource).map_err(map_err)?;
+    let mut transaction = pool.begin().await.map_err(map_err)?;
+    // 有表时按实际解析的命名空间，尚未自举时按 CREATE TABLE 的当前 schema。
+    // 锁由物理数据库管理，多个连接地址或池别名无法绕过同一轮次的竞争。
+    let acquired: Option<bool> = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended( \
+           'outbox-startup:' || COALESCE( \
+             (SELECT nspname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+              WHERE c.oid = to_regclass('outbox_event')), current_schema()::text), $1))",
+    )
+    .bind(probe)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(map_err)?;
+    match acquired {
+        Some(true) => Ok(Some(transaction)),
+        Some(false) => Ok(None),
+        None => Err(OutboxStoreError::new(
+            "outbox event table namespace is unavailable",
+        )),
+    }
+}
+
 /// 业务作用：在指定 PostgreSQL datasource 上校验 Outbox 通用事件表合同。
 ///
 /// 参数说明：
@@ -311,6 +346,22 @@ pub async fn verify_outbox_dispatch_schema_for(
         ],
     )
     .await?;
+    // 租约写入 epoch 毫秒，令牌由 RETURNING 直接按 i64 解码；列名正确不足以证明可接管。
+    let owner_counters: Vec<String> = sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute WHERE attrelid = 'outbox_dispatch_owner'::regclass \
+         AND attname IN ('fencing_token', 'lease_until_ms') AND NOT attisdropped \
+         AND atttypid = 'bigint'::regtype AND attnotnull AND attgenerated = '' AND attidentity = ''",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    for column in ["fencing_token", "lease_until_ms"] {
+        if !owner_counters.iter().any(|name| name == column) {
+            return Err(OutboxStoreError::new(format!(
+                "outbox_dispatch_owner.{column} must be a writable non-null BIGINT",
+            )));
+        }
+    }
     // 接管语句依赖 role 与 lane 的立即唯一仲裁，只有列名或一条普通索引无法防止重复权威。
     let owner_arbiter: bool = sqlx::query_scalar(
         "SELECT COALESCE(bool_and(i.indimmediate), FALSE) FROM pg_index i \
@@ -430,23 +481,32 @@ async fn verify_outbox_event_schema_on(
         ));
     }
     // INTEGER 旧库只接受能表示的预算，大阈值必须先扩列，避免队头永久溢出。
-    let (counter, id, created_at, dispatched_at, dead_time): (
+    let (counter, id, created_at, dispatched_at, dead_time, traceparent): (
         bool,
         bool,
         bool,
         bool,
         Option<bool>,
+        bool,
     ) = sqlx::query_as(
         "SELECT COUNT(*) FILTER (WHERE attname = 'attempts' AND attgenerated = '' \
              AND (atttypid = 'bigint'::regtype OR ($1 AND atttypid = 'integer'::regtype))) = 1, \
          COUNT(*) FILTER (WHERE attname = 'id' AND atttypid = 'bigint'::regtype \
-             AND attnotnull AND attgenerated = '' AND (atthasdef OR attidentity <> '')) = 1, \
+             AND attnotnull AND attgenerated = '' AND (attidentity <> '' OR EXISTS ( \
+               SELECT 1 FROM pg_attrdef d JOIN pg_depend dep ON dep.objid = d.oid \
+                 AND dep.classid = 'pg_attrdef'::regclass AND dep.refclassid = 'pg_class'::regclass \
+               JOIN pg_class seq ON seq.oid = dep.refobjid AND seq.relkind = 'S' \
+               WHERE d.adrelid = attrelid AND d.adnum = attnum \
+                 AND pg_get_expr(d.adbin, d.adrelid) = format('nextval(%L::regclass)', seq.oid::regclass::text) \
+             ))) = 1, \
          COUNT(*) FILTER (WHERE attname = 'created_at_ms' AND atttypid = 'bigint'::regtype \
              AND attnotnull AND (atthasdef OR attgenerated <> '')) = 1, \
          COUNT(*) FILTER (WHERE attname = 'dispatched_at_ms' AND atttypid = 'bigint'::regtype \
              AND NOT attnotnull AND attgenerated = '') = 1, \
          bool_and(atttypid = 'bigint'::regtype AND NOT attnotnull AND attgenerated = '') \
-             FILTER (WHERE attname = 'dead_at_ms') \
+             FILTER (WHERE attname = 'dead_at_ms'), \
+         COUNT(*) FILTER (WHERE attname = 'traceparent' AND NOT attnotnull AND attgenerated = '' \
+             AND (atttypid = 'text'::regtype OR (atttypid = 'varchar'::regtype AND (atttypmod < 0 OR atttypmod >= 68)))) = 1 \
          FROM pg_attribute WHERE attrelid = to_regclass('outbox_event') AND NOT attisdropped",
     )
     .bind(max_attempts.is_none_or(|limit| i32::try_from(limit).is_ok()))
@@ -455,7 +515,7 @@ async fn verify_outbox_event_schema_on(
     .map_err(map_err)?;
     // 追加省略生成列并从 RETURNING 解码 BIGINT，确认写入的 epoch 毫秒也必须可存储。
     for (valid, detail) in [
-        (id, "outbox_event.id must be a generated, non-null BIGINT"),
+        (id, "outbox_event.id must be a non-null BIGINT with identity or a sequence default"),
         (
             created_at,
             "outbox_event.created_at_ms must supply a non-null BIGINT creation time",
@@ -464,6 +524,7 @@ async fn verify_outbox_event_schema_on(
             dispatched_at,
             "outbox_event.dispatched_at_ms must be a writable nullable BIGINT",
         ),
+        (traceparent, "outbox_event.traceparent must be a writable nullable text column with room for 64 characters"),
     ] {
         if !valid {
             return Err(OutboxStoreError::new(detail));
@@ -1260,7 +1321,7 @@ impl PgOutbox {
         }))
     }
 
-    /// 业务作用：在 owner 行锁与 fencing 复验后，以 `SKIP LOCKED` 领取稳定 id 前缀。
+    /// 业务作用：在 owner 行锁与 fencing 复验后，按稳定 ID 前缀领取完整投递批次。
     ///
     /// 参数说明：
     /// - `claim`：本轮数据库 owner 权威。
@@ -1277,31 +1338,24 @@ impl PgOutbox {
         let mut transaction = claim.pool.begin().await.map_err(map_err)?;
         // 候选读取前先锁定并复验 owner 行，失权实例不能领取新的外部副作用工作。
         ensure_owner(&mut transaction, claim).await?;
-        let rows = match channel {
-            Some(channel) => {
-                sqlx::query(
-                    "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, \
-                 traceparent, tenant, channel, attempts::bigint FROM outbox_event \
-                 WHERE channel = $1 AND NOT dispatched AND NOT dead ORDER BY id ASC \
-                 LIMIT $2 FOR UPDATE SKIP LOCKED",
-                )
-                .bind(channel)
-                .bind(i64::from(limit))
-                .fetch_all(&mut *transaction)
-                .await
-            }
-            None => {
-                sqlx::query(
-                    "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, \
-                 traceparent, tenant, channel, attempts::bigint FROM outbox_event \
-                 WHERE NOT dispatched AND NOT dead ORDER BY id ASC \
-                 LIMIT $1 FOR UPDATE SKIP LOCKED",
-                )
-                .bind(i64::from(limit))
-                .fetch_all(&mut *transaction)
-                .await
-            }
-        }
+        // 先固定最早候选，再尝试持锁。只要其中一行无法领取，本轮保持中性且不得越过它发布后件。
+        let rows = sqlx::query(
+            "WITH head AS MATERIALIZED ( \
+               SELECT id FROM outbox_event WHERE NOT dispatched AND NOT dead \
+                 AND ($1::text IS NULL OR channel = $1) ORDER BY id LIMIT $2 \
+             ), locked AS MATERIALIZED ( \
+               SELECT e.id, e.event_id, e.aggregate_type, e.aggregate_id, e.event_type, e.payload, \
+                      e.traceparent, e.tenant, e.channel, e.attempts::bigint \
+               FROM head h JOIN outbox_event e ON e.id = h.id WHERE NOT e.dispatched AND NOT e.dead \
+                 AND ($1::text IS NULL OR e.channel = $1) ORDER BY e.id FOR UPDATE OF e SKIP LOCKED \
+             ) SELECT * FROM locked WHERE NOT EXISTS ( \
+               SELECT 1 FROM head h LEFT JOIN locked l ON h.id = l.id WHERE l.id IS NULL \
+             ) ORDER BY id",
+        )
+        .bind(channel)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *transaction)
+        .await
         .map_err(map_err)?;
         let pending_was_skipped: bool = if rows.is_empty() {
             // 普通读取不会等待事件行锁，可以区分真正没有待投递事件和本轮无法接管积压。
