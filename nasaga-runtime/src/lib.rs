@@ -263,8 +263,7 @@ pub async fn ensure_orchestrator_schema_for(datasource: &str) -> anyhow::Result<
     let mut lock_connection = acquire_schema_lock(datasource).await?;
     nasaga_mysql::MySqlSagaStore::ensure_schema_on_connection(&mut lock_connection).await?;
     nainbox_mysql::MySqlInbox::ensure_schema_on_connection(&mut lock_connection).await?;
-    naoutbox_mysql::MySqlOutbox::ensure_schema_on_connection(&mut lock_connection).await?;
-    verify_saga_outbox_payload_on(&mut lock_connection).await?;
+    ensure_saga_outbox_on(&mut lock_connection).await?;
     ensure_http_replay_schema(&mut lock_connection).await?;
     catalog::ensure_schema(&mut lock_connection).await?;
     release_schema_lock(&mut lock_connection).await?;
@@ -282,29 +281,45 @@ pub async fn ensure_participant_schema_for(datasource: &str) -> anyhow::Result<(
     nasaga_mysql::MySqlSagaStore::ensure_participant_schema_on_connection(&mut lock_connection)
         .await?;
     nainbox_mysql::MySqlInbox::ensure_schema_on_connection(&mut lock_connection).await?;
-    naoutbox_mysql::MySqlOutbox::ensure_schema_on_connection(&mut lock_connection).await?;
-    verify_saga_outbox_payload_on(&mut lock_connection).await?;
+    ensure_saga_outbox_on(&mut lock_connection).await?;
     ensure_http_replay_schema(&mut lock_connection).await?;
     release_schema_lock(&mut lock_connection).await?;
     Ok(())
 }
 
-/// 业务作用：核对 Saga 事务域能存储完整的命令或结果信封，防止服务就绪后事务因正文容量失败。
+/// 业务作用：在可靠发起端的事务域自举并校验意图 Outbox，使 Ready 之前发现存量列容量不足。
+/// 参数说明：
+/// - `datasource`：可靠发起端与本地业务事务共用的 MySQL datasource qualifier。
+/// 返回：事件表可以存储完整 Saga 身份和正文时成功，缺表、迁移未完成或连接失败时阻止接流。
+pub async fn ensure_start_intent_schema_for(datasource: &str) -> anyhow::Result<()> {
+    let mut connection = acquire_schema_lock(datasource).await?;
+    ensure_saga_outbox_on(&mut connection).await?;
+    release_schema_lock(&mut connection).await
+}
+
+/// 业务作用：自举并复验各个 Saga 写入角色共用的 Outbox 列容量。
 /// 参数说明：
 /// - `connection`：持有当前角色自举锁的同库连接。
-/// 返回：实际正文列为 Saga 标准的 LONGBLOB 时成功，窄列或无法读取结构时阻止接流。
-async fn verify_saga_outbox_payload_on(connection: &mut natx::Conn) -> anyhow::Result<()> {
+/// 返回：标准 LONGBLOB 正文和可容纳完整 SagaId 的 UTF-8 聚合键均可用时成功，否则阻止接流。
+async fn ensure_saga_outbox_on(connection: &mut natx::Conn) -> anyhow::Result<()> {
+    naoutbox_mysql::MySqlOutbox::ensure_schema_on_connection(connection).await?;
     // 持久信封包含正文及协议字段，本地调用和其他传输也共用该列，HTTP 入站上限无法限定存储大小。
-    let fits: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
-           AND COLUMN_NAME = 'payload' AND DATA_TYPE = 'longblob')",
+    let (payload_fits, aggregate_fits): (bool, bool) = sqlx::query_as(
+        "SELECT COUNT(CASE WHEN COLUMN_NAME = 'payload' AND DATA_TYPE = 'longblob' THEN 1 END) = 1, \
+                COUNT(CASE WHEN COLUMN_NAME = 'aggregate_id' AND DATA_TYPE = 'varchar' \
+                    AND CHARACTER_SET_NAME = 'utf8mb4' AND CHARACTER_MAXIMUM_LENGTH >= ? THEN 1 END) = 1 \
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event'",
     )
+    .bind(nasaga_core::OPAQUE_IDENTIFIER_MAX_BYTES as u64)
     .fetch_one(connection.as_mut())
     .await?;
     anyhow::ensure!(
-        fits,
+        payload_fits,
         "outbox_event.payload must be LONGBLOB for Saga envelopes"
+    );
+    anyhow::ensure!(
+        aggregate_fits,
+        "outbox_event.aggregate_id must be utf8mb4 VARCHAR(256) or wider for Saga identities"
     );
     Ok(())
 }

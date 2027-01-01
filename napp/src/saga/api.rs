@@ -355,7 +355,8 @@ impl SagaOrchestratorApi {
         state: &SagaRuntimeState,
     ) -> Result<nasaga_runtime::StartOutcome, SagaApiStartFailure> {
         use nasaga_runtime::__private::core::{
-            BusinessKey, DefinitionVersion, SagaId, TenantId, TriggerKind, WorkflowName,
+            is_valid_trigger_id, BusinessKey, DefinitionVersion, SagaId, TenantId, TriggerKind,
+            WorkflowName,
         };
         use SagaApiStartFailure as Failure;
         Self::authorize(actor, &request.tenant_id, "start")
@@ -367,7 +368,7 @@ impl SagaOrchestratorApi {
         let version =
             DefinitionVersion::new(request.definition_version).map_err(|_| Failure::Invalid)?;
         let business_key = BusinessKey::new(&request.business_key).map_err(|_| Failure::Invalid)?;
-        if !managed_start_trigger_is_valid(&request.trigger_id)
+        if !is_valid_trigger_id(&request.trigger_id)
             || (request.input.is_some() && request.payload.is_some())
         {
             return Err(Failure::Invalid);

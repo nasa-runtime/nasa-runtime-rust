@@ -26,6 +26,17 @@ pub const STRUCTURED_IDENTIFIER_MAX_BYTES: usize = 128;
 /// 不透明业务标识符长度上限；持久层复合键容量必须从该合同推导。
 pub const OPAQUE_IDENTIFIER_MAX_BYTES: usize = 256;
 
+/// 业务作用：统一发起方与持久化端的触发身份校验，保护 transition 唯一键和审计行边界。
+/// 参数说明：
+/// - `value`：调用方在重试中保持稳定的触发或操作身份。
+/// 返回：非空、最多 190 个 UTF-8 字节、无首尾空白和控制字符时返回真。
+pub fn is_valid_trigger_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 190
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
 /// 业务作用：按“进入指标标签与拓扑名称”的严格字符集校验结构性标识符，
 /// 防止 workflow/step 名称把任意字符带进指标、topic 或管理接口。
 ///

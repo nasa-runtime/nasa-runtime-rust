@@ -127,7 +127,7 @@ pub async fn ensure_orchestrator_schema_for(datasource: &str) -> anyhow::Result<
     let mut lock_connection = acquire_schema_lock(datasource).await?;
     nasaga_pgsql::PgSagaStore::ensure_schema_on_connection(&mut lock_connection).await?;
     nainbox_pgsql::PgInbox::ensure_schema_on_connection(&mut lock_connection).await?;
-    naoutbox_pgsql::PgOutbox::ensure_schema_on_connection(&mut lock_connection).await?;
+    ensure_saga_outbox_on(&mut lock_connection).await?;
     ensure_http_replay_schema(&mut lock_connection).await?;
     catalog::ensure_schema(&mut lock_connection).await?;
     release_schema_lock(&mut lock_connection).await?;
@@ -145,9 +145,44 @@ pub async fn ensure_participant_schema_for(datasource: &str) -> anyhow::Result<(
     nasaga_pgsql::PgSagaStore::ensure_participant_schema_on_connection(&mut lock_connection)
         .await?;
     nainbox_pgsql::PgInbox::ensure_schema_on_connection(&mut lock_connection).await?;
-    naoutbox_pgsql::PgOutbox::ensure_schema_on_connection(&mut lock_connection).await?;
+    ensure_saga_outbox_on(&mut lock_connection).await?;
     ensure_http_replay_schema(&mut lock_connection).await?;
     release_schema_lock(&mut lock_connection).await?;
+    Ok(())
+}
+
+/// 业务作用：在可靠发起端的事务域自举并校验意图 Outbox，使 Ready 之前发现存量列容量不足。
+/// 参数说明：
+/// - `datasource`：可靠发起端与本地业务事务共用的 PostgreSQL datasource qualifier。
+/// 返回：事件表能够无损存储完整 Saga 身份时成功，迁移未完成或连接失败时阻止接流。
+pub async fn ensure_start_intent_schema_for(datasource: &str) -> anyhow::Result<()> {
+    let mut connection = acquire_schema_lock(datasource).await?;
+    ensure_saga_outbox_on(&mut connection).await?;
+    release_schema_lock(&mut connection).await
+}
+
+/// 业务作用：自举各个 Saga 写入角色的 Outbox 并核对聚合身份的实际类型和容量约束。
+/// 参数说明：
+/// - `connection`：持有当前 schema 自举锁的同库连接。
+/// 返回：聚合键可写入完整 SagaId 时成功，窄列或无法确认容量的聚合键约束阻止接流。
+async fn ensure_saga_outbox_on(connection: &mut natx_pgsql::PgConn) -> anyhow::Result<()> {
+    naoutbox_pgsql::PgOutbox::ensure_schema_on_connection(connection).await?;
+    // 自定义约束可能早于应用校验拒绝合法身份。仅接纳可确认覆盖完整领域的聚合键约束。
+    let fits: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute a \
+         WHERE a.attrelid = to_regclass('outbox_event') AND a.attname = 'aggregate_id' \
+           AND NOT a.attisdropped AND getdatabaseencoding() = 'UTF8' \
+           AND (a.atttypid = 'text'::regtype OR (a.atttypid = 'varchar'::regtype \
+                AND (a.atttypmod < 0 OR a.atttypmod - 4 >= $1))) \
+           AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid = a.attrelid \
+               AND c.contype = 'c' AND a.attnum = ANY(c.conkey) \
+               AND pg_get_expr(c.conbin, c.conrelid) <> \
+                   format('((octet_length(aggregate_id) >= 1) AND (octet_length(aggregate_id) <= %s))', $1)))",
+    )
+    .bind(nasaga_core::OPAQUE_IDENTIFIER_MAX_BYTES as i32)
+    .fetch_one(connection.as_mut())
+    .await?;
+    anyhow::ensure!(fits, "outbox_event.aggregate_id must accept 256 UTF-8 bytes for Saga identities; apply the Outbox aggregate identity migration");
     Ok(())
 }
 

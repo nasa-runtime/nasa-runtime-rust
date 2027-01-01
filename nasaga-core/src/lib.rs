@@ -54,8 +54,8 @@ pub use error::{
     CODE_PLAN_UNSETTLED_STEP, CODE_TRANSITION_FORWARD_AFTER_COMPENSATION, CODE_TRANSITION_ILLEGAL,
 };
 pub use identity::{
-    AttemptNo, BusinessKey, CommandId, DefinitionVersion, EffectId, SagaId, ServiceIdentity,
-    StepName, StepPhase, TenantId, WorkflowName, OPAQUE_IDENTIFIER_MAX_BYTES,
+    is_valid_trigger_id, AttemptNo, BusinessKey, CommandId, DefinitionVersion, EffectId, SagaId,
+    ServiceIdentity, StepName, StepPhase, TenantId, WorkflowName, OPAQUE_IDENTIFIER_MAX_BYTES,
     STRUCTURED_IDENTIFIER_MAX_BYTES,
 };
 pub use journal::{

@@ -3,7 +3,7 @@ CREATE TABLE IF NOT EXISTS outbox_event (
     id BIGINT NOT NULL AUTO_INCREMENT,
     event_id CHAR(36) NOT NULL,
     aggregate_type VARCHAR(128) NOT NULL,
-    aggregate_id VARCHAR(190) NOT NULL,
+    aggregate_id VARCHAR(256) NOT NULL,
     event_type VARCHAR(128) NOT NULL,
     payload LONGBLOB NOT NULL,
     traceparent VARCHAR(64) NULL,

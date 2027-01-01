@@ -99,6 +99,11 @@ PostgreSQL datasource，并为每个事务域建立独立 Inbox/gate/Outbox runt
 driver 和一个 datasource；跨 driver 的耐久写入必须通过源库 Outbox 与目标库 Inbox 收敛，after-commit
 只允许发送进程内唤醒。
 
+Orchestrator、participant 和可靠 client 的 `outbox_event.aggregate_id` 须支持完整 256 字节
+`SagaId`。Ready 接受 UTF-8 数据库中的 `TEXT` 或容量足够的 `VARCHAR`。如聚合键有 CHECK，
+采用标准的 `octet_length(aggregate_id) BETWEEN 1 AND 256`。存量标准表可使用 `naoutbox-pgsql`
+的 `extend_outbox_aggregate_identity.sql`，保留历史键和聚合投递索引。
+
 ## 可靠 client 的事务与恢复
 
 业务在 `saga.client.datasource_ref` 对应 PostgreSQL 事务内调用 `SagaRemoteClient::enqueue_start`，

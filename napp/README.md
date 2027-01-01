@@ -1231,6 +1231,12 @@ direct client 不需要 database、datasources 或 outbox 配置。调用方生�
 definition_version 与 business_key，使用 SagaRemoteClient::start 和 get；同步结果不明时保持同一请求
 重试。reliable_start 需要 client.datasource_ref，并在当前同源业务事务内调用 enqueue_start：业务事实
 与 SagaStartIntent 同时提交，after-commit 只唤醒 dispatcher，不在业务请求线程执行远端网络调用。
+三种发起入口共用 `trigger_id` 校验，要求非空、最多 190 个 UTF-8 字节、无首尾空白和控制字符。
+已提交的 start-intent 若无法通过领域校验，将按确定性失败裁决并保留原事件与正文。使用死信策略时可在
+Outbox 中核对事件身份、租户、尝试次数及死信时刻，再按业务事实决定后续处置。
+调用方在本地受理结果不明时可原样重试。已留存的相同意图在正文、路由、租户和追踪上下文核验成功后
+返回原事件身份，不重复占用配额或触发唤醒。调用方仍须保证同事务中的业务写入可重试，并为超过
+Outbox 留存期的重试保留自己的受理凭据。
 可靠 client 的 dispatcher 固定绑定 `saga.client.datasource_ref`，不继承全局 Outbox 默认数据源。
 若显式配置 `outbox.datasource_ref`，它必须与 client 数据源一致，否则启动配置校验失败，应用不会进入
 Ready；省略该字段或只设置 Outbox 轮询预算不改变此绑定。MySQL 与 PostgreSQL 遵循相同约束。

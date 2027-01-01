@@ -858,11 +858,7 @@ pub(crate) fn validate_reason_code(code: &str) -> Result<(), SagaStoreError> {
 ///
 /// 返回：合法返回 `Ok`；否则返回稳定错误。
 fn validate_trigger_id(trigger_id: &str) -> Result<(), SagaStoreError> {
-    if trigger_id.is_empty()
-        || trigger_id.trim() != trigger_id
-        || trigger_id.len() > 190
-        || trigger_id.chars().any(char::is_control)
-    {
+    if !nasaga_core::is_valid_trigger_id(trigger_id) {
         return Err(SagaStoreError::new("invalid trigger id"));
     }
     Ok(())

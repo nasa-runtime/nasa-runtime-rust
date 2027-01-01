@@ -948,7 +948,7 @@ const CREATE_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox_event ( \
      id BIGINT NOT NULL AUTO_INCREMENT, \
      event_id CHAR(36) NOT NULL, \
      aggregate_type VARCHAR(128) NOT NULL, \
-     aggregate_id VARCHAR(190) NOT NULL, \
+     aggregate_id VARCHAR(256) NOT NULL, \
      event_type VARCHAR(128) NOT NULL, \
      payload LONGBLOB NOT NULL, \
      traceparent VARCHAR(64) NULL, \
@@ -978,6 +978,13 @@ struct PendingRow {
     /// 成功回写只能保留领取时的失败历史，不能接受触发器或其它写入方改动计数。
     attempts: i64,
     event: OutboxEvent,
+}
+
+/// 带租户上下文的追加结果，区分首写、持久重放及无副作用的配额拒绝。
+enum ContextAppend {
+    Inserted,
+    Replayed,
+    QuotaExceeded,
 }
 
 /// 事务最终应保存的事件。受信追加的租户取自上下文，投递结果的租户和通道取自领取快照。
@@ -1502,38 +1509,96 @@ impl MySqlOutbox {
         context: &OutboxWriteContext,
         event: &OutboxEvent,
     ) -> Result<(), OutboxStoreError> {
-        // 配额预留同样属于关键事务写，必须在任何账本 SQL 前拒绝跨 datasource。
+        self.append_with_context(context, event, false).await
+    }
+
+    /// 业务作用：按稳定事件身份受理业务事务重试，既有事件和首次接流使用同一个凭据。
+    /// 参数说明：
+    /// - `context`：与首次提交相同的受信租户。
+    /// - `event`：身份、路由、正文与链路信息必须保持一致的待发布事件。
+    /// 返回：首写或匹配已持久化记录时成功；同键内容冲突、配额拒绝或存储错误时返回错误。
+    /// 重放不重复扣额或触发提交后唤醒。调用方的其它业务写入也须支持事务重放。
+    pub async fn append_idempotent_transactional_with_context(
+        &self,
+        context: &OutboxWriteContext,
+        event: &OutboxEvent,
+    ) -> Result<(), OutboxStoreError> {
+        self.append_with_context(context, event, true).await
+    }
+
+    /// 业务作用：在受信事务内协调事件写入、持久重放和配额预留。
+    /// 参数说明：
+    /// - `context`：受信租户上下文。
+    /// - `event`：与业务事实共同提交的事件。
+    /// - `allow_replay`：是否接受已持久化的相同事件。
+    /// 返回：首写登记提交后唤醒，重放返回原凭据，配额耗尽或存储错误返回稳定拒绝。
+    async fn append_with_context(
+        &self,
+        context: &OutboxWriteContext,
+        event: &OutboxEvent,
+        allow_replay: bool,
+    ) -> Result<(), OutboxStoreError> {
+        // 配额预留和重放确认必须与调用方的业务事务使用同一个数据源。
         self.require_ambient_datasource()?;
         let mut conn = natx::mandatory_conn_for(&self.datasource)
             .await
             .map_err(map_err)?;
-        if let Some(cap) = outbox_tenant_quota_of(context.tenant()) {
-            // 验表或锁定读失败也意味着无法证明预留有效。即使调用方捕获存储错误，外层业务仍须回滚。
-            let reserved = Box::pin(self.guard_quota_mutation(async {
+        let tenant = context.tenant();
+        let cap = outbox_tenant_quota_of(tenant);
+        let outcome = if cap.is_some() || allow_replay {
+            self.guard_quota_mutation(async {
                 verify_outbox_table_engine_on(conn.as_mut(), "outbox_event").await?;
-                verify_outbox_quota_engine_on(conn.as_mut()).await?;
-                let current =
-                    Self::lock_initialized_tenant_quota(conn.as_mut(), context.tenant()).await?;
-                if current >= cap {
-                    // 正常耗尽没有任何写入，交给业务决定如何处理同事务的其它工作。
-                    return Ok(false);
-                }
-                // 保存点在 future 被丢弃时撤销尚未完成的预留与追加。
+                let quota = if let Some(cap) = cap {
+                    verify_outbox_quota_engine_on(conn.as_mut()).await?;
+                    let current =
+                        Self::lock_initialized_tenant_quota(conn.as_mut(), tenant).await?;
+                    if current >= cap {
+                        // 已收录的重试无需占用新名额。只接受锁定当前读证明完全一致的事件。
+                        if allow_replay
+                            && Self::matches_replay(conn.as_mut(), event, tenant).await?
+                        {
+                            return Ok(ContextAppend::Replayed);
+                        }
+                        return Ok(ContextAppend::QuotaExceeded);
+                    }
+                    Some(current + 1)
+                } else {
+                    None
+                };
+                // 先预留再追加。若并发首写已提交，撤回本轮保存点，保留已有行和原账本。
                 let mut write = conn.as_mut().begin().await.map_err(map_err)?;
-                Self::store_tenant_quota(&mut write, context.tenant(), current + 1).await?;
-                let id = Self::append_on_with_tenant(&mut write, event, context.tenant()).await?;
-                // 旧表可能未生成行号，不能用零号历史行确认本次追加。
+                if let Some(expected) = quota {
+                    Self::store_tenant_quota(&mut write, tenant, expected).await?;
+                }
+                let id = match Self::insert_on(&mut write, event, tenant).await {
+                    Ok(inserted) => i64::try_from(inserted.last_insert_id()).map_err(map_err)?,
+                    Err(sqlx::Error::Database(error))
+                        if allow_replay && error.is_unique_violation() =>
+                    {
+                        write.rollback().await.map_err(map_err)?;
+                        // 任意其它唯一键冲突、不同内容及缺行都不能提供首次受理凭据。
+                        if Self::matches_replay(conn.as_mut(), event, tenant).await? {
+                            return Ok(ContextAppend::Replayed);
+                        }
+                        return Err(OutboxStoreError::new(
+                            "outbox append event does not match durable state",
+                        ));
+                    }
+                    Err(error) => return Err(map_err(error)),
+                };
                 if id <= 0 {
                     return Err(OutboxStoreError::new(
                         "outbox insert did not generate an event row id",
                     ));
                 }
-                // INSERT 触发器可能撤销已预留的名额，必须在释放保存点前同时确认账本和新事件。
-                Self::verify_tenant_quota(&mut write, context.tenant(), current + 1).await?;
+                // INSERT 触发器可能改写账本和事件，释放保存点前必须复核两个持久事实。
+                if let Some(expected) = quota {
+                    Self::verify_tenant_quota(&mut write, tenant, expected).await?;
+                }
                 let expected = ExpectedEvent {
                     id,
                     event,
-                    tenant: context.tenant(),
+                    tenant,
                     channel: channel_of(&event.aggregate_type),
                     attempts: 0,
                     dispatched_at: None,
@@ -1546,19 +1611,68 @@ impl MySqlOutbox {
                     ));
                 }
                 write.commit().await.map_err(map_err)?;
-                Ok(true)
-            }))
-            .await?;
-            if !reserved {
-                QUOTA_REJECTIONS.fetch_add(1, Ordering::Relaxed);
-                return Err(OutboxStoreError::new(TENANT_QUOTA_EXCEEDED_REASON));
-            }
+                Ok(ContextAppend::Inserted)
+            })
+            .await?
         } else {
-            Self::append_on_with_tenant(conn.as_mut(), event, context.tenant()).await?;
-        }
+            Self::append_on_with_tenant(conn.as_mut(), event, tenant).await?;
+            ContextAppend::Inserted
+        };
         drop(conn);
-        register_commit_notification(self.datasource.as_str(), channel_of(&event.aggregate_type))?;
-        Ok(())
+        match outcome {
+            ContextAppend::Inserted => register_commit_notification(
+                self.datasource.as_str(),
+                channel_of(&event.aggregate_type),
+            ),
+            ContextAppend::Replayed => Ok(()),
+            ContextAppend::QuotaExceeded => {
+                QUOTA_REJECTIONS.fetch_add(1, Ordering::Relaxed);
+                Err(OutboxStoreError::new(TENANT_QUOTA_EXCEEDED_REASON))
+            }
+        }
+    }
+
+    /// 业务作用：以当前锁定读确认同一事件已受理，防止把非事件唯一键冲突或不同请求误认为重试。
+    /// 参数说明：
+    /// - `connection`：当前业务事务连接。
+    /// - `event`：原样重放的事件。
+    /// - `tenant`：受信租户身份。
+    /// 返回：精确事件和路由一致时返回真，未找到返回假，同键异内容或读取失败返回错误。
+    async fn matches_replay(
+        connection: &mut MySqlConnection,
+        event: &OutboxEvent,
+        tenant: &str,
+    ) -> Result<bool, OutboxStoreError> {
+        let matched: Option<Option<bool>> = sqlx::query_scalar(
+            "SELECT CAST(CONVERT(event_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+             AND CAST(CONVERT(tenant USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+             AND CAST(CONVERT(channel USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+             AND CAST(CONVERT(aggregate_type USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+             AND CAST(CONVERT(aggregate_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+             AND CAST(CONVERT(event_type USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+             AND CAST(payload AS BINARY) = CAST(? AS BINARY) \
+             AND CAST(CONVERT(traceparent USING utf8mb4) AS BINARY) <=> CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+             FROM outbox_event WHERE event_id = ? FOR SHARE",
+        )
+        .bind(&event.event_id)
+        .bind(tenant)
+        .bind(channel_of(&event.aggregate_type))
+        .bind(&event.aggregate_type)
+        .bind(&event.aggregate_id)
+        .bind(&event.event_type)
+        .bind(&event.payload)
+        .bind(&event.traceparent)
+        .bind(&event.event_id)
+        .fetch_optional(connection)
+        .await
+        .map_err(map_err)?;
+        match matched {
+            Some(Some(true)) => Ok(true),
+            None => Ok(false),
+            Some(_) => Err(OutboxStoreError::new(
+                "outbox append event does not match durable state",
+            )),
+        }
     }
 
     /// 业务作用：读取单个租户的精确在飞事件数——只服务受鉴权管理查询,不进指标标签。
@@ -1721,10 +1835,27 @@ impl MySqlOutbox {
         event: &OutboxEvent,
         tenant: &str,
     ) -> Result<i64, OutboxStoreError> {
+        let inserted = Self::insert_on(connection, event, tenant)
+            .await
+            .map_err(map_err)?;
+        i64::try_from(inserted.last_insert_id()).map_err(map_err)
+    }
+
+    /// 业务作用：将新事件及其初始投递事实写入当前连接，保留唯一键冲突供可靠重放路径核验。
+    /// 参数说明：
+    /// - `connection`：当前事务使用的连接。
+    /// - `event`：具有稳定身份的待发布事件。
+    /// - `tenant`：受信租户身份。
+    /// 返回：成功时返回新行的写入信息，失败时保留数据库错误供内部裁决。
+    async fn insert_on(
+        connection: &mut MySqlConnection,
+        event: &OutboxEvent,
+        tenant: &str,
+    ) -> Result<sqlx::mysql::MySqlQueryResult, sqlx::Error> {
         // 冻结路由按 aggregate_type 确定 lane。新事件还没经过 dispatcher，显式设置初值，
         // 避免旧表默认值导致跳过投递或耗尽重试次数。仅使用 Block 且不清理死信的旧表可能没有 dead_at，
         // 普通追加不引用该列，启用时由迁移提供 NULL 默认值。
-        let inserted = sqlx::query(
+        sqlx::query(
             "INSERT INTO outbox_event \
              (event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, tenant, channel, \
               dispatched, dead, attempts, dispatched_at) \
@@ -1740,8 +1871,6 @@ impl MySqlOutbox {
         .bind(channel_of(&event.aggregate_type))
         .execute(connection)
         .await
-        .map_err(map_err)?;
-        i64::try_from(inserted.last_insert_id()).map_err(map_err)
     }
 
     /// 业务作用：读取仍可投递的持久事件数量，供积压指标和恢复决策使用。

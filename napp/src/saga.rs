@@ -563,7 +563,43 @@ pub struct SagaRemoteStartReceipt {
 /// 业务作用：提供 Ready 后受管的远程 Saga 发起与查询能力，不取得本地 Orchestrator 权威。
 pub struct SagaRemoteClient {
     transport: SagaRemoteClientTransport,
-    start_intent: Option<Arc<dyn naoutbox_core::DurableOutboxAppend>>,
+    start_intent: Option<SagaStartIntentOutbox>,
+}
+
+/// 可靠发起端只开放能核验同一持久意图的事务追加路径。
+enum SagaStartIntentOutbox {
+    #[cfg(feature = "saga")]
+    MySql(naoutbox_mysql::MySqlOutbox),
+    #[cfg(feature = "saga-pgsql")]
+    PostgreSql(naoutbox_pgsql::PgOutbox),
+}
+
+impl SagaStartIntentOutbox {
+    /// 业务作用：将意图持久化或核验为原样重放，返回前不改变外层事务的提交权。
+    /// 参数说明：
+    /// - `context`：受信的 Saga 租户。
+    /// - `event`：按完整请求派生稳定身份的发起意图。
+    /// 返回：追加或精确重放时成功，缺少同源事务、路由或内容冲突时失败。
+    async fn append(
+        &self,
+        context: &naoutbox_core::OutboxWriteContext,
+        event: &naoutbox_core::OutboxEvent,
+    ) -> Result<(), naoutbox_core::OutboxStoreError> {
+        match self {
+            #[cfg(feature = "saga")]
+            Self::MySql(outbox) => {
+                outbox
+                    .append_idempotent_transactional_with_context(context, event)
+                    .await
+            }
+            #[cfg(feature = "saga-pgsql")]
+            Self::PostgreSql(outbox) => {
+                outbox
+                    .append_transactional_with_context(context, event)
+                    .await
+            }
+        }
+    }
 }
 
 /// 业务作用：冻结远程 client 的唯一协议实现，调用方 API 不暴露连接与认证差异。
@@ -956,16 +992,13 @@ impl SagaRemoteClient {
                     format!("reliable Saga start tenant is invalid: {error}"),
                 )
             })?;
-        append
-            .append_transactional_with_context(&context, &event)
-            .await
-            .map_err(|error| {
-                saga_source_error(
-                    ApplicationPhase::Running,
-                    "reliable Saga start intent could not be persisted",
-                    error,
-                )
-            })?;
+        append.append(&context, &event).await.map_err(|error| {
+            saga_source_error(
+                ApplicationPhase::Running,
+                "reliable Saga start intent could not be persisted",
+                error,
+            )
+        })?;
         Ok(event_id)
     }
 }
@@ -984,6 +1017,11 @@ impl OutboxPublisher for SagaStartIntentPublisher {
                 "Saga start-intent publisher received an unrelated event",
             ));
         }
+        // 存量意图也按同一合同裁决。确定性非法意图保留原始正文和死信凭据，避免阻塞后续有效事件。
+        let request: SagaRemoteStartRequest = serde_json::from_slice(&event.payload)
+            .map_err(|_| OutboxPublishError::new("Saga start-intent payload is invalid"))?;
+        validate_remote_start_request(&request)
+            .map_err(|_| OutboxPublishError::new("Saga start-intent domain fields are invalid"))?;
         match &self.transport {
             SagaRemoteClientTransport::Http(http) => {
                 let response = http
@@ -1020,11 +1058,6 @@ impl OutboxPublisher for SagaStartIntentPublisher {
             }
             #[cfg(any(feature = "saga-grpc", feature = "saga-grpc-pgsql"))]
             SagaRemoteClientTransport::Grpc(_) => {
-                let request: SagaRemoteStartRequest = serde_json::from_slice(&event.payload)
-                    .map_err(|_| OutboxPublishError::new("Saga start-intent payload is invalid"))?;
-                validate_remote_start_request(&request).map_err(|_| {
-                    OutboxPublishError::new("Saga start-intent domain fields are invalid")
-                })?;
                 let client = SagaRemoteClient {
                     transport: self.transport.clone(),
                     start_intent: None,
@@ -1195,7 +1228,7 @@ impl SagaRemoteHttpClient {
 /// 参数说明：
 /// - `request`：`request` 是业务调用方准备以稳定身份重试的发起意图。
 ///
-/// 返回：全部领域字段符合核心类型合同且触发身份非空时成功；否则在 client 本地拒绝。
+/// 返回：全部领域字段和触发身份符合核心合同后成功；否则在 client 本地拒绝。
 fn validate_remote_start_request(request: &SagaRemoteStartRequest) -> ApplicationResult<()> {
     if request.input.is_some() && request.payload.is_some() {
         return Err(saga_error(
@@ -1245,23 +1278,13 @@ fn validate_remote_start_request(request: &SagaRemoteStartRequest) -> Applicatio
             error,
         )
     })?;
-    if !managed_start_trigger_is_valid(&request.trigger_id) {
+    if !nasaga_runtime::__private::core::is_valid_trigger_id(&request.trigger_id) {
         return Err(saga_error(
             ApplicationPhase::Running,
             "remote Saga trigger identity is invalid",
         ));
     }
     Ok(())
-}
-
-/// 业务作用：统一约束 HTTP、gRPC 与远程 client 的业务启动触发身份。
-///
-/// 参数说明：
-/// - `value`：`value` 是调用方在网络重试期间保持稳定的事件身份。
-///
-/// 返回：无首尾空白且长度位于持久化合同范围内时返回真。
-fn managed_start_trigger_is_valid(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 191 && value.trim() == value
 }
 
 /// 业务作用：把远端非成功 HTTP 状态收敛为不包含响应体或凭据的稳定 Application 错误。
@@ -6618,7 +6641,7 @@ async fn build_managed_client_plan(
             ));
         }
     };
-    let mut start_intent: Option<Arc<dyn naoutbox_core::DurableOutboxAppend>> = None;
+    let mut start_intent = None;
     let mut plan = SagaApplicationPlan::new();
     if settings.client.reliable_start {
         let datasource = settings.client.datasource_ref.as_deref().ok_or_else(|| {
@@ -6628,7 +6651,7 @@ async fn build_managed_client_plan(
             )
         })?;
         let driver = managed_datasource_driver(application, datasource).await?;
-        let append: Arc<dyn naoutbox_core::DurableOutboxAppend> = match driver {
+        let append = match driver {
             natx_core::DatabaseDriver::Sqlite => {
                 return Err(saga_error(
                     ApplicationPhase::Ready,
@@ -6638,7 +6661,7 @@ async fn build_managed_client_plan(
             natx_core::DatabaseDriver::MySql => {
                 #[cfg(feature = "saga")]
                 {
-                    naoutbox_mysql::MySqlOutbox::ensure_schema_for(datasource)
+                    nasaga_runtime::ensure_start_intent_schema_for(datasource)
                         .await
                         .map_err(|error| {
                             saga_source_error(
@@ -6647,7 +6670,7 @@ async fn build_managed_client_plan(
                                 error,
                             )
                         })?;
-                    Arc::new(
+                    SagaStartIntentOutbox::MySql(
                         naoutbox_mysql::MySqlOutbox::with_datasource(datasource).map_err(
                             |error| {
                                 saga_source_error(
@@ -6668,7 +6691,7 @@ async fn build_managed_client_plan(
             natx_core::DatabaseDriver::PostgreSql => {
                 #[cfg(feature = "saga-pgsql")]
                 {
-                    naoutbox_pgsql::PgOutbox::ensure_schema_for(datasource)
+                    nasaga_runtime_pgsql::ensure_start_intent_schema_for(datasource)
                         .await
                         .map_err(|error| {
                             saga_source_error(
@@ -6677,7 +6700,7 @@ async fn build_managed_client_plan(
                                 error,
                             )
                         })?;
-                    Arc::new(
+                    SagaStartIntentOutbox::PostgreSql(
                         naoutbox_pgsql::PgOutbox::with_datasource(datasource).map_err(|error| {
                             saga_source_error(
                                 ApplicationPhase::Ready,
@@ -6694,7 +6717,7 @@ async fn build_managed_client_plan(
                 ));
             }
         };
-        start_intent = Some(Arc::clone(&append));
+        start_intent = Some(append);
         // start-intent 与 dispatcher 必须使用同一事务域，不能因全局 Outbox 默认值而留下无人扫描的已受理事件。
         plan = plan.with_event_publisher_plan(
             crate::outbox::OutboxApplicationPlan::new(Arc::new(SagaStartIntentPublisher {

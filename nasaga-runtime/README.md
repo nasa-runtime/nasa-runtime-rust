@@ -54,10 +54,12 @@ Definition Catalog、capability registry、管理审计与配额结构；partici
 与 result Outbox；reliable client 只确保 start-intent Outbox。角色不需要的全局表不会成为启动依赖。
 可靠 client 的写入与 dispatcher 固定使用 `saga.client.datasource_ref`；显式
 `outbox.datasource_ref` 必须与之相同，冲突在 Ready 前拒绝，省略该字段不改变扫描数据源。
-Orchestrator 与 participant 的全部受管 DDL、回填和最终复验复用取得 schema lock 的同一连接，
+各角色 Outbox 的受管 DDL 与最终复验复用取得 schema lock 的同一连接，
 `max_connections = 1` 的合法低资源池不会因启动门禁再申请第二条连接。
-两类角色的 MySQL `outbox_event.payload` 须为标准迁移定义的 `LONGBLOB`，以持久化完整的命令和结果信封。
-旧表使用较窄的二进制列时，须在开放业务前扩列。消息大小仍受数据库连接和所选传输各自的限制。
+MySQL Orchestrator、participant 和可靠 client 的 `outbox_event.payload` 须为 `LONGBLOB`，
+`aggregate_id` 须为至少 256 字符的 `utf8mb4 VARCHAR`，分别存储完整正文和最多 256 个 UTF-8 字节的 `SagaId`。
+旧标准表可应用 `naoutbox-mysql` 的 `outbox_aggregate_identity.up.sql`，正文窄列须扩为 `LONGBLOB`，
+完成后再启动对应角色。消息大小仍受数据库和传输各自的限制。
 Catalog 自举会在 schema 锁内迁移已识别的直接前代列、tenant 主键与审计字段，再核对命名 CHECK 的
 真实表达式、时间默认/自动更新、collation 和索引列序；无法唯一推导 capability 租户或最终合同漂移时
 拒绝 Ready。加列、回填、审计索引和主键目标按各自结构事实独立续跑；已识别的 DDL 中间态可在重启后
