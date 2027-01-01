@@ -1,7 +1,7 @@
 # naoutbox-mysql
 
-`naoutbox-mysql` 提供同事务 Outbox 写入和单 owner 轮询 dispatcher。写侧通过 `natx` 感知 ambient
-事务；投递侧使用绑定 MySQL session 的 advisory claim，保证同一数据库同一时刻只有一个 dispatcher。
+`naoutbox-mysql` 提供同事务 Outbox 写入和基于 claim 的轮询 dispatcher。写侧通过 `natx` 感知 ambient
+事务；投递侧使用绑定 MySQL session 的 advisory claim，全表或每个已配置通道使用各自的锁。
 事务明确提交后会发送按 MySQL driver、datasource_ref 与 lane 限定的进程内代际通知，对应受管
 dispatcher 立即尝试投递；配置的轮询周期只负责跨进程写入、
 进程重启和通知合并后的持久化兜底。
@@ -14,7 +14,8 @@ Ready 会核对当前库的事件表引擎，无法确认时拒绝继续。业�
 追加省略的列须可空、有默认值或由数据库生成，验表会指出不能满足 INSERT 的列。
 
 `outbox_event.id` 必须是单列主键、带符号整数且可自增，供 dispatcher 按 `i64` 读取。
-`event_id` 必须有完整的单列唯一索引。清理最终核对归档使用的事件身份、内容、终态时间及保留期，
+`event_id` 必须有完整的单列唯一索引。启用死信删除时会先核对处置表可写，凭据 INSERT 省略的列须可空、
+有默认值或由数据库生成。清理最终核对归档使用的事件身份、内容、终态时间及保留期，
 只为实际删除的死信写入和复验处置凭据。已有归档须通过 `receipt_for_event` 核对完整内容，已有处置
 凭据有冲突时保留源行。事件 ID、聚合类型、聚合 ID、事件类型、租户和通道使用字符列，
 `traceparent` 使用可空字符列。二进制列无法按投递所需的字符串类型解码，自举和 Ready 会拒绝此结构。
@@ -158,6 +159,8 @@ outbox:
 - 进程内通知不替代数据库事实，dispatcher 即使漏通知也会在下一轮重新读取待投递行。
 - dispatcher 不能在业务 ambient 事务内运行。
 - 正常完成显式释放 advisory claim；错误、panic 或取消通过关闭 session 兜底释放。
+- 每次开始发布前在原物理会话复验锁归属，单次复验最多等待 2 秒；失权或无法确认时停止本轮剩余发送。
+  已经发出的请求仍可能到达下游，重新领取后按 `event_id` 幂等处理。
 - 成功只按本轮精确 ID 标记，不能用范围更新跨越并发或死信空洞。
 - 领取时拒绝负的 `attempts`。成功前缀与本轮首个确定性失败的裁决在同一事务提交，每个租户只写一次净用量。
   最后一次关联写入后复核成功事件和已交给下游的首个失败事件，瞬时失败保持原次数字段。

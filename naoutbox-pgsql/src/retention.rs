@@ -12,7 +12,8 @@ use naoutbox_core::{
 use sqlx::Row as _;
 
 use super::{
-    ensure_owner, map_err, OutboxStoreError, OwnerClaim, PendingRow, PgOutbox, OWNER_LEASE_MS,
+    ensure_owner, map_err, verify_columns, verify_insert_defaults, OutboxStoreError, OwnerClaim,
+    PendingRow, PgOutbox, DEAD_DISPOSAL_INSERT_COLUMNS, OWNER_LEASE_MS,
 };
 
 pub(super) const RETENTION_OWNER_ROLE: &str = "retention";
@@ -370,9 +371,8 @@ impl PgOutbox {
         .fetch_all(&mut *transaction)
         .await
         .map_err(map_delete_error)?;
-        transaction.commit().await.map_err(map_commit_error)?;
-
-        rows.into_iter()
+        let candidates = rows
+            .into_iter()
             .map(|row| {
                 let kind: i32 = row.try_get("candidate_kind").map_err(map_err)?;
                 let lifecycle_at_ms: i64 = row.try_get("lifecycle_at_ms").map_err(map_err)?;
@@ -387,7 +387,27 @@ impl PgOutbox {
                     lifecycle_at_ms,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, OutboxStoreError>>()?;
+        // 独立清理也须在请求外部归档前确认死信处置表可接纳凭据。
+        if candidates
+            .iter()
+            .any(|candidate| candidate.kind == CandidateKind::Dead)
+        {
+            verify_columns(
+                &mut transaction,
+                "outbox_dead_disposal",
+                DEAD_DISPOSAL_INSERT_COLUMNS,
+            )
+            .await?;
+            verify_insert_defaults(
+                &mut transaction,
+                "outbox_dead_disposal",
+                DEAD_DISPOSAL_INSERT_COLUMNS,
+            )
+            .await?;
+        }
+        transaction.commit().await.map_err(map_commit_error)?;
+        Ok(candidates)
     }
 
     /// 业务作用：在同一 fenced 事务中写死信处置证据并按精确身份删除仍符合策略的候选。

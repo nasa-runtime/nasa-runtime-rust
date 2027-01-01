@@ -4,10 +4,9 @@
 //! `natx::run_for`/带 datasource 的 `#[transactional]` 事务内调用时，业务表和事件表须使用 InnoDB，
 //! 事件 INSERT 才能与业务写**同一事务原子提交或回滚**。事务外则走所选连接池。
 //!
-//! **投递侧(dispatcher)**:`dispatch_batch` 轮询未投递行(按 `id` 升序保序)→ 复用
-//! [`naoutbox_core::dispatch_in_order`] 保序至少一次投递 → 把成功前缀 `mark_dispatched`。投递失败的行
-//! 留 `dispatched=0` 下轮重试。**至少一次**:下游消费者按 `event_id` 幂等去重。每轮先竞争 MySQL
-//! advisory claim，同一数据库任一时刻只有一个 dispatcher 轮询/发布/标记；连接断开时 claim 自动释放。
+//! **投递侧**：每轮先竞争同库全表或单通道的 session advisory claim，再按 `id` 顺序领取。
+//! 每次调用发布端前在原会话复验 claim，失权时停止本轮后缀，已发出的请求仍可能到达下游。
+//! **至少一次**：下游消费者按 `event_id` 幂等去重。回写在持锁会话内提交。
 //! 成功只按本轮精确 id 标记，绝不使用 `id <= max` 越权标记其它 dispatcher 的记录。
 //! 事务确认提交后会推进进程内提交代际，受管 dispatcher 据此立即尝试投递；定时轮询继续承担
 //! 跨进程写入、进程崩溃和通知合并后的持久化兜底，不作为正常提交的固定等待时间。
@@ -28,11 +27,12 @@ pub use retention::{RETENTION_COMMIT_UNCERTAIN_REASON, RETENTION_LOCK_CONTENTION
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use naoutbox_core::{
-    dispatch_in_order, DispatchReport, DurableOutboxAppend, DurableOutboxDispatch,
-    DurableOutboxQuota, DurableOutboxRetention, DurableOutboxWakeup, OutboxArchive, OutboxEvent,
-    OutboxPublisher, OutboxRetentionPolicy, OutboxWriteContext, TENANT_QUOTA_EXCEEDED_REASON,
+    DispatchReport, DurableOutboxAppend, DurableOutboxDispatch, DurableOutboxQuota,
+    DurableOutboxRetention, DurableOutboxWakeup, OutboxArchive, OutboxEvent, OutboxPublisher,
+    OutboxRetentionPolicy, OutboxWriteContext, TENANT_QUOTA_EXCEEDED_REASON,
 };
 pub use naoutbox_core::{OutboxStoreError, RetentionRoundReport};
 use sqlx::{pool::PoolConnection, Connection as _, MySql, MySqlConnection, Row as _};
@@ -541,6 +541,12 @@ async fn verify_dead_disposal_schema_on(
     connection: &mut MySqlConnection,
 ) -> Result<(), OutboxStoreError> {
     verify_outbox_table_engine_on(connection, "outbox_dead_disposal").await?;
+    verify_insert_defaults_on(
+        connection,
+        "outbox_dead_disposal",
+        &["event_id", "approval", "receipt_event_id"],
+    )
+    .await?;
     let columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_dead_disposal' \
@@ -567,6 +573,41 @@ async fn verify_dead_disposal_schema_on(
         return Err(OutboxStoreError::new(
             "outbox_dead_disposal requires a full single-column unique index on event_id",
         ));
+    }
+    Ok(())
+}
+
+/// 业务作用：确认 INSERT 省略的列有值来源，避免事件或处置凭据写入在运行时被拒。
+/// 参数说明：
+/// - `connection`：实际写入使用的同库连接。
+/// - `table`：事件或死信处置表。
+/// - `provided`：INSERT 显式提供的列。
+/// 返回：省略列可空、有默认值或由数据库生成时成功，否则报告首个必填列。
+async fn verify_insert_defaults_on(
+    connection: &mut MySqlConnection,
+    table: &str,
+    provided: &[&str],
+) -> Result<(), OutboxStoreError> {
+    let required: Vec<String> = sqlx::query_scalar(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
+         AND IS_NULLABLE = 'NO' AND COLUMN_DEFAULT IS NULL \
+         AND GENERATION_EXPRESSION = '' AND EXTRA NOT LIKE '%auto_increment%' \
+         ORDER BY ORDINAL_POSITION",
+    )
+    .bind(table)
+    .fetch_all(connection)
+    .await
+    .map_err(map_err)?;
+    if let Some(column) = required.iter().find(|name| {
+        // MySQL 列名大小写不敏感，与 SQL 实际找列的方式一致。
+        !provided
+            .iter()
+            .any(|provided| provided.eq_ignore_ascii_case(name))
+    }) {
+        return Err(OutboxStoreError::new(format!(
+            "{table}.{column} requires a default or generated value for outbox INSERT",
+        )));
     }
     Ok(())
 }
@@ -686,23 +727,25 @@ async fn verify_outbox_event_storage_on(
         ));
     }
     // 追加只写固定事件字段，额外必填列没有值来源时必须在接流前拒绝。
-    let required: Option<String> = sqlx::query_scalar(
-        "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
-         AND COLUMN_NAME NOT IN ('event_id','aggregate_type','aggregate_id','event_type','payload', \
-             'traceparent','tenant','channel','dispatched','dead','attempts','dispatched_at') \
-         AND IS_NULLABLE = 'NO' AND COLUMN_DEFAULT IS NULL \
-         AND GENERATION_EXPRESSION = '' AND EXTRA NOT LIKE '%auto_increment%' \
-         ORDER BY ORDINAL_POSITION LIMIT 1",
+    verify_insert_defaults_on(
+        connection,
+        "outbox_event",
+        &[
+            "event_id",
+            "aggregate_type",
+            "aggregate_id",
+            "event_type",
+            "payload",
+            "traceparent",
+            "tenant",
+            "channel",
+            "dispatched",
+            "dead",
+            "attempts",
+            "dispatched_at",
+        ],
     )
-    .fetch_optional(&mut *connection)
-    .await
-    .map_err(map_err)?;
-    if let Some(column) = required {
-        return Err(OutboxStoreError::new(format!(
-            "outbox_event.{column} requires a default or generated value for outbox INSERT",
-        )));
-    }
+    .await?;
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
@@ -1061,31 +1104,15 @@ struct DispatchClaim {
 }
 
 impl DispatchClaim {
-    /// 业务作用：用专用池连接创建尚未释放的 dispatcher claim guard，预先启用断线释放兜底。
-    ///
+    /// 业务作用：在竞争 named lock 前建立保有连接关闭责任的 claim。
     /// 参数说明：
-    /// - `connection`：即将竞争 named lock 的独占池连接。
-    ///
-    /// 返回：持有连接关闭责任的 claim guard。
-    fn new(connection: PoolConnection<MySql>) -> Self {
+    /// - `connection`：即将竞争锁的独占池连接。
+    /// - `channel`：当前通道，缺省时使用全表锁。
+    /// 返回：异常或取消时会关闭原会话的 claim 守卫。
+    fn new(connection: PoolConnection<MySql>, channel: Option<&str>) -> Self {
         Self {
             connection: Some(connection),
-            channel: None,
-        }
-    }
-
-    /// 业务作用：创建 lane 独占 claim guard——每个 lane 的锁名互不相同,停摆半径收窄到
-    /// 单 lane,其余 lane 的投递权威不受影响。
-    ///
-    /// 参数说明：
-    /// - `connection`：即将竞争该 lane named lock 的独占池连接。
-    /// - `channel`：lane 名。
-    ///
-    /// 返回：持有连接关闭责任的 lane claim guard。
-    fn for_channel(connection: PoolConnection<MySql>, channel: &str) -> Self {
-        Self {
-            connection: Some(connection),
-            channel: Some(channel.to_string()),
+            channel: channel.map(str::to_owned),
         }
     }
 
@@ -1098,6 +1125,63 @@ impl DispatchClaim {
         self.connection
             .as_mut()
             .expect("dispatch claim connection must exist until release")
+    }
+
+    /// 业务作用：在原物理会话复验当前全表或通道锁，确保只有持权实例能继续发布或写回。
+    /// 参数说明: 无。
+    /// 返回：确认锁归属时成功，超时、断连或锁已转移时返回错误并保留关闭责任。
+    async fn ensure_held(&mut self) -> Result<(), OutboxStoreError> {
+        let connection = self
+            .connection
+            .as_mut()
+            .expect("dispatch claim connection must exist until release");
+        let owns_lock: Option<bool> = tokio::time::timeout(
+            Duration::from_secs(2),
+            sqlx::query_scalar(
+                "SELECT IS_USED_LOCK(SHA2(CONCAT('nasa-outbox:', DATABASE(), COALESCE(CONCAT(':', ?), '')), 256)) = CONNECTION_ID()",
+            )
+            .bind(self.channel.as_deref())
+            .fetch_one(&mut **connection),
+        )
+        .await
+        .map_err(|_| OutboxStoreError::new("outbox dispatch ownership check timed out"))?
+        .map_err(map_err)?;
+        if owns_lock != Some(true) {
+            return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
+        }
+        Ok(())
+    }
+
+    /// 业务作用：按已领取顺序逐条发布，在开始新的外部副作用前复验原会话的权威。
+    /// 参数说明：
+    /// - `rows`：本轮按顺序领取的候选。
+    /// - `publisher`：能确认事件接收的下游发布端。
+    /// 返回：成功前缀与首个发布错误；锁归属不可确认时整轮返回存储错误，未确认事件保留重投。
+    async fn publish_in_order<P>(
+        &mut self,
+        rows: &[PendingRow],
+        publisher: &P,
+    ) -> Result<DispatchReport, OutboxStoreError>
+    where
+        P: OutboxPublisher + ?Sized,
+    {
+        let mut report = DispatchReport {
+            published: 0,
+            total: rows.len(),
+            first_error: None,
+        };
+        for row in rows {
+            // 前一次网络等待可能长于会话存活时间，原连接失权后不能开始发送下一条。
+            self.ensure_held().await?;
+            match publisher.publish(&row.event).await {
+                Ok(()) => report.published += 1,
+                Err(error) => {
+                    report.first_error = Some(error);
+                    break;
+                }
+            }
+        }
+        Ok(report)
     }
 
     /// 业务作用：在当前 session 明确没有取得 claim 时解除兜底关闭，让健康连接正常回池。
@@ -1115,22 +1199,13 @@ impl DispatchClaim {
     ///
     /// 返回：无；释放结果不确定时保留关闭责任，由 `Drop` 关闭物理会话。
     async fn release(mut self) {
-        let released: Result<Option<i64>, _> =
-            match self.channel.take() {
-                Some(channel) => sqlx::query_scalar(
-                    "SELECT RELEASE_LOCK(SHA2(CONCAT('nasa-outbox:', DATABASE(), ':', ?), 256))",
-                )
-                .bind(channel)
-                .fetch_one(self.connection())
-                .await,
-                None => {
-                    sqlx::query_scalar(
-                        "SELECT RELEASE_LOCK(SHA2(CONCAT('nasa-outbox:', DATABASE()), 256))",
-                    )
-                    .fetch_one(self.connection())
-                    .await
-                }
-            };
+        let channel = self.channel.take();
+        let released: Result<Option<i64>, _> = sqlx::query_scalar(
+            "SELECT RELEASE_LOCK(SHA2(CONCAT('nasa-outbox:', DATABASE(), COALESCE(CONCAT(':', ?), '')), 256))",
+        )
+        .bind(channel)
+        .fetch_one(self.connection())
+        .await;
         if matches!(released, Ok(Some(1))) {
             let _ = self.connection.take();
         }
@@ -1763,17 +1838,12 @@ impl MySqlOutbox {
             return Err(OutboxStoreError::new("invalid outbox channel name"));
         }
         // 获取全表或 lane 的独占会话后才领取事件，让路的轮次没有恢复投递的证据。
-        let claim = match channel {
-            Some(channel) => self.try_claim_channel(channel).await?,
-            None => self.try_claim_dispatcher().await?,
-        };
-        let Some(mut claim) = claim else {
+        let Some(mut claim) = self.try_claim_dispatcher(channel).await? else {
             return Ok(None);
         };
         verify_event_flags_on(claim.connection(), channel).await?;
         let pending = Self::poll_pending(claim.connection(), channel, limit).await?;
-        let events: Vec<OutboxEvent> = pending.iter().map(|row| row.event.clone()).collect();
-        let report = dispatch_in_order(&events, publisher).await;
+        let report = claim.publish_in_order(&pending, publisher).await?;
         let failed = report
             .first_error
             .as_ref()
@@ -1785,6 +1855,8 @@ impl MySqlOutbox {
                 .is_some_and(|error| !error.is_transient())
         });
         if report.published > 0 || failed.zip(failure_limit).is_some() {
+            // 最后一条发布也可能跨过会话失效，确认事务不得由失权实例启动。
+            claim.ensure_held().await?;
             Self::persist_delivery(
                 claim.connection(),
                 &pending[..report.published],
@@ -2172,43 +2244,12 @@ impl MySqlOutbox {
     /// 否则会把业务事务跨外部 I/O 长时间悬挂。取得的 pooled connection 同时承载 poll/mark，故
     /// `max_connections=1` 也不会发生“持 claim 后再等第二条连接”的自锁。
     ///
-    /// 参数说明: 无。
-    ///
-    /// 返回：取得锁时返回 armed guard，锁已被其它进程持有时返回 `None`；事务上下文或数据库失败
-    /// 返回脱敏错误。
-    async fn try_claim_dispatcher(&self) -> Result<Option<DispatchClaim>, OutboxStoreError> {
-        let conn = natx::conn_for(&self.datasource).await.map_err(map_err)?;
-        let natx::Conn::Pool(conn) = conn else {
-            return Err(OutboxStoreError::new(
-                "dispatcher cannot run inside an ambient transaction",
-            ));
-        };
-        // GET_LOCK 请求本身若在响应前取消/断线，服务端可能已经取得锁；先 armed，异常即关闭 session。
-        let mut claim = DispatchClaim::new(conn);
-        let claimed: Option<i64> =
-            sqlx::query_scalar("SELECT GET_LOCK(SHA2(CONCAT('nasa-outbox:', DATABASE()), 256), 0)")
-                .fetch_one(claim.connection())
-                .await
-                .map_err(map_err)?;
-        if claimed == Some(1) {
-            Ok(Some(claim))
-        } else {
-            claim.disarm();
-            Ok(None)
-        }
-    }
-
-    /// 业务作用：竞争单个 lane 的独占投递权威——锁名带通道后缀,与其它 lane 及未分片
-    /// dispatcher 的锁互不冲突,某 lane 停摆不影响其余 lane 的领取。
-    ///
     /// 参数说明：
-    /// - `channel`：lane 名（须先通过 [`valid_channel_name`]）。
-    ///
-    /// 返回：取得锁时返回 armed guard；锁已被其它进程持有时返回 `None`；事务上下文或
-    /// 数据库失败返回脱敏错误。
-    async fn try_claim_channel(
+    /// - `channel`：当前通道，缺省时竞争全表投递权。
+    /// 返回：取得锁时返回 armed guard，锁已被占用时返回 None，事务上下文或数据库失败返回错误。
+    async fn try_claim_dispatcher(
         &self,
-        channel: &str,
+        channel: Option<&str>,
     ) -> Result<Option<DispatchClaim>, OutboxStoreError> {
         let conn = natx::conn_for(&self.datasource).await.map_err(map_err)?;
         let natx::Conn::Pool(conn) = conn else {
@@ -2216,9 +2257,10 @@ impl MySqlOutbox {
                 "dispatcher cannot run inside an ambient transaction",
             ));
         };
-        let mut claim = DispatchClaim::for_channel(conn, channel);
+        // GET_LOCK 在响应前取消时仍可能已经取得锁，先启用关闭兜底再发请求。
+        let mut claim = DispatchClaim::new(conn, channel);
         let claimed: Option<i64> = sqlx::query_scalar(
-            "SELECT GET_LOCK(SHA2(CONCAT('nasa-outbox:', DATABASE(), ':', ?), 256), 0)",
+            "SELECT GET_LOCK(SHA2(CONCAT('nasa-outbox:', DATABASE(), COALESCE(CONCAT(':', ?), '')), 256), 0)",
         )
         .bind(channel)
         .fetch_one(claim.connection())

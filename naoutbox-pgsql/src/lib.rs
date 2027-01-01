@@ -505,6 +505,9 @@ pub async fn verify_outbox_dispatch_schema_for_lanes(
     Ok(())
 }
 
+const DEAD_DISPOSAL_INSERT_COLUMNS: &[&str] =
+    &["event_id", "approval", "receipt_event_id", "disposed_at_ms"];
+
 /// 业务作用：核对死信处置账目能承载源事件身份、已批准的清理策略和 epoch 毫秒时间。
 ///
 /// 参数说明：
@@ -521,7 +524,13 @@ async fn verify_dead_disposal_schema_on(
     verify_columns(
         connection,
         "outbox_dead_disposal",
-        &["event_id", "approval", "receipt_event_id", "disposed_at_ms"],
+        DEAD_DISPOSAL_INSERT_COLUMNS,
+    )
+    .await?;
+    verify_insert_defaults(
+        connection,
+        "outbox_dead_disposal",
+        DEAD_DISPOSAL_INSERT_COLUMNS,
     )
     .await?;
     let columns: Vec<String> = sqlx::query_scalar(
@@ -619,7 +628,7 @@ async fn verify_columns(
 /// 业务作用：核对 INSERT 省略的列可由数据库填充，避免开放写入后才发现结构拒绝正常请求。
 /// 参数说明：
 /// - `connection`：与实际写入使用同一 schema 解析规则的连接。
-/// - `table`：待写入的事件或 owner 表。
+/// - `table`：待写入的事件、owner 或死信处置表。
 /// - `provided`：INSERT 显式设置的列，包含存在时显式赋值的可选列。
 /// 返回：省略列可空、有默认值或由数据库生成时成功，否则指出首个缺少值来源的列。
 async fn verify_insert_defaults(
@@ -627,11 +636,27 @@ async fn verify_insert_defaults(
     table: &str,
     provided: &[&str],
 ) -> Result<(), OutboxStoreError> {
+    // 非空约束沿 domain 继承，实际默认值则由列覆盖已声明类型的目录默认值。
     let required: Option<String> = sqlx::query_scalar(
-        "SELECT attname::text FROM pg_attribute WHERE attrelid = to_regclass($1) \
-         AND attnum > 0 AND NOT attisdropped AND attnotnull AND NOT atthasdef \
-         AND attgenerated = '' AND attidentity = '' AND NOT (attname::text = ANY($2::text[])) \
-         ORDER BY attnum LIMIT 1",
+        "WITH RECURSIVE omitted AS ( \
+             SELECT a.attnum, a.attname, a.attnotnull, a.atttypid, \
+                CASE WHEN d.oid IS NOT NULL THEN pg_get_expr(d.adbin, d.adrelid) \
+                     WHEN t.typdefaultbin IS NOT NULL THEN pg_get_expr(t.typdefaultbin, 0) \
+                     ELSE quote_literal(t.typdefault) END AS default_value \
+             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped \
+                 AND a.attgenerated = '' AND a.attidentity = '' AND NOT (a.attname::text = ANY($2::text[])) \
+         ), domain_chain AS ( \
+             SELECT o.attnum, t.typnotnull, t.typbasetype FROM omitted o \
+             JOIN pg_type t ON t.oid = o.atttypid AND t.typtype = 'd' \
+             UNION ALL \
+             SELECT c.attnum, t.typnotnull, t.typbasetype FROM domain_chain c \
+             JOIN pg_type t ON t.oid = c.typbasetype AND t.typtype = 'd' \
+         ) SELECT o.attname::text FROM omitted o \
+         WHERE (o.default_value IS NULL OR o.default_value ~ '^NULL($|::)') \
+           AND (o.attnotnull OR EXISTS (SELECT 1 FROM domain_chain c WHERE c.attnum = o.attnum AND c.typnotnull)) \
+         ORDER BY o.attnum LIMIT 1",
     )
     .bind(table)
     .bind(provided)
@@ -950,33 +975,77 @@ struct OwnerClaim {
 }
 
 impl OwnerClaim {
-    /// 业务作用：在继续发布下一条事件前延长当前 owner 租约，并复验 fencing token 未被接管。
+    /// 业务作用：在开始外部发布前复验原租约并续期，确保剩余租期足够覆盖单条发送预算。
     ///
     /// 参数说明：
     /// - `lease_ms`：从数据库当前时刻起延长的租约毫秒数。
-    ///
-    /// 返回：仍持权且续租成功时完成；租约过期、失权或数据库失败返回错误。
+    /// 返回：原权威仍有效且续租明确提交时成功，超时、身份漂移或租期不足时停止发布。
     async fn renew(&self, lease_ms: i64) -> Result<(), OutboxStoreError> {
-        // 续租必须同时匹配 owner 身份、token 和未过期租约，旧实例不能让已经失效的权威重新生效。
-        let renewed = sqlx::query(
-            "UPDATE outbox_dispatch_owner SET \
-             lease_until_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $1 \
-             WHERE owner_role COLLATE \"C\" = $2 AND lane COLLATE \"C\" = $3 \
-             AND owner_id COLLATE \"C\" = $4 AND fencing_token = $5 \
-             AND lease_until_ms >= FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
-        )
-        .bind(lease_ms)
-        .bind(self.role)
-        .bind(&self.lane)
-        .bind(&self.owner_id)
-        .bind(self.token)
-        .execute(&self.pool)
-        .await
-        .map_err(map_err)?;
-        if renewed.rows_affected() != 1 {
-            return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
-        }
-        Ok(())
+        let publish_budget = std::time::Duration::from_millis(PUBLISH_TIMEOUT_MS);
+        let renewal = async {
+            let mut transaction = self.pool.begin().await.map_err(map_err)?;
+            sqlx::query("SET LOCAL lock_timeout = '500ms'")
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_err)?;
+            // 先取得 owner 行锁，再用新的数据库时钟判断原租约，不能沿用等待前计算的时间。
+            ensure_owner(&mut transaction, self).await?;
+            let renewed = sqlx::query(
+                "UPDATE outbox_dispatch_owner SET \
+                 lease_until_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $1 \
+                 WHERE owner_role COLLATE \"C\" = $2 AND lane COLLATE \"C\" = $3 \
+                 AND owner_id COLLATE \"C\" = $4 AND fencing_token = $5 \
+                 AND lease_until_ms > FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
+            )
+            .bind(lease_ms)
+            .bind(self.role)
+            .bind(&self.lane)
+            .bind(&self.owner_id)
+            .bind(self.token)
+            .execute(&mut *transaction)
+            .await
+            .map_err(map_err)?;
+            if renewed.rows_affected() != 1 {
+                return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
+            }
+
+            // 结算同步和延迟触发器后查实际存储的权威，影响行数不能证明租期或身份仍然有效。
+            sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+                .execute(&mut *transaction)
+                .await
+                .map_err(map_err)?;
+            let sampled_at = tokio::time::Instant::now();
+            let remaining: Option<i64> = sqlx::query_scalar(
+                "SELECT lease_until_ms - FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
+                 FROM outbox_dispatch_owner WHERE owner_role COLLATE \"C\" = $1 AND lane COLLATE \"C\" = $2 \
+                 AND owner_id COLLATE \"C\" = $3 AND fencing_token = $4",
+            )
+            .bind(self.role)
+            .bind(&self.lane)
+            .bind(&self.owner_id)
+            .bind(self.token)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(map_err)?;
+            let remaining = remaining
+                .and_then(|ms| u64::try_from(ms).ok())
+                .map(std::time::Duration::from_millis)
+                .filter(|remaining| *remaining > publish_budget)
+                .ok_or_else(|| {
+                    OutboxStoreError::new("outbox dispatch lease cannot cover publication")
+                })?;
+            commit_transaction(transaction).await?;
+            // 从发起读查询起扣除往返和提交耗时，避免刚提交就使用不足以覆盖发送的租期。
+            if remaining <= sampled_at.elapsed().saturating_add(publish_budget) {
+                return Err(OutboxStoreError::new(
+                    "outbox dispatch lease cannot cover publication",
+                ));
+            }
+            Ok(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), renewal)
+            .await
+            .map_err(|_| OutboxStoreError::new("outbox dispatch renewal timed out"))?
     }
 
     /// 业务作用：在完成正常轮次后提前释放 owner 租约，让下一轮无需等待到期。

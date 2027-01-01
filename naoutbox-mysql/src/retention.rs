@@ -549,6 +549,10 @@ impl MySqlOutbox {
                 if candidates.is_empty() {
                     break;
                 }
+                // 独立清理也先确认能接纳处置凭据，避免给无法删除的死信反复发起归档。
+                if approval.is_some() {
+                    bounded_step!(verify_dead_disposal_schema_on(claim.connection()));
+                }
                 // 死信收据是处置凭据的来源，独立于已投递阶段的归档配置。
                 let cleared = self
                     .settle_batch(
