@@ -806,30 +806,34 @@ pub async fn verify_outbox_tenant_quota_schema_for(
         &["tenant_id", "in_flight", "initialized", "updated_at_ms"],
     )
     .await?;
-    // 受信追加、释放名额及用量查询都按 i64 读写，必须在首次业务执行前确认计数合同。
-    let counter: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('outbox_tenant_quota') \
-         AND attname = 'in_flight' AND NOT attisdropped AND atttypid = 'bigint'::regtype \
-         AND attnotnull AND attgenerated = '' AND attidentity = '')",
+    // 预留既要改计数、初始化标志，也要写 epoch 毫秒；认可初始化标志前先核实整条写入合同。
+    let writable: Vec<String> = sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute WHERE attrelid = to_regclass('outbox_tenant_quota') \
+         AND NOT attisdropped AND attnotnull AND attgenerated = '' AND attidentity = '' \
+         AND ((attname IN ('in_flight','updated_at_ms') AND atttypid = 'bigint'::regtype) \
+           OR (attname = 'initialized' AND atttypid = 'boolean'::regtype))",
     )
-    .fetch_one(connection.as_mut())
+    .fetch_all(connection.as_mut())
     .await
     .map_err(map_err)?;
-    if !counter {
-        return Err(OutboxStoreError::new(
-            "outbox_tenant_quota.in_flight must be a writable non-null BIGINT",
-        ));
+    for (column, column_type) in [
+        ("in_flight", "BIGINT"),
+        ("updated_at_ms", "BIGINT"),
+        ("initialized", "BOOLEAN"),
+    ] {
+        if !writable.iter().any(|name| name == column) {
+            return Err(OutboxStoreError::new(format!(
+                "outbox_tenant_quota.{column} must be a writable non-null {column_type}"
+            )));
+        }
     }
+    verify_single_column_unique(connection.as_mut(), "outbox_tenant_quota", "tenant_id").await?;
     if let Some(quotas) = TENANT_QUOTAS.get() {
         for tenant in quotas.keys() {
-            let initialized: Option<bool> = sqlx::query_scalar(
-                "SELECT initialized FROM outbox_tenant_quota WHERE tenant_id = $1",
-            )
-            .bind(tenant)
-            .fetch_optional(connection.as_mut())
-            .await
-            .map_err(map_err)?;
-            if initialized != Some(true) {
+            if !matches!(
+                read_tenant_quota(connection.as_mut(), tenant, false).await?,
+                Some((_, true))
+            ) {
                 return Err(OutboxStoreError::new(
                     "outbox tenant quota ledger for a capped tenant is not initialized",
                 ));
@@ -1295,13 +1299,8 @@ impl PgOutbox {
         let mut connection = natx_pgsql::conn_for(&self.datasource)
             .await
             .map_err(map_err)?;
-        let count: Option<i64> =
-            sqlx::query_scalar("SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = $1")
-                .bind(tenant)
-                .fetch_optional(connection.as_mut())
-                .await
-                .map_err(map_err)?;
-        Ok(count.unwrap_or(0).max(0) as u64)
+        let quota = read_tenant_quota(connection.as_mut(), tenant, false).await?;
+        Ok(quota.map_or(0, |(count, _)| count as u64))
     }
 
     /// 业务作用：在同源事务内先锁租户账本，再按持久待投递事实重算在飞数并开放配额。
@@ -1309,7 +1308,7 @@ impl PgOutbox {
     /// 参数说明：
     /// - `tenant`：受鉴权管理入口给出的租户身份。
     ///
-    /// 返回：对账后的在飞数；事务缺失、跨库、身份非法或数据库失败返回错误。
+    /// 返回：对账后的在飞数；事件状态未决、写入后事实变化或事务失败时不提交基线。
     pub async fn reconcile_outbox_tenant_quota(
         &self,
         tenant: &str,
@@ -1322,32 +1321,29 @@ impl PgOutbox {
             .await
             .map_err(map_err)?;
         sqlx::query(
-            "INSERT INTO outbox_tenant_quota (tenant_id, in_flight) VALUES ($1, 0) \
+            "INSERT INTO outbox_tenant_quota (tenant_id, in_flight, initialized, updated_at_ms) \
+             VALUES ($1, 0, FALSE, FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT) \
              ON CONFLICT (tenant_id) DO NOTHING",
         )
         .bind(tenant)
         .execute(connection.as_mut())
         .await
         .map_err(map_err)?;
-        let _: i64 = sqlx::query_scalar(
-            "SELECT in_flight FROM outbox_tenant_quota WHERE tenant_id = $1 FOR UPDATE",
-        )
-        .bind(tenant)
-        .fetch_one(connection.as_mut())
-        .await
-        .map_err(map_err)?;
-        let actual: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM outbox_event \
-             WHERE tenant = $1 AND NOT dispatched AND NOT dead",
-        )
-        .bind(tenant)
-        .fetch_one(connection.as_mut())
-        .await
-        .map_err(map_err)?;
+        // 常规索引的排序规则可能折叠身份。只锁精确账本，防止写入名称相似的其它租户。
+        if read_tenant_quota(connection.as_mut(), tenant, true)
+            .await?
+            .is_none()
+        {
+            return Err(OutboxStoreError::new(
+                "outbox tenant quota ledger cannot represent the exact tenant identity",
+            ));
+        }
+        let has_dead_at = event_has_dead_time(connection.as_mut()).await?;
+        let actual = reconcile_tenant_event_count(connection.as_mut(), tenant, has_dead_at).await?;
         let updated = sqlx::query(
             "UPDATE outbox_tenant_quota SET in_flight = $1, initialized = TRUE, \
              updated_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
-             WHERE tenant_id = $2",
+             WHERE tenant_id = $2 AND tenant_id COLLATE \"C\" = $2",
         )
         .bind(actual)
         .bind(tenant)
@@ -1362,8 +1358,14 @@ impl PgOutbox {
                 "outbox reconciled quota was not persisted",
             ));
         }
+        // 账本触发器可能同步改写事件。复验同租户状态与在飞数后才允许提交账本基线。
+        if reconcile_tenant_event_count(connection.as_mut(), tenant, has_dead_at).await? != actual {
+            return Err(OutboxStoreError::new(
+                "outbox tenant pending count changed during quota reconciliation",
+            ));
+        }
         guard.complete();
-        Ok(actual.max(0) as u64)
+        Ok(actual as u64)
     }
 
     /// 业务作用：在数据库 owner fencing 下按 `id` 升序投递一个 global 批次。
@@ -1764,7 +1766,7 @@ impl PgOutbox {
                 sqlx::query(
                     "UPDATE outbox_tenant_quota SET in_flight = $2, \
                      updated_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
-                     WHERE tenant_id = $1 AND initialized",
+                     WHERE tenant_id = $1 AND tenant_id COLLATE \"C\" = $1 AND initialized",
                 )
                 .bind(*tenant)
                 .bind(*expected)
@@ -1855,13 +1857,80 @@ async fn lock_initialized_quota(
     connection: &mut PgConnection,
     tenant: &str,
 ) -> Result<Option<i64>, OutboxStoreError> {
-    sqlx::query_scalar(
-        "SELECT in_flight FROM outbox_tenant_quota \n         WHERE tenant_id = $1 AND tenant_id COLLATE \"C\" = $1 AND initialized FOR UPDATE",
-    )
-    .bind(tenant)
-    .fetch_optional(connection)
-    .await
-    .map_err(map_err)
+    Ok(read_tenant_quota(connection, tenant, true)
+        .await?
+        .and_then(|(count, initialized)| initialized.then_some(count)))
+}
+
+/// 业务作用：按精确租户身份读取唯一账本，调用方可取得写入前的行锁。
+/// 参数说明：
+/// - `connection`：配额读写使用的同库连接。
+/// - `tenant`：受信租户的完整身份。
+/// - `lock`：是否为后续写入锁定账本。
+/// 返回：无记录时为空，唯一记录提供计数和初始化状态，存在歧义或非法计数时失败。
+async fn read_tenant_quota(
+    connection: &mut PgConnection,
+    tenant: &str,
+    lock: bool,
+) -> Result<Option<(i64, bool)>, OutboxStoreError> {
+    let locking = if lock {
+        " FOR UPDATE"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT in_flight, initialized FROM outbox_tenant_quota \
+         WHERE tenant_id = $1 AND tenant_id COLLATE \"C\" = $1 LIMIT 2{locking}"
+    );
+    let rows: Vec<(i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(tenant)
+        .fetch_all(connection)
+        .await
+        .map_err(map_err)?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] if row.0 >= 0 => Ok(Some(*row)),
+        [_] => Err(OutboxStoreError::new(
+            "outbox tenant quota ledger has a negative count",
+        )),
+        _ => Err(OutboxStoreError::new(
+            "outbox tenant quota ledger contains multiple rows for one tenant",
+        )),
+    }
+}
+
+/// 业务作用：锁定精确租户的持久事件，使用同一组事实判定状态和计算在飞数。
+/// 参数说明：
+/// - `connection`：已锁定租户账本的事务连接。
+/// - `tenant`：需要对账的精确租户身份。
+/// - `has_dead_at`：事件表是否有可选死信时刻。
+/// 返回：事件状态均可判定时返回在飞数，空状态或终态时间冲突时拒绝对账。
+async fn reconcile_tenant_event_count(
+    connection: &mut PgConnection,
+    tenant: &str,
+    has_dead_at: bool,
+) -> Result<i64, OutboxStoreError> {
+    let dead_at = if has_dead_at {
+        "dead_at_ms"
+    } else {
+        "NULL::bigint"
+    };
+    let sql = format!(
+        "SELECT COUNT(*) FILTER (WHERE NOT dispatched AND NOT dead), \
+         COUNT(*) FILTER (WHERE dispatched IS NULL OR dead IS NULL OR (dispatched AND dead) \
+                  OR (NOT dispatched AND dispatched_at_ms IS NOT NULL) OR (NOT dead AND dead_at_ms IS NOT NULL)) \
+         FROM (SELECT dispatched,dead,dispatched_at_ms,{dead_at} AS dead_at_ms FROM outbox_event \
+               WHERE tenant = $1 AND tenant COLLATE \"C\" = $1 FOR UPDATE) AS tenant_events",
+    );
+    let (count, invalid): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(tenant)
+        .fetch_one(connection)
+        .await
+        .map_err(map_err)?;
+    if invalid != 0 {
+        return Err(OutboxStoreError::new("outbox tenant has inconsistent delivery state; reconcile stored events before initializing quota"));
+    }
+    Ok(count)
 }
 
 /// 业务作用：在锁定的基线上预留本次追加的名额，避免覆盖其它关联写入。
@@ -1882,7 +1951,7 @@ async fn set_append_quota(
     let updated = sqlx::query(
         "UPDATE outbox_tenant_quota SET in_flight = $3, \
          updated_at_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
-         WHERE tenant_id = $1 AND initialized AND in_flight = $2",
+         WHERE tenant_id = $1 AND tenant_id COLLATE \"C\" = $1 AND initialized AND in_flight = $2",
     )
     .bind(tenant)
     .bind(before)
@@ -1986,7 +2055,7 @@ async fn verify_delivery(
     has_dead_time: bool,
 ) -> Result<(), OutboxStoreError> {
     const VERIFY: &str = "SELECT 1 FROM outbox_event WHERE id = $1 AND event_id = $2 \
-        AND tenant = $3 AND channel = $4 AND aggregate_type = $5 AND aggregate_id = $6 \
+        AND tenant COLLATE \"C\" = $3 AND channel = $4 AND aggregate_type = $5 AND aggregate_id = $6 \
         AND event_type = $7 AND payload = $8 AND traceparent IS NOT DISTINCT FROM $9 \
         AND attempts::bigint = $10 AND dispatched = $11 AND dead = $12 \
         AND dispatched_at_ms IS NOT DISTINCT FROM CASE WHEN $11 THEN \

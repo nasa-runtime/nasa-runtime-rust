@@ -216,6 +216,7 @@ enum InnerEnd {
 struct RetentionCandidate {
     id: i64,
     terminal_time_us: i64,
+    attempts: i64,
     channel: String,
     event: OutboxEvent,
 }
@@ -696,6 +697,7 @@ async fn fetch_candidates(
 ) -> Result<Vec<RetentionCandidate>, OutboxStoreError> {
     let sql = format!(
         "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, tenant, channel, \
+                CAST(attempts AS SIGNED) AS attempts, \
                 CAST(UNIX_TIMESTAMP({}) * 1000000 AS SIGNED) AS terminal_time_us \
          FROM outbox_event WHERE {} ORDER BY id ASC LIMIT ?",
         window.time_column,
@@ -713,6 +715,7 @@ async fn fetch_candidates(
             Ok(RetentionCandidate {
                 id: row.try_get("id").map_err(map_err)?,
                 terminal_time_us: row.try_get("terminal_time_us").map_err(map_err)?,
+                attempts: row.try_get("attempts").map_err(map_err)?,
                 channel: row.try_get("channel").map_err(map_err)?,
                 event: OutboxEvent {
                     event_id: row.try_get("event_id").map_err(map_err)?,
@@ -812,7 +815,7 @@ async fn delete_candidates_committed(
          AND CAST(payload AS BINARY) = CAST(? AS BINARY) \
          AND CAST(traceparent AS BINARY) <=> CAST(? AS BINARY) \
          AND CAST(tenant AS BINARY) = CAST(? AS BINARY) \
-         AND CAST(channel AS BINARY) = CAST(? AS BINARY)",
+         AND CAST(channel AS BINARY) = CAST(? AS BINARY) AND CAST(attempts AS SIGNED) = ?",
         window.eligibility(),
         window.time_column,
     );
@@ -837,6 +840,7 @@ async fn delete_candidates_committed(
                 .bind(&candidate.event.traceparent)
                 .bind(&candidate.event.tenant)
                 .bind(&candidate.channel)
+                .bind(candidate.attempts)
                 .execute(&mut *connection)
                 .await
                 .map_err(map_delete_err)
