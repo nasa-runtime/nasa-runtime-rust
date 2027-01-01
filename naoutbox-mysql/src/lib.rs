@@ -358,6 +358,10 @@ pub async fn verify_outbox_dispatch_schema_for(
 const INCONSISTENT_TERMINAL_TIME: &str =
     "outbox_event has a terminal time inconsistent with dispatch state; reconcile stored events before dispatch";
 
+// 保留原列索引定位，统一文本编码后再精确确认通道，避免两个独立 claim 选中同一事件。
+const EXACT_CHANNEL: &str =
+    "channel = ? AND CAST(CONVERT(channel USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)";
+
 /// 业务作用：定义启动验表和配额对账共用的终态冲突，兼容未保留死信时刻的旧表。
 ///
 /// 参数说明：
@@ -385,9 +389,9 @@ async fn verify_event_flags_on(
 ) -> Result<(), OutboxStoreError> {
     // 全局探测先于结构校验，保持它不依赖通道列，让缺列诊断由验表给出。
     let scope = if channel.is_some() {
-        " AND channel = ?"
+        format!(" AND {EXACT_CHANNEL}")
     } else {
-        ""
+        String::new()
     };
     let sql = format!(
         "SELECT EXISTS (SELECT 1 FROM outbox_event WHERE (dispatched IS NULL OR dispatched < 0 OR dispatched > 1){scope}) \
@@ -396,7 +400,9 @@ async fn verify_event_flags_on(
     );
     let mut check = sqlx::query_scalar(sqlx::AssertSqlSafe(sql));
     if let Some(channel) = channel {
-        check = check.bind(channel).bind(channel).bind(channel);
+        for _ in 0..3 {
+            check = check.bind(channel).bind(channel);
+        }
     }
     let invalid: bool = check.fetch_one(connection).await.map_err(map_err)?;
     if invalid {
@@ -934,16 +940,17 @@ impl ExpectedEvent<'_> {
     ///
     /// 返回：完整事件与预期一致时返回真，缺行或漂移返回假，读取失败返回脱敏错误。
     async fn matches(&self, connection: &mut MySqlConnection) -> Result<bool, OutboxStoreError> {
-        // 排序规则可能忽略大小写或尾空格。正文在数据库内比较，避免回传大载荷。
+        // 旧字符列与连接编码可能不同，转换到同一编码后按字节比较，避免误判身份或忽略尾空格。
+        // 正文直接比较原始字节，避免转换内容或回传大载荷。
         const VERIFY: &str = "SELECT 1 FROM outbox_event WHERE id = ? \
-            AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
-            AND CAST(tenant AS BINARY) = CAST(? AS BINARY) \
-            AND CAST(channel AS BINARY) = CAST(? AS BINARY) \
-            AND CAST(aggregate_type AS BINARY) = CAST(? AS BINARY) \
-            AND CAST(aggregate_id AS BINARY) = CAST(? AS BINARY) \
-            AND CAST(event_type AS BINARY) = CAST(? AS BINARY) \
+            AND CAST(CONVERT(event_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+            AND CAST(CONVERT(tenant USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+            AND CAST(CONVERT(channel USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+            AND CAST(CONVERT(aggregate_type USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+            AND CAST(CONVERT(aggregate_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+            AND CAST(CONVERT(event_type USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
             AND CAST(payload AS BINARY) = CAST(? AS BINARY) \
-            AND CAST(traceparent AS BINARY) <=> CAST(? AS BINARY) \
+            AND CAST(CONVERT(traceparent USING utf8mb4) AS BINARY) <=> CAST(CONVERT(? USING utf8mb4) AS BINARY) \
             AND attempts = ? AND dispatched = ? AND dispatched_at <=> CAST(? AS DATETIME(6)) AND dead = ?";
         let suffix = if self.has_dead_at {
             " AND dead_at <=> CAST(? AS DATETIME(6))"
@@ -1535,11 +1542,12 @@ impl MySqlOutbox {
     ) -> Result<u64, OutboxStoreError> {
         let state = terminal_time_conflict(has_dead_at);
         // InnoDB 当前读覆盖租户的全部行，无法判定的记录不能因待投递过滤条件而被排除。
+        // 原列用于索引定位，统一编码后核对完整租户身份，避免历史字符列漏算在飞事件。
         let sql = format!(
             "SELECT COUNT(CASE WHEN dispatched=0 AND dead=0 THEN 1 END), \
              COUNT(CASE WHEN dispatched IS NULL OR dead IS NULL OR dispatched NOT IN (0,1) \
                  OR dead NOT IN (0,1) OR (dispatched=1 AND dead=1) OR {state} THEN 1 END) \
-             FROM outbox_event WHERE tenant = ? AND CAST(tenant AS BINARY) = CAST(? AS BINARY) FOR UPDATE",
+             FROM outbox_event WHERE tenant = ? AND CAST(CONVERT(tenant USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) FOR UPDATE",
         );
         let (count, invalid): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
@@ -1822,8 +1830,8 @@ impl MySqlOutbox {
         // 失败裁决只能推进实际领取的那一轮，不能把其它写入方的新次数当成本次基线。
         let result = sqlx::query(
             "UPDATE outbox_event SET attempts = ?, dead = ?, dead_at = CAST(? AS DATETIME(6)) \
-             WHERE id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
-             AND CAST(tenant AS BINARY) = CAST(? AS BINARY) AND attempts = ? \
+             WHERE id = ? AND CAST(CONVERT(event_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+             AND CAST(CONVERT(tenant USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) AND attempts = ? \
              AND dispatched = 0 AND dead = 0 AND dispatched_at IS NULL AND dead_at IS NULL",
         )
         .bind(attempts)
@@ -1889,9 +1897,9 @@ impl MySqlOutbox {
             ""
         };
         let lane_guard = if channel.is_some() {
-            "channel = ? AND "
+            format!("{EXACT_CHANNEL} AND ")
         } else {
-            ""
+            String::new()
         };
         // 时间参与同一快照的复验，不能当成筛选条件而让矛盾的队头被跳过。
         let sql = format!(
@@ -1903,14 +1911,21 @@ impl MySqlOutbox {
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         if let Some(channel) = channel {
-            query = query.bind(channel);
+            query = query.bind(channel).bind(channel);
         }
         let rows = query
             .bind(limit)
             .fetch_all(connection)
             .await
             .map_err(map_err)?;
-        Self::parse_pending(rows)
+        let pending = Self::parse_pending(rows)?;
+        // 领取的通道身份必须覆盖待发布的所有行，避免独立 claim 重复发布同一事件。
+        if channel.is_some_and(|channel| pending.iter().any(|row| row.channel != channel)) {
+            return Err(OutboxStoreError::new(
+                "outbox poll returned a different channel",
+            ));
+        }
+        Ok(pending)
     }
 
     /// 业务作用：把待投递查询结果解析为带主键的事件批次。
@@ -1997,8 +2012,8 @@ impl MySqlOutbox {
             let result = sqlx::query(
                 "UPDATE outbox_event SET dispatched = 1, dispatched_at = CAST(? AS DATETIME(6)) \
                  WHERE dispatched = 0 AND dead = 0 AND dispatched_at IS NULL AND id = ? AND attempts = ? \
-                 AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
-                 AND CAST(tenant AS BINARY) = CAST(? AS BINARY)",
+                 AND CAST(CONVERT(event_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+                 AND CAST(CONVERT(tenant USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)",
             )
             .bind(&dispatched_at)
             .bind(row.id)
@@ -2063,7 +2078,7 @@ impl MySqlOutbox {
         };
         let sql = format!(
             "SELECT in_flight, initialized FROM outbox_tenant_quota WHERE tenant_id = ? \
-             AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY) LIMIT 2{locking}",
+             AND CAST(CONVERT(tenant_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) LIMIT 2{locking}",
         );
         let rows: Vec<(u64, i8)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
@@ -2115,7 +2130,7 @@ impl MySqlOutbox {
     ) -> Result<(), OutboxStoreError> {
         sqlx::query(
             "UPDATE outbox_tenant_quota SET in_flight = ?, initialized = 1 WHERE tenant_id = ? \
-             AND CAST(tenant_id AS BINARY) = CAST(? AS BINARY)",
+             AND CAST(CONVERT(tenant_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY)",
         )
         .bind(in_flight)
         .bind(tenant)
@@ -2279,14 +2294,15 @@ impl MySqlOutbox {
         }
         let mut conn = natx::conn_for(&self.datasource).await.map_err(map_err)?;
         verify_event_flags_on(conn.as_mut(), Some(channel)).await?;
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS n FROM outbox_event \
-             WHERE channel = ? AND dispatched = 0 AND dead = 0",
-        )
-        .bind(channel)
-        .fetch_one(conn.as_mut())
-        .await
-        .map_err(map_err)?;
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM outbox_event WHERE {EXACT_CHANNEL} AND dispatched = 0 AND dead = 0"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(channel)
+            .bind(channel)
+            .fetch_one(conn.as_mut())
+            .await
+            .map_err(map_err)?;
         let count: i64 = row.try_get("n").map_err(map_err)?;
         Ok(count.max(0) as u64)
     }

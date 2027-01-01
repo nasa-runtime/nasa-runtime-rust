@@ -44,7 +44,7 @@ async fn begin(claim: &OwnerClaim) -> Result<Transaction<'static, Postgres>, Out
     Ok(transaction)
 }
 
-/// 业务作用：按当前待投递集合寻找轮转后继并回绕，不扫描或缓存全部操作身份。
+/// 业务作用：按聚合根的精确身份通过有界索引寻找轮转后继并回绕，折叠排序的列仍须区分不同根。
 ///
 /// 参数说明：
 /// - `claim`：本轮global派发权威。
@@ -63,15 +63,12 @@ pub(super) async fn next(
          AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indisunique \
          AND i.indnkeyatts=3 AND i.indnatts=3 AND a.amname='btree' \
          AND i.indoption[0]=0 AND i.indoption[1]=0 AND i.indoption[2]=0 \
-         AND NOT EXISTS (SELECT 1 FROM generate_series(0,2) AS k(n) \
+         AND NOT EXISTS (SELECT 1 FROM (VALUES (0,'aggregate_type'),(1,'aggregate_id'),(2,'id')) AS k(n,name) \
              LEFT JOIN pg_attribute att ON att.attrelid=i.indrelid AND att.attnum=i.indkey[k.n] \
              LEFT JOIN pg_opclass op ON op.oid=i.indclass[k.n] \
-             WHERE att.attnum IS NULL OR op.oid IS NULL OR NOT op.opcdefault \
+             WHERE att.attname IS DISTINCT FROM k.name OR op.oid IS NULL OR NOT op.opcdefault \
                 OR op.opcintype<>att.atttypid OR op.opcmethod<>c.relam \
-                OR i.indcollation[k.n]<>att.attcollation) \
-         AND pg_get_indexdef(i.indexrelid,1,true)='aggregate_type' \
-         AND pg_get_indexdef(i.indexrelid,2,true)='aggregate_id' \
-         AND pg_get_indexdef(i.indexrelid,3,true)='id' \
+                OR i.indcollation[k.n]<>CASE WHEN k.n<2 THEN 'pg_catalog.\"C\"'::regcollation::oid ELSE 0::oid END) \
          AND regexp_replace(pg_get_expr(i.indpred,i.indrelid),'[()[:space:]]','','g')='NOTdispatchedANDNOTdead')",
     )
     .fetch_one(&mut *transaction)
@@ -80,14 +77,14 @@ pub(super) async fn next(
     if !indexed {
         // 缺少已声明的访问路径时不能退化为无界队列排序，结构变更必须先由显式迁移完成。
         return Err(OutboxStoreError::new(
-            "aggregate dispatch index unavailable",
+            "aggregate dispatch index unavailable; aggregate keys require C collation",
         ));
     }
     let mut row = if let Some(after) = after {
         sqlx::query(
             "SELECT id,event_id,aggregate_type,aggregate_id FROM outbox_event \
-             WHERE NOT dispatched AND NOT dead AND (aggregate_type,aggregate_id)>($1,$2) \
-             ORDER BY aggregate_type,aggregate_id,id LIMIT 1",
+             WHERE NOT dispatched AND NOT dead AND (aggregate_type COLLATE \"C\",aggregate_id COLLATE \"C\")>($1,$2) \
+             ORDER BY aggregate_type COLLATE \"C\",aggregate_id COLLATE \"C\",id LIMIT 1",
         )
         .bind(&after.aggregate_type)
         .bind(&after.aggregate_id)
@@ -100,7 +97,8 @@ pub(super) async fn next(
     if row.is_none() {
         row = sqlx::query(
             "SELECT id,event_id,aggregate_type,aggregate_id FROM outbox_event \
-             WHERE NOT dispatched AND NOT dead ORDER BY aggregate_type,aggregate_id,id LIMIT 1",
+             WHERE NOT dispatched AND NOT dead \
+             ORDER BY aggregate_type COLLATE \"C\",aggregate_id COLLATE \"C\",id LIMIT 1",
         )
         .fetch_optional(&mut *transaction)
         .await
@@ -146,7 +144,7 @@ pub(super) async fn load(
         "SELECT id,event_id,aggregate_type,aggregate_id,event_type,traceparent,tenant,channel,attempts::bigint, \
          octet_length(payload) AS payload_length, (dispatched_at_ms IS NULL{dead_guard}) AS pending_time_valid, \
          CASE WHEN octet_length(payload)<=$3 THEN payload ELSE NULL END AS payload \
-         FROM outbox_event WHERE id=$1 AND event_id=$2 AND NOT dispatched AND NOT dead \
+         FROM outbox_event WHERE id=$1 AND event_id COLLATE \"C\"=$2 AND NOT dispatched AND NOT dead \
          FOR UPDATE NOWAIT",
     );
     let selected = sqlx::query(sqlx::AssertSqlSafe(sql))

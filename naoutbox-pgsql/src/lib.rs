@@ -59,7 +59,7 @@ CREATE INDEX IF NOT EXISTS outbox_dispatchable_idx ON outbox_event (id)
 CREATE INDEX IF NOT EXISTS outbox_lane_dispatchable_idx ON outbox_event (channel, id)
     WHERE NOT dispatched AND NOT dead;
 CREATE INDEX IF NOT EXISTS outbox_aggregate_dispatchable_idx
-    ON outbox_event (aggregate_type, aggregate_id, id)
+    ON outbox_event (aggregate_type COLLATE "C", aggregate_id COLLATE "C", id)
     WHERE NOT dispatched AND NOT dead;
 CREATE INDEX IF NOT EXISTS outbox_tenant_dispatchable_idx ON outbox_event (tenant, id)
     WHERE NOT dispatched AND NOT dead;
@@ -1279,7 +1279,7 @@ impl PgOutbox {
             .map_err(map_err)?;
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM outbox_event \
-             WHERE channel = $1 AND NOT dispatched AND NOT dead",
+             WHERE channel = $1 AND channel COLLATE \"C\" = $1 AND NOT dispatched AND NOT dead",
         )
         .bind(channel)
         .fetch_one(connection.as_mut())
@@ -1591,17 +1591,19 @@ impl PgOutbox {
         } else {
             ""
         };
-        // 候选和持锁行用完整身份匹配，防止旧表的同值 id 扩张批次或掩盖被跳过的队头。
+        // 候选和持锁行用完整事件和通道身份匹配，防止重复行扩张批次或同一行被两个通道发布。
         // 同批读出时间事实但不以它筛行，矛盾的队头必须阻止发布，不能靠过滤绕过。
         let sql = format!(
             "WITH head AS MATERIALIZED ( \
                SELECT id, event_id COLLATE \"C\" AS event_id FROM outbox_event WHERE NOT dispatched AND NOT dead \
-                 AND ($1::text IS NULL OR channel = $1) ORDER BY id, event_id LIMIT $2 \
+                 AND ($1::text IS NULL OR (channel = $1 AND channel COLLATE \"C\" = $1)) \
+                 ORDER BY id, event_id LIMIT $2 \
              ), locked AS MATERIALIZED ( \
                SELECT e.id, e.event_id, e.aggregate_type, e.aggregate_id, e.event_type, e.payload, \
                       e.traceparent, e.tenant, e.channel, e.attempts::bigint, \
                       (e.dispatched_at_ms IS NULL{dead_guard}) AS pending_time_valid \
-               FROM outbox_event e WHERE NOT e.dispatched AND NOT e.dead AND ($1::text IS NULL OR e.channel = $1) \
+               FROM outbox_event e WHERE NOT e.dispatched AND NOT e.dead \
+                 AND ($1::text IS NULL OR (e.channel = $1 AND e.channel COLLATE \"C\" = $1)) \
                  AND EXISTS (SELECT 1 FROM head h WHERE e.id = h.id AND e.event_id COLLATE \"C\" = h.event_id) \
                ORDER BY e.id, e.event_id COLLATE \"C\" FOR UPDATE OF e SKIP LOCKED \
              ) SELECT * FROM locked WHERE (SELECT COUNT(*) FROM locked) >= (SELECT COUNT(*) FROM head) \
@@ -1619,6 +1621,12 @@ impl PgOutbox {
             .into_iter()
             .map(parse_dispatch_candidate)
             .collect::<Result<Vec<_>, _>>()?;
+        // 发布权只覆盖本轮持有的通道，通道不符的候选不得交给下游。
+        if channel.is_some_and(|channel| rows.iter().any(|row| row.channel != channel)) {
+            return Err(OutboxStoreError::new(
+                "outbox poll returned a different channel",
+            ));
+        }
         let mut ids = std::collections::HashSet::with_capacity(rows.len());
         let mut event_ids = std::collections::HashSet::with_capacity(rows.len());
         // 独立调用或运行期 DDL 可能绕过启动门禁，任何重复身份都必须在外部发布前拒绝。
@@ -1635,7 +1643,7 @@ impl PgOutbox {
             // 普通读取不会等待事件行锁，可以区分真正没有待投递事件和本轮无法接管积压。
             sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM outbox_event WHERE NOT dispatched AND NOT dead \
-                 AND ($1::text IS NULL OR channel = $1))",
+                 AND ($1::text IS NULL OR (channel = $1 AND channel COLLATE \"C\" = $1)))",
             )
             .bind(channel)
             .fetch_one(&mut *transaction)
@@ -1729,13 +1737,13 @@ impl PgOutbox {
             let sql = if dispatched {
                 "UPDATE outbox_event SET dispatched = TRUE, \
                  dispatched_at_ms = FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT \
-                 WHERE id = $1 AND event_id = $2 AND attempts::bigint = $3 \
+                 WHERE id = $1 AND event_id COLLATE \"C\" = $2 AND attempts::bigint = $3 \
                  AND NOT dispatched AND NOT dead AND dispatched_at_ms IS NULL"
             } else {
                 "UPDATE outbox_event SET attempts = $4::bigint, dead = $5, \
                  dead_at_ms = CASE WHEN $5 THEN \
                     FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT END \
-                 WHERE id = $1 AND event_id = $2 AND attempts::bigint = $3 \
+                 WHERE id = $1 AND event_id COLLATE \"C\" = $2 AND attempts::bigint = $3 \
                  AND NOT dispatched AND NOT dead AND dispatched_at_ms IS NULL AND dead_at_ms IS NULL"
             };
             let query = sqlx::query(sql)
@@ -2054,9 +2062,10 @@ async fn verify_delivery(
     dead: bool,
     has_dead_time: bool,
 ) -> Result<(), OutboxStoreError> {
-    const VERIFY: &str = "SELECT 1 FROM outbox_event WHERE id = $1 AND event_id = $2 \
-        AND tenant COLLATE \"C\" = $3 AND channel = $4 AND aggregate_type = $5 AND aggregate_id = $6 \
-        AND event_type = $7 AND payload = $8 AND traceparent IS NOT DISTINCT FROM $9 \
+    const VERIFY: &str = "SELECT 1 FROM outbox_event WHERE id = $1 AND event_id COLLATE \"C\" = $2 \
+        AND tenant COLLATE \"C\" = $3 AND channel COLLATE \"C\" = $4 \
+        AND aggregate_type COLLATE \"C\" = $5 AND aggregate_id COLLATE \"C\" = $6 \
+        AND event_type COLLATE \"C\" = $7 AND payload = $8 AND traceparent COLLATE \"C\" IS NOT DISTINCT FROM $9 \
         AND attempts::bigint = $10 AND dispatched = $11 AND dead = $12 \
         AND dispatched_at_ms IS NOT DISTINCT FROM CASE WHEN $11 THEN \
             FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT END";

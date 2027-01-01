@@ -805,17 +805,18 @@ async fn delete_candidates_committed(
         deadline,
         lock_retention_events(connection, &event_ids, window.has_dead_at)
     );
+    // 归档记录包含解码后的文本，统一编码才能按内容核对旧列；正文继续核对原始字节。
     let sql = format!(
         "DELETE FROM outbox_event WHERE id = ? AND {} \
          AND CAST(UNIX_TIMESTAMP({}) * 1000000 AS SIGNED) = ? \
-         AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
-         AND CAST(aggregate_type AS BINARY) = CAST(? AS BINARY) \
-         AND CAST(aggregate_id AS BINARY) = CAST(? AS BINARY) \
-         AND CAST(event_type AS BINARY) = CAST(? AS BINARY) \
+         AND CAST(CONVERT(event_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+         AND CAST(CONVERT(aggregate_type USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+         AND CAST(CONVERT(aggregate_id USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+         AND CAST(CONVERT(event_type USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
          AND CAST(payload AS BINARY) = CAST(? AS BINARY) \
-         AND CAST(traceparent AS BINARY) <=> CAST(? AS BINARY) \
-         AND CAST(tenant AS BINARY) = CAST(? AS BINARY) \
-         AND CAST(channel AS BINARY) = CAST(? AS BINARY) AND CAST(attempts AS SIGNED) = ?",
+         AND CAST(CONVERT(traceparent USING utf8mb4) AS BINARY) <=> CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+         AND CAST(CONVERT(tenant USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) \
+         AND CAST(CONVERT(channel USING utf8mb4) AS BINARY) = CAST(CONVERT(? USING utf8mb4) AS BINARY) AND CAST(attempts AS SIGNED) = ?",
         window.eligibility(),
         window.time_column,
     );
