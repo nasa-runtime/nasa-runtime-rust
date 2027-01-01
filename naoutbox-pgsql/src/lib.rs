@@ -18,7 +18,8 @@ use std::sync::{Mutex, OnceLock};
 use naoutbox_core::{
     DispatchReport, DurableOutboxAppend, DurableOutboxDispatch, DurableOutboxQuota,
     DurableOutboxRetention, DurableOutboxWakeup, OutboxArchive, OutboxEvent, OutboxPublishError,
-    OutboxPublisher, OutboxRetentionPolicy, OutboxWriteContext, TENANT_QUOTA_EXCEEDED_REASON,
+    OutboxPublisher, OutboxRetentionPolicy, OutboxWriteContext, SYSTEM_TENANT,
+    TENANT_QUOTA_EXCEEDED_REASON,
 };
 pub use naoutbox_core::{OutboxStoreError, RetentionRoundReport};
 use sqlx::{Connection as _, PgConnection, PgPool, Postgres, Row as _, Transaction};
@@ -29,6 +30,8 @@ const PUBLISH_TIMEOUT_MS: u64 = 25 * 1_000;
 const DEFAULT_OWNER_ROLE: &str = "dispatch-global";
 const LANE_OWNER_ROLE: &str = "dispatch-lane";
 const MAX_EVENT_ID_BYTES: usize = 128;
+const INCONSISTENT_TERMINAL_TIME: &str =
+    "outbox_event has a terminal time inconsistent with dispatch state; reconcile stored events before dispatch";
 
 const CREATE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS outbox_event (
@@ -314,7 +317,14 @@ pub async fn verify_outbox_event_schema_for(
 ) -> Result<(), OutboxStoreError> {
     let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
-    verify_outbox_event_schema_on(connection.as_mut(), None, false, DEFAULT_CHANNEL.len()).await?;
+    verify_outbox_event_schema_on(
+        connection.as_mut(),
+        None,
+        false,
+        DEFAULT_CHANNEL.len(),
+        SYSTEM_TENANT.len(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -358,13 +368,27 @@ pub async fn verify_outbox_dispatch_schema_for_lanes(
         .map(String::len)
         .max()
         .unwrap_or(0);
-    let event_id_capacity = verify_outbox_event_schema_on(
+    let (event_id_capacity, dead_time) = verify_outbox_event_schema_on(
         connection,
         max_attempts,
         retention.is_some(),
         lane_width.max(DEFAULT_CHANNEL.len()),
+        SYSTEM_TENANT.len(),
     )
     .await?;
+    let dead_guard = if dead_time {
+        " OR (NOT dead AND dead_at_ms IS NOT NULL)"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM outbox_event WHERE (NOT dispatched AND dispatched_at_ms IS NOT NULL) OR (dispatched AND dead){dead_guard})");
+    let inconsistent: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(map_err)?;
+    if inconsistent {
+        return Err(OutboxStoreError::new(INCONSISTENT_TERMINAL_TIME));
+    }
     // 投递必须先领取 owner。缺少租约或 fencing 列时不能通过就绪门禁。
     verify_columns(
         connection,
@@ -579,14 +603,16 @@ async fn verify_columns(
 /// - `max_attempts`：启用死信时允许的最大失败次数。
 /// - `retention`：保留清理即便只删除成功行也需要解析两种终态时间。
 /// - `channel_width`：当前写入路径使用的最大通道长度，包含默认通道。
+/// - `tenant_width`：当前计划必须能写入的最大租户标识字符数，包含默认租户。
 ///
-/// 返回：结构符合计划时返回事件 ID 的有效容量，依赖缺失或无法核实时返回脱敏错误。
+/// 返回：结构符合计划时返回事件 ID 的有效容量和死信时间列是否存在，否则返回脱敏错误。
 async fn verify_outbox_event_schema_on(
     connection: &mut PgConnection,
     max_attempts: Option<u32>,
     retention: bool,
     channel_width: usize,
-) -> Result<i32, OutboxStoreError> {
+    tenant_width: usize,
+) -> Result<(i32, bool), OutboxStoreError> {
     // 全局通道也显式写入 channel，缺少身份或投递列时不能放行首笔业务写入。
     verify_columns(
         connection,
@@ -662,6 +688,15 @@ async fn verify_outbox_event_schema_on(
             "outbox_event.channel cannot store the enabled channel names",
         ));
     }
+    let tenant_capacity = readable
+        .iter()
+        .find(|(name, _)| name == "tenant")
+        .and_then(|(_, width)| *width);
+    if tenant_capacity.is_some_and(|width| (width as usize) < tenant_width) {
+        return Err(OutboxStoreError::new(
+            "outbox_event.tenant cannot store the required tenant names",
+        ));
+    }
     // INTEGER 旧库只接受能表示的预算，大阈值必须先扩列，避免队头永久溢出。
     let (counter, id, created_at, dispatched_at, dead_time, traceparent): (
         bool,
@@ -723,7 +758,7 @@ async fn verify_outbox_event_schema_on(
             "outbox_event.dead_at_ms must be a writable nullable BIGINT when present or required by policy",
         ));
     }
-    Ok(event_id_capacity)
+    Ok((event_id_capacity, dead_time.is_some()))
 }
 
 /// 业务作用：在默认 PostgreSQL datasource 上校验租户配额账本与初始化状态。
@@ -749,13 +784,42 @@ pub async fn verify_outbox_tenant_quota_schema_for(
     }
     let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
-    verify_outbox_event_schema_on(connection.as_mut(), None, false, DEFAULT_CHANNEL.len()).await?;
+    let tenant_width = TENANT_QUOTAS
+        .get()
+        .into_iter()
+        .flat_map(|quotas| quotas.keys())
+        .map(|tenant| tenant.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(SYSTEM_TENANT.len());
+    verify_outbox_event_schema_on(
+        connection.as_mut(),
+        None,
+        false,
+        DEFAULT_CHANNEL.len(),
+        tenant_width,
+    )
+    .await?;
     verify_columns(
         connection.as_mut(),
         "outbox_tenant_quota",
         &["tenant_id", "in_flight", "initialized", "updated_at_ms"],
     )
     .await?;
+    // 受信追加、释放名额及用量查询都按 i64 读写，必须在首次业务执行前确认计数合同。
+    let counter: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('outbox_tenant_quota') \
+         AND attname = 'in_flight' AND NOT attisdropped AND atttypid = 'bigint'::regtype \
+         AND attnotnull AND attgenerated = '' AND attidentity = '')",
+    )
+    .fetch_one(connection.as_mut())
+    .await
+    .map_err(map_err)?;
+    if !counter {
+        return Err(OutboxStoreError::new(
+            "outbox_tenant_quota.in_flight must be a writable non-null BIGINT",
+        ));
+    }
     if let Some(quotas) = TENANT_QUOTAS.get() {
         for tenant in quotas.keys() {
             let initialized: Option<bool> = sqlx::query_scalar(
@@ -1520,14 +1584,21 @@ impl PgOutbox {
         let mut transaction = claim.pool.begin().await.map_err(map_err)?;
         // 候选读取前先锁定并复验 owner 行，失权实例不能领取新的外部副作用工作。
         ensure_owner(&mut transaction, claim).await?;
+        let dead_guard = if event_has_dead_time(&mut transaction).await? {
+            " AND e.dead_at_ms IS NULL"
+        } else {
+            ""
+        };
         // 候选和持锁行用完整身份匹配，防止旧表的同值 id 扩张批次或掩盖被跳过的队头。
-        let rows = sqlx::query(
+        // 同批读出时间事实但不以它筛行，矛盾的队头必须阻止发布，不能靠过滤绕过。
+        let sql = format!(
             "WITH head AS MATERIALIZED ( \
                SELECT id, event_id COLLATE \"C\" AS event_id FROM outbox_event WHERE NOT dispatched AND NOT dead \
                  AND ($1::text IS NULL OR channel = $1) ORDER BY id, event_id LIMIT $2 \
              ), locked AS MATERIALIZED ( \
                SELECT e.id, e.event_id, e.aggregate_type, e.aggregate_id, e.event_type, e.payload, \
-                      e.traceparent, e.tenant, e.channel, e.attempts::bigint \
+                      e.traceparent, e.tenant, e.channel, e.attempts::bigint, \
+                      (e.dispatched_at_ms IS NULL{dead_guard}) AS pending_time_valid \
                FROM outbox_event e WHERE NOT e.dispatched AND NOT e.dead AND ($1::text IS NULL OR e.channel = $1) \
                  AND EXISTS (SELECT 1 FROM head h WHERE e.id = h.id AND e.event_id COLLATE \"C\" = h.event_id) \
                ORDER BY e.id, e.event_id COLLATE \"C\" FOR UPDATE OF e SKIP LOCKED \
@@ -1535,15 +1606,16 @@ impl PgOutbox {
                AND NOT EXISTS (SELECT 1 FROM head h LEFT JOIN locked l \
                    ON h.id = l.id AND h.event_id = l.event_id COLLATE \"C\" WHERE l.id IS NULL) \
              ORDER BY id, event_id COLLATE \"C\"",
-        )
-        .bind(channel)
-        .bind(i64::from(limit))
-        .fetch_all(&mut *transaction)
-        .await
-        .map_err(map_err)?;
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(channel)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(map_err)?;
         let rows = rows
             .into_iter()
-            .map(parse_pending)
+            .map(parse_dispatch_candidate)
             .collect::<Result<Vec<_>, _>>()?;
         let mut ids = std::collections::HashSet::with_capacity(rows.len());
         let mut event_ids = std::collections::HashSet::with_capacity(rows.len());
@@ -1951,6 +2023,22 @@ async fn verify_delivery(
         ));
     }
     Ok(())
+}
+
+/// 业务作用：在外部调用前拒绝已带终态时刻的待投递事件。
+///
+/// 参数说明：
+/// - `row`：当前 owner 读取的候选，包含与正文一同取得的终态时间判定。
+///
+/// 返回：候选仍是可确认的待投递事件时返回快照，否则返回脱敏错误。
+fn parse_dispatch_candidate(row: sqlx::postgres::PgRow) -> Result<PendingRow, OutboxStoreError> {
+    if !row
+        .try_get::<bool, _>("pending_time_valid")
+        .map_err(map_err)?
+    {
+        return Err(OutboxStoreError::new(INCONSISTENT_TERMINAL_TIME));
+    }
+    parse_pending(row)
 }
 
 /// 业务作用：为派发与保留清理提取事件快照，保留持久行号、通道及原始失败次数。

@@ -341,8 +341,35 @@ pub async fn verify_outbox_dispatch_schema_for(
         }
     }
     verify_event_flags_on(conn.as_mut(), None).await?;
+    let dead_time = has_dead_time(conn.as_mut()).await?;
+    let state = terminal_time_conflict(dead_time);
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM outbox_event WHERE {state})");
+    let inconsistent: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(conn.as_mut())
+        .await
+        .map_err(map_err)?;
+    if inconsistent {
+        return Err(OutboxStoreError::new(INCONSISTENT_TERMINAL_TIME));
+    }
     verify_nullable_event_data_on(conn.as_mut()).await?;
     Ok(())
+}
+
+const INCONSISTENT_TERMINAL_TIME: &str =
+    "outbox_event has a terminal time inconsistent with dispatch state; reconcile stored events before dispatch";
+
+/// 业务作用：定义启动验表和配额对账共用的终态冲突，兼容未保留死信时刻的旧表。
+///
+/// 参数说明：
+/// - `has_dead_at`：事件表是否具有可选死信时间列。
+///
+/// 返回：固定 SQL 谓词，匹配时间指向与当前标记不同的终态的行。
+fn terminal_time_conflict(has_dead_at: bool) -> &'static str {
+    if has_dead_at {
+        "(dispatched = 0 AND dispatched_at IS NOT NULL) OR (dead = 0 AND dead_at IS NOT NULL)"
+    } else {
+        "dispatched = 0 AND dispatched_at IS NOT NULL"
+    }
 }
 
 /// 业务作用：在积压计数和领取前识别会被待投递谓词静默排除的非法状态。
@@ -728,6 +755,20 @@ pub async fn verify_outbox_tenant_quota_schema_for(
     // 自我等待；独立调用本入口时仍完整覆盖 tenant 列存在性与宽度。
     verify_outbox_event_schema_on(conn.as_mut()).await?;
     verify_outbox_quota_engine_on(conn.as_mut()).await?;
+    // 锁账本与公开用量按 u64 解码；零值行也不能用有符号列替代可写无符号计数。
+    let counter: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+         AND TABLE_NAME = 'outbox_tenant_quota' AND COLUMN_NAME = 'in_flight' AND DATA_TYPE = 'bigint' \
+         AND COLUMN_TYPE LIKE '%unsigned%' AND IS_NULLABLE = 'NO' AND GENERATION_EXPRESSION = '')",
+    )
+    .fetch_one(conn.as_mut())
+    .await
+    .map_err(map_err)?;
+    if !counter {
+        return Err(OutboxStoreError::new(
+            "outbox_tenant_quota.in_flight must be a writable non-null BIGINT UNSIGNED",
+        ));
+    }
     let ledger_width: Option<i64> = sqlx::query_scalar(
         "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_tenant_quota' \
@@ -1432,7 +1473,7 @@ impl MySqlOutbox {
     /// 参数说明：
     /// - `tenant`：完整的租户身份。
     ///
-    /// 返回：回读确认的在飞事件数，事务缺失、身份冲突或数据库失败时返回脱敏错误。
+    /// 返回：回读确认的在飞事件数，事件状态未决、事务缺失、身份冲突或数据库失败时回滚并返回错误。
     pub async fn reconcile_outbox_tenant_quota(
         &self,
         tenant: &str,
@@ -1458,17 +1499,25 @@ impl MySqlOutbox {
                     "outbox tenant quota ledger cannot represent the exact tenant identity",
                 ));
             }
-            // InnoDB 的锁定读采用当前事实，避免沿用调用方在获得账本行锁前建立的快照。
-            let actual: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM outbox_event \
-                 WHERE tenant = ? AND CAST(tenant AS BINARY) = CAST(? AS BINARY) \
-                 AND dispatched = 0 AND dead = 0 FOR UPDATE",
-            )
-            .bind(tenant)
-            .bind(tenant)
-            .fetch_one(&mut *write)
-            .await
-            .map_err(map_err)?;
+            // 当前读锁住该租户的全部事件，同一份事实同时证明状态可判定和在飞计数。
+            let state = terminal_time_conflict(has_dead_time(&mut write).await?);
+            let sql = format!(
+                "SELECT COUNT(CASE WHEN dispatched=0 AND dead=0 THEN 1 END), \
+                 COUNT(CASE WHEN dispatched IS NULL OR dead IS NULL OR dispatched NOT IN (0,1) \
+                     OR dead NOT IN (0,1) OR (dispatched=1 AND dead=1) OR {state} THEN 1 END) \
+                 FROM outbox_event WHERE tenant = ? AND CAST(tenant AS BINARY) = CAST(? AS BINARY) FOR UPDATE",
+            );
+            let (actual, invalid): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(tenant)
+                .bind(tenant)
+                .fetch_one(&mut *write)
+                .await
+                .map_err(map_err)?;
+            if invalid != 0 {
+                return Err(OutboxStoreError::new(
+                    "outbox tenant has inconsistent delivery state; reconcile stored events before initializing quota",
+                ));
+            }
             let actual = u64::try_from(actual).map_err(map_err)?;
             // 对账在持有账本锁时写入基线，Ready 只接受经回读确认的初始化状态。
             Self::store_tenant_quota(&mut write, tenant, actual).await?;
@@ -1671,10 +1720,7 @@ impl MySqlOutbox {
             return Ok(None);
         };
         verify_event_flags_on(claim.connection(), channel).await?;
-        let pending = match channel {
-            Some(channel) => Self::poll_pending_channel(claim.connection(), channel, limit).await?,
-            None => Self::poll_pending(claim.connection(), limit).await?,
-        };
+        let pending = Self::poll_pending(claim.connection(), channel, limit).await?;
         let events: Vec<OutboxEvent> = pending.iter().map(|row| row.event.clone()).collect();
         let report = dispatch_in_order(&events, publisher).await;
         if report.published > 0 {
@@ -1799,53 +1845,46 @@ impl MySqlOutbox {
         tx.commit().await.map_err(map_err)
     }
 
-    /// 业务作用：按 `id` 升序领取真实待投递候选，避免死信空洞破坏局部顺序和批次上限。
+    /// 业务作用：按 `id` 升序领取全表或单 lane 的候选，并在发布前复验本批没有矛盾的终态时间。
     ///
     /// 参数说明：
     /// - `connection`：持有 dispatcher claim 的 MySQL 会话。
+    /// - `channel`：当前 lane，None 使用全表序列。
     /// - `limit`：最多回表读取的事件行数。
     ///
-    /// 返回：联合索引定位后回表得到的有序事件集合；数据库或解码失败返回脱敏错误。
+    /// 返回：联合索引定位后回表得到的有序事件集合；终态冲突或解码失败时不发布本批。
     async fn poll_pending(
         connection: &mut MySqlConnection,
+        channel: Option<&str>,
         limit: u32,
     ) -> Result<Vec<PendingRow>, OutboxStoreError> {
-        let rows = sqlx::query(
+        let dead_guard = if has_dead_time(connection).await? {
+            " AND dead_at IS NULL"
+        } else {
+            ""
+        };
+        let lane_guard = if channel.is_some() {
+            "channel = ? AND "
+        } else {
+            ""
+        };
+        // 时间参与同一快照的复验，不能当成筛选条件而让矛盾的队头被跳过。
+        let sql = format!(
             "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, \
-             tenant, channel, CAST(attempts AS SIGNED) AS attempts \
-             FROM outbox_event WHERE dispatched = 0 AND dead = 0 ORDER BY id ASC LIMIT ?",
-        )
-        .bind(limit)
-        .fetch_all(connection)
-        .await
-        .map_err(map_err)?;
-        Self::parse_pending(rows)
-    }
-
-    /// 业务作用：按 lane 轮询待投递行——每个 lane 独享自己的 `id` 升序前缀,互不阻塞。
-    ///
-    /// 参数说明：
-    /// - `connection`：持有该 lane claim 的 MySQL 会话。
-    /// - `channel`：lane 名。
-    /// - `limit`：单轮最多领取的行数。
-    ///
-    /// 返回：该 lane 内按 `id` 升序的待投递批次；数据库失败返回脱敏错误。
-    async fn poll_pending_channel(
-        connection: &mut MySqlConnection,
-        channel: &str,
-        limit: u32,
-    ) -> Result<Vec<PendingRow>, OutboxStoreError> {
-        let rows = sqlx::query(
-            "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, \
-             tenant, channel, CAST(attempts AS SIGNED) AS attempts \
-             FROM outbox_event WHERE channel = ? AND dispatched = 0 AND dead = 0 \
+             tenant, channel, CAST(attempts AS SIGNED) AS attempts, \
+             (dispatched_at IS NULL{dead_guard}) AS pending_time_valid \
+             FROM outbox_event WHERE {lane_guard}dispatched = 0 AND dead = 0 \
              ORDER BY id ASC LIMIT ?",
-        )
-        .bind(channel)
-        .bind(limit)
-        .fetch_all(connection)
-        .await
-        .map_err(map_err)?;
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        if let Some(channel) = channel {
+            query = query.bind(channel);
+        }
+        let rows = query
+            .bind(limit)
+            .fetch_all(connection)
+            .await
+            .map_err(map_err)?;
         Self::parse_pending(rows)
     }
 
@@ -1860,6 +1899,12 @@ impl MySqlOutbox {
     ) -> Result<Vec<PendingRow>, OutboxStoreError> {
         let mut pending = Vec::with_capacity(rows.len());
         for row in rows {
+            if !row
+                .try_get::<bool, _>("pending_time_valid")
+                .map_err(map_err)?
+            {
+                return Err(OutboxStoreError::new(INCONSISTENT_TERMINAL_TIME));
+            }
             let id: i64 = row.try_get("id").map_err(map_err)?;
             let attempts: i64 = row.try_get("attempts").map_err(map_err)?;
             // 已损坏的失败历史不能作为正常待投递事实交给下游。

@@ -13,7 +13,10 @@
 //!   语句超时或超出时间预算即停止本轮并弃用连接——未提交的事务随断连回滚,轮次返回后
 //!   不存在迟到提交的未决副作用;绝不无上限 DELETE 或反复全表扫描。
 
-use std::{collections::HashSet, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use naoutbox_core::{
     confirm_archive_receipt, OutboxArchive, OutboxEvent, OutboxRetentionPolicy,
@@ -22,8 +25,8 @@ use naoutbox_core::{
 use sqlx::{pool::PoolConnection, MySql, MySqlConnection, Row as _};
 
 use crate::{
-    map_err, verify_dead_disposal_schema_on, verify_outbox_table_engine_on, MySqlOutbox,
-    OutboxStoreError,
+    has_dead_time, map_err, verify_dead_disposal_schema_on, verify_outbox_table_engine_on,
+    MySqlOutbox, OutboxStoreError,
 };
 
 /// 存储锁竞争的稳定原因——保留清理的删除/处置语句等待行锁超时或死锁时使用。
@@ -221,6 +224,7 @@ struct RetentionCandidate {
 struct RetentionWindow {
     time_column: &'static str,
     class_guard: &'static str,
+    has_dead_at: bool,
     cutoff_ms: i64,
     whole_second_cutoff_ms: i64,
 }
@@ -231,7 +235,7 @@ impl RetentionWindow {
     /// 参数说明：
     /// - `connection`：清理使用的专用数据库会话。
     /// - `time_column`：由当前清理阶段选定的终态时刻。
-    /// - `class_guard`：由当前阶段决定的终态分类条件。
+    /// - `has_dead_at`：事件表是否保存死信时刻，旧 Block 表可能缺少该列。
     /// - `now_ms`：本轮冻结的 Unix 毫秒时间。
     /// - `min_age_ms`：所选终态的最短保留毫秒数。
     ///
@@ -239,7 +243,7 @@ impl RetentionWindow {
     async fn load(
         connection: &mut MySqlConnection,
         time_column: &'static str,
-        class_guard: &'static str,
+        has_dead_at: bool,
         now_ms: i64,
         min_age_ms: i64,
     ) -> Result<Self, OutboxStoreError> {
@@ -265,10 +269,17 @@ impl RetentionWindow {
             }
         };
         let cutoff_ms = now_ms.saturating_sub(min_age_ms);
+        // 即使当前分类的时刻已到龄，另一个终态的证据仍会阻止清理。
+        let class_guard = match (time_column, has_dead_at) {
+            ("dead_at", _) => "dead = 1 AND dispatched = 0 AND dispatched_at IS NULL",
+            (_, true) => "dispatched = 1 AND dead = 0 AND dead_at IS NULL",
+            (_, false) => "dispatched = 1 AND dead = 0",
+        };
         // 旧表升级后，原先截断的整秒值仍无法还原。额外留足一秒，以免边界处先于保留期删除。
         Ok(Self {
             time_column,
             class_guard,
+            has_dead_at,
             cutoff_ms: cutoff_ms.saturating_sub(slack_ms),
             whole_second_cutoff_ms: cutoff_ms.saturating_sub(1_000),
         })
@@ -494,10 +505,11 @@ impl MySqlOutbox {
                 }
             }};
         }
+        let has_dead_at = bounded_step!(has_dead_time(claim.connection()));
         let dispatched = bounded_step!(RetentionWindow::load(
             claim.connection(),
             "dispatched_at",
-            "dispatched = 1 AND dead = 0",
+            has_dead_at,
             now_ms,
             policy.dispatched_min_age_ms,
         ));
@@ -505,7 +517,7 @@ impl MySqlOutbox {
             Some(min_age_ms) => Some(bounded_step!(RetentionWindow::load(
                 claim.connection(),
                 "dead_at",
-                "dead = 1 AND dispatched = 0",
+                has_dead_at,
                 now_ms,
                 min_age_ms,
             ))),
@@ -786,7 +798,10 @@ async fn delete_candidates_committed(
         .map(|candidate| candidate.event.event_id.as_str())
         .collect();
     // 在任何触发器可能改写事件前按主键顺序锁住本批身份，记录归档期间已消失的候选。
-    let locked = before_commit!(deadline, lock_retention_events(connection, &event_ids));
+    let locked = before_commit!(
+        deadline,
+        lock_retention_events(connection, &event_ids, window.has_dead_at)
+    );
     let sql = format!(
         "DELETE FROM outbox_event WHERE id = ? AND {} \
          AND CAST(UNIX_TIMESTAMP({}) * 1000000 AS SIGNED) = ? \
@@ -804,7 +819,7 @@ async fn delete_candidates_committed(
     let mut deleted = HashSet::with_capacity(candidates.len());
     for candidate in candidates {
         let event_id = candidate.event.event_id.as_str();
-        if !locked.contains(event_id) {
+        if !locked.contains_key(event_id) {
             continue;
         }
         // 已锁的候选也可能在归档期间改变；只有完整终态和内容仍一致才能删除。
@@ -865,21 +880,31 @@ async fn delete_candidates_committed(
             }
         }
     }
-    // 检查整份锁定集合，区分本批删除、触发器写回和触发器连带删除未处置候选。
-    let remaining = before_commit!(deadline, lock_retention_events(connection, &event_ids));
+    // 复验本批变更之前锁到的行号和生命周期，防止同一 ID 被保留却由触发器恢复为待投递。
+    let remaining = before_commit!(
+        deadline,
+        lock_retention_events(connection, &event_ids, window.has_dead_at)
+    );
     for event_id in event_ids {
-        if !locked.contains(event_id) {
+        let Some(before) = locked.get(event_id) else {
             continue;
-        }
+        };
+        let after = remaining.get(event_id);
         if !deleted.contains(event_id) {
-            if !remaining.contains(event_id) {
-                return Err(OutboxStoreError::new(
+            match after {
+                None => return Err(OutboxStoreError::new(
                     "outbox retention candidate disappeared without disposal in the current batch",
-                ));
+                )),
+                Some(after) if before != after => {
+                    return Err(OutboxStoreError::new(
+                        "outbox retention candidate changed lifecycle during disposal",
+                    ))
+                }
+                Some(_) => {}
             }
             continue;
         }
-        if remaining.contains(event_id) {
+        if after.is_some() {
             return Err(OutboxStoreError::new(
                 "outbox retention event still exists after deletion",
             ));
@@ -905,34 +930,71 @@ async fn delete_candidates_committed(
     Ok(TxOutcome::Committed(deleted.len() as u64))
 }
 
-/// 业务作用：用事务内当前读锁定本批事件，按稳定事件 ID 返回仍在源表的事实。
+/// 锁定事实依次记录行号、成功与死信标记、两种终态时刻及失败计数。
+type LockedLifecycle = (
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
+/// 业务作用：用事务内当前读锁定本批事件，记录每个稳定身份当前的行号和生命周期。
 ///
 /// 参数说明：
 /// - `connection`：最终删除使用的事务连接。
 /// - `event_ids`：本批归档候选的稳定身份。
+/// - `has_dead_at`：旧表缺少死信时刻时只读取存在的时刻列。
 ///
-/// 返回：仍存在的精确身份集合，锁竞争或存储错误时拒绝推进清理。
+/// 返回：仍存在的精确身份及锁定时的生命周期，锁竞争或存储错误时拒绝推进清理。
 async fn lock_retention_events(
     connection: &mut MySqlConnection,
     event_ids: &[&str],
-) -> Result<HashSet<String>, OutboxStoreError> {
+    has_dead_at: bool,
+) -> Result<HashMap<String, LockedLifecycle>, OutboxStoreError> {
     if event_ids.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     }
-    let mut query =
-        sqlx::QueryBuilder::<MySql>::new("SELECT event_id FROM outbox_event WHERE event_id IN (");
+    let dead_at = if has_dead_at {
+        "CAST(dead_at AS CHAR)"
+    } else {
+        "CAST(NULL AS CHAR)"
+    };
+    let mut query = sqlx::QueryBuilder::<MySql>::new(format!(
+        "SELECT event_id,id,CAST(dispatched AS SIGNED),CAST(dead AS SIGNED),CAST(dispatched_at AS CHAR), \
+         {dead_at},CAST(attempts AS SIGNED) FROM outbox_event WHERE event_id IN (",
+    ));
     let mut identities = query.separated(", ");
     for event_id in event_ids {
         identities.push_bind(event_id);
     }
     query.push(") ORDER BY id FOR UPDATE");
     let rows = query
-        .build_query_scalar::<String>()
+        .build_query_as::<(
+            String,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        )>()
         .fetch_all(connection)
         .await
         .map_err(map_delete_err)?;
     // 调用方以原字节判断集合成员，索引因排序规则返回的近似身份不能授权处置。
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .map(
+            |(event_id, id, dispatched, dead, dispatched_at, dead_at, attempts)| {
+                (
+                    event_id,
+                    (id, dispatched, dead, dispatched_at, dead_at, attempts),
+                )
+            },
+        )
+        .collect())
 }
 
 /// 业务作用：锁定死信处置记录，并按完整字节复核事件身份、批准和收据。

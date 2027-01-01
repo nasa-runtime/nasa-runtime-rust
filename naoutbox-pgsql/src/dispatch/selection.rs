@@ -1,8 +1,8 @@
 //! 身份与正文分两次有界读取，头行被锁或正文超限都不能越过同一聚合根的顺序。
 
 use crate::{
-    commit_transaction, ensure_owner, map_err, parse_pending, OutboxStoreError, OwnerClaim,
-    PendingRow,
+    commit_transaction, ensure_owner, event_has_dead_time, map_err, parse_dispatch_candidate,
+    OutboxStoreError, OwnerClaim, PendingRow,
 };
 use sqlx::{Postgres, Row, Transaction};
 
@@ -136,19 +136,25 @@ pub(super) async fn load(
     max_payload_bytes: usize,
 ) -> Result<Candidate, OutboxStoreError> {
     let mut transaction = begin(claim).await?;
+    let dead_guard = if event_has_dead_time(&mut transaction).await? {
+        " AND dead_at_ms IS NULL"
+    } else {
+        ""
+    };
     // NOWAIT拒绝被锁的原头行；SKIP LOCKED在这里会越过同根顺序，不能改为投递后继事件。
-    let selected = sqlx::query(
+    let sql = format!(
         "SELECT id,event_id,aggregate_type,aggregate_id,event_type,traceparent,tenant,channel,attempts::bigint, \
-         octet_length(payload) AS payload_length, \
+         octet_length(payload) AS payload_length, (dispatched_at_ms IS NULL{dead_guard}) AS pending_time_valid, \
          CASE WHEN octet_length(payload)<=$3 THEN payload ELSE NULL END AS payload \
          FROM outbox_event WHERE id=$1 AND event_id=$2 AND NOT dispatched AND NOT dead \
          FOR UPDATE NOWAIT",
-    )
-    .bind(head.id)
-    .bind(&head.event_id)
-    .bind(max_payload_bytes as i64)
-    .fetch_optional(&mut *transaction)
-    .await;
+    );
+    let selected = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(head.id)
+        .bind(&head.event_id)
+        .bind(max_payload_bytes as i64)
+        .fetch_optional(&mut *transaction)
+        .await;
     let row = match selected {
         Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
             // 锁拒绝会中止当前事务，明确回滚后才能正常释放owner；未发布头行仍保持待投递。
@@ -168,7 +174,7 @@ pub(super) async fn load(
         if length < 0 || length as usize > max_payload_bytes {
             Candidate::Deferred("aggregate payload budget exceeded")
         } else {
-            Candidate::Ready(parse_pending(row)?)
+            Candidate::Ready(parse_dispatch_candidate(row)?)
         }
     } else {
         Candidate::Empty

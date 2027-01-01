@@ -3,7 +3,7 @@
 //! retention 使用独立数据库 owner 行，不持有 dispatcher owner。候选读取和删除都复验 fencing；
 //! 待投递行被 SQL 条件结构性排除，死信删除还要求独立批准与归档收据。
 
-use std::{collections::HashSet, time::Instant};
+use std::{collections::HashMap, time::Instant};
 
 use naoutbox_core::{
     confirm_archive_receipt, ArchiveReceipt, OutboxArchive, OutboxRetentionPolicy,
@@ -315,11 +315,11 @@ impl PgOutbox {
         let oldest: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(lifecycle_at_ms) FROM ( \
              SELECT dispatched_at_ms AS lifecycle_at_ms FROM outbox_event \
-             WHERE dispatched AND NOT dead AND dispatched_at_ms IS NOT NULL \
+             WHERE dispatched AND NOT dead AND dead_at_ms IS NULL \
                AND dispatched_at_ms <= $1 \
              UNION ALL \
              SELECT dead_at_ms AS lifecycle_at_ms FROM outbox_event \
-             WHERE $2 AND dead AND dead_at_ms IS NOT NULL AND dead_at_ms <= $3 \
+             WHERE $2 AND dead AND NOT dispatched AND dispatched_at_ms IS NULL AND dead_at_ms <= $3 \
              ) candidates",
         )
         .bind(dispatched_before)
@@ -359,8 +359,8 @@ impl PgOutbox {
              tenant, channel, attempts::bigint, CASE WHEN dead THEN 1 ELSE 0 END AS candidate_kind, \
              CASE WHEN dead THEN dead_at_ms ELSE dispatched_at_ms END AS lifecycle_at_ms \
              FROM outbox_event WHERE \
-             (dispatched AND NOT dead AND dispatched_at_ms IS NOT NULL AND dispatched_at_ms <= $1) \
-             OR ($2 AND dead AND dead_at_ms IS NOT NULL AND dead_at_ms <= $3) \
+             (dispatched AND NOT dead AND dead_at_ms IS NULL AND dispatched_at_ms <= $1) \
+             OR ($2 AND dead AND NOT dispatched AND dispatched_at_ms IS NULL AND dead_at_ms <= $3) \
              ORDER BY lifecycle_at_ms ASC, id ASC LIMIT $4 FOR UPDATE SKIP LOCKED",
         )
         .bind(dispatched_before)
@@ -470,17 +470,17 @@ async fn delete_and_verify(
     let mut deleted = Vec::with_capacity(candidates.len());
     let mut disposals = Vec::new();
     for (candidate, receipt) in candidates.iter().zip(receipts) {
-        if !locked.contains(candidate.row.event.event_id.as_str()) {
+        if !locked.contains_key(candidate.row.event.event_id.as_str()) {
             deleted.push(false);
             continue;
         }
         let (terminal_predicate, min_age) = match candidate.kind {
             CandidateKind::Dispatched => (
-                "dispatched AND NOT dead AND dispatched_at_ms = $3 AND dispatched_at_ms <= $4",
+                "dispatched AND NOT dead AND dead_at_ms IS NULL AND dispatched_at_ms = $3 AND dispatched_at_ms <= $4",
                 policy.dispatched_min_age_ms,
             ),
             CandidateKind::Dead => (
-                "dead AND NOT dispatched AND dead_at_ms = $3 AND dead_at_ms <= $4",
+                "dead AND NOT dispatched AND dispatched_at_ms IS NULL AND dead_at_ms = $3 AND dead_at_ms <= $4",
                 policy.dead_min_age_ms.unwrap_or(i64::MAX),
             ),
         };
@@ -564,22 +564,31 @@ async fn delete_and_verify(
         .execute(&mut *connection)
         .await
         .map_err(map_delete_error)?;
-    // 结算触发器后复查整个锁定集合；换主键的重插和未单独处置的删除都阻止提交。
+    // 结算触发器后复查锁定的身份及生命周期，同一 ID 被改回待投递也会阻止提交。
     let remaining = lock_retention_events(connection, &event_ids).await?;
     for (index, event_id) in event_ids.iter().enumerate() {
-        if !locked.contains(*event_id) {
+        let Some(before) = locked.get(*event_id) else {
             continue;
-        }
+        };
+        let after = remaining.get(*event_id);
         let was_deleted = deleted.get(index).copied().unwrap_or(false);
-        if was_deleted && remaining.contains(*event_id) {
+        if was_deleted && after.is_some() {
             return Err(OutboxStoreError::new(
                 "outbox retention event still exists after deletion",
             ));
         }
-        if !was_deleted && !remaining.contains(*event_id) {
-            return Err(OutboxStoreError::new(
-                "outbox retention candidate disappeared without disposal in the current batch",
-            ));
+        if !was_deleted {
+            match after {
+                None => return Err(OutboxStoreError::new(
+                    "outbox retention candidate disappeared without disposal in the current batch",
+                )),
+                Some(after) if before != after => {
+                    return Err(OutboxStoreError::new(
+                        "outbox retention candidate changed lifecycle during disposal",
+                    ))
+                }
+                Some(_) => {}
+            }
         }
     }
     for (event_id, approval, receipt_id) in disposals {
@@ -592,25 +601,47 @@ async fn delete_and_verify(
     Ok(deleted)
 }
 
-/// 业务作用：按主键顺序锁定本批事件，核对稳定身份是否仍保存在源表。
+/// 锁定事实依次记录行号、成功与死信标记、两种终态时刻及失败计数。
+type LockedLifecycle = (i64, bool, bool, Option<i64>, Option<i64>, Option<i64>);
+
+/// 业务作用：按主键顺序锁定本批事件，记录稳定身份对应的行号和生命周期。
 ///
 /// 参数说明：
 /// - `connection`：持有清理 owner 的最终写入事务。
 /// - `event_ids`：本轮选中的稳定事件身份。
 ///
-/// 返回：按原字节匹配的源表身份集合，数据库错误或锁竞争会停止清理。
+/// 返回：按原字节匹配的源表身份及锁定时的生命周期，数据库错误或锁竞争会停止清理。
 async fn lock_retention_events(
     connection: &mut sqlx::PgConnection,
     event_ids: &[&str],
-) -> Result<HashSet<String>, OutboxStoreError> {
-    let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT event_id FROM outbox_event WHERE event_id COLLATE \"C\" = ANY($1::text[]) ORDER BY id FOR UPDATE",
+) -> Result<HashMap<String, LockedLifecycle>, OutboxStoreError> {
+    let rows: Vec<(
+        String,
+        i64,
+        bool,
+        bool,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT event_id,id,dispatched,dead,dispatched_at_ms,dead_at_ms,attempts::bigint \
+         FROM outbox_event WHERE event_id COLLATE \"C\" = ANY($1::text[]) ORDER BY id FOR UPDATE",
     )
     .bind(event_ids)
     .fetch_all(connection)
     .await
     .map_err(map_delete_error)?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .map(
+            |(event_id, id, dispatched, dead, dispatched_at, dead_at, attempts)| {
+                (
+                    event_id,
+                    (id, dispatched, dead, dispatched_at, dead_at, attempts),
+                )
+            },
+        )
+        .collect())
 }
 
 /// 业务作用：锁定并逐字核对死信处置账目的身份、批准和收据。
