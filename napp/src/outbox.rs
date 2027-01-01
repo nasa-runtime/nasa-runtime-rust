@@ -362,10 +362,13 @@ async fn verify_outbox_schema(
         #[cfg(feature = "outbox-pgsql")]
         OutboxBackend::PostgreSql => {
             // PostgreSQL 的清理查询始终解析两种终态时间，必须在启动投递前一并核实。
-            naoutbox_pgsql::verify_outbox_dispatch_schema_for(
+            naoutbox_pgsql::verify_outbox_dispatch_schema_for_lanes(
                 datasource,
                 max_attempts,
                 plan.retention.as_ref().map(|retention| &retention.policy),
+                plan.channels
+                    .as_ref()
+                    .map(|channels| channels.lanes.as_slice()),
             )
             .await?;
             if plan.tenant_quotas.is_some() {

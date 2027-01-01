@@ -285,14 +285,14 @@ pub async fn verify_outbox_dead_letter_schema_for(
     verify_required_dead_time_on(conn.as_mut()).await
 }
 
-/// 业务作用：在同一 MySQL 会话核对计划的通用写入、死信和计数容量合同。
+/// 业务作用：在同一 MySQL 会话核对计划的事件写入、投递解码及死信处置合同。
 ///
 /// 参数说明：
 /// - `datasource`：受管投递计划使用的数据源。
 /// - `max_attempts`：死信阈值，Block 策略传 None。
 /// - `delete_dead`：保留策略是否删除已处置的死信。
 ///
-/// 返回：所选路径依赖的字段可以表示其持久状态时成功，缺列或容量不足时给出迁移提示。
+/// 返回：所选路径的列、计数容量及处置表满足要求时成功，结构不符时给出迁移提示。
 pub async fn verify_outbox_dispatch_schema_for(
     datasource: impl AsRef<str>,
     max_attempts: Option<u32>,
@@ -304,6 +304,10 @@ pub async fn verify_outbox_dispatch_schema_for(
     if max_attempts.is_some() || delete_dead {
         // 首次永久拒绝和死信清理均依赖死信时刻，必须在发布任何事件前确认列存在。
         verify_required_dead_time_on(conn.as_mut()).await?;
+    }
+    if delete_dead {
+        // 处置凭据须和源行删除一起提交，仅投递和标记死信的计划不依赖这张表。
+        verify_dead_disposal_schema_on(conn.as_mut()).await?;
     }
     if let Some(limit) = max_attempts {
         let counter: Option<(String, String)> = sqlx::query_as(
@@ -366,27 +370,79 @@ async fn verify_required_dead_time_on(
     Ok(())
 }
 
-/// 业务作用：在自举和受管启动时核对实际事件表，避免非事务表在业务回滚后仍留下可投递事件。
+/// 业务作用：核对 Outbox 表的实际引擎，避免回滚后留下可投递事件或错误的处置凭据。
 ///
 /// 参数说明：
 /// - `connection`：已选中 Outbox 事务库的 MySQL 会话。
+/// - `table`：由后端选定的事件表或死信处置表。
 ///
-/// 返回：当前库中能确认唯一的 InnoDB 事件基表时成功，表缺失、引擎不符或元数据不可读时拒绝。
-async fn verify_outbox_event_engine_on(
+/// 返回：当前库中能确认指定的 InnoDB 基表时成功，表缺失、引擎不符或元数据不可读时拒绝。
+async fn verify_outbox_table_engine_on(
     connection: &mut MySqlConnection,
+    table: &'static str,
 ) -> Result<(), OutboxStoreError> {
     let tables: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.TABLES \
-         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? \
          AND TABLE_TYPE = 'BASE TABLE' AND ENGINE = 'InnoDB'",
     )
+    .bind(table)
     .fetch_one(connection)
     .await
     .map_err(map_err)?;
     // 不能依赖服务器的默认引擎或建表声明，既有表的真实引擎决定回滚是否生效。
     if tables != 1 {
+        let detail = if table == "outbox_dead_disposal" {
+            "outbox_dead_disposal must be an InnoDB base table in the selected database (run outbox_dead_disposal.up.sql if missing)"
+        } else {
+            "outbox_event must be an InnoDB base table in the selected database"
+        };
+        return Err(OutboxStoreError::new(detail));
+    }
+    Ok(())
+}
+
+/// 业务作用：保证死信处置凭据在同库事务中可写、可逐字复验，并且每个事件只有一条凭据。
+///
+/// 参数说明：
+/// - `connection`：死信清理使用的数据库会话。
+///
+/// 返回：处置结构可用时成功，缺表、非事务引擎、字段或唯一约束不符时拒绝清理。
+async fn verify_dead_disposal_schema_on(
+    connection: &mut MySqlConnection,
+) -> Result<(), OutboxStoreError> {
+    verify_outbox_table_engine_on(connection, "outbox_dead_disposal").await?;
+    let columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_dead_disposal' \
+           AND IS_NULLABLE = 'NO' AND GENERATION_EXPRESSION = '' \
+           AND ((COLUMN_NAME IN ('event_id', 'approval', 'receipt_event_id') \
+                 AND DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext') \
+                 AND CHARACTER_SET_NAME <> 'binary' \
+                 AND CHARACTER_MAXIMUM_LENGTH >= IF(COLUMN_NAME = 'approval', 128, 36)) \
+                OR (COLUMN_NAME = 'disposed_at' AND DATA_TYPE IN ('timestamp','datetime') \
+                    AND COLUMN_DEFAULT IS NOT NULL AND EXTRA NOT LIKE '%on update%'))",
+    )
+    .fetch_one(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    if columns != 4 {
         return Err(OutboxStoreError::new(
-            "outbox_event must be an InnoDB base table in the selected database",
+            "outbox_dead_disposal requires writable event_id, approval, receipt_event_id and a non-null disposition time default",
+        ));
+    }
+    let unique_event: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.STATISTICS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_dead_disposal' AND NON_UNIQUE = 0 \
+         GROUP BY INDEX_NAME HAVING COUNT(*) = 1 AND COUNT(SUB_PART) = 0 \
+             AND MAX(COLUMN_NAME) = 'event_id')",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)?;
+    if !unique_event {
+        return Err(OutboxStoreError::new(
+            "outbox_dead_disposal requires a full single-column unique index on event_id",
         ));
     }
     Ok(())
@@ -403,7 +459,7 @@ async fn verify_outbox_event_schema_on(
     connection: &mut MySqlConnection,
 ) -> Result<(), OutboxStoreError> {
     // 生产库可由外部迁移建表，Ready 必须独立核验，不能假定已走过自举入口。
-    verify_outbox_event_engine_on(connection).await?;
+    verify_outbox_table_engine_on(connection, "outbox_event").await?;
     let (tenant_width, channel_width, dispatched_time, invalid_dead_time): (
         Option<i64>,
         Option<i64>,
@@ -488,9 +544,10 @@ async fn verify_outbox_event_storage_on(
          WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
            AND (COLUMN_NAME = 'created_at' AND COLUMN_DEFAULT IS NOT NULL \
              OR COLUMN_NAME <> 'created_at' AND GENERATION_EXPRESSION = '' \
-                 AND (COLUMN_NAME <> 'traceparent' OR (IS_NULLABLE = 'YES' \
-                     AND DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext') \
-                     AND CHARACTER_SET_NAME <> 'binary' AND CHARACTER_MAXIMUM_LENGTH >= 64)) \
+                 AND (COLUMN_NAME NOT IN ('event_id','aggregate_type','aggregate_id','event_type','tenant','channel','traceparent') \
+                      OR (DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext') \
+                          AND CHARACTER_SET_NAME <> 'binary' \
+                          AND (COLUMN_NAME <> 'traceparent' OR (IS_NULLABLE = 'YES' AND CHARACTER_MAXIMUM_LENGTH >= 64)))) \
                  AND (COLUMN_NAME <> 'attempts' OR DATA_TYPE IN ('tinyint','smallint','mediumint','int','bigint')))",
     )
     .fetch_all(&mut *connection)
@@ -501,6 +558,8 @@ async fn verify_outbox_event_storage_on(
         "aggregate_type",
         "aggregate_id",
         "event_type",
+        "tenant",
+        "channel",
         "payload",
         "traceparent",
         "attempts",
@@ -974,7 +1033,7 @@ impl MySqlOutbox {
             .await
             .map_err(map_err)?;
         // IF NOT EXISTS 会保留旧表引擎。先拒绝无法回滚的表，避免后续补列或回填改变历史数据。
-        verify_outbox_event_engine_on(conn.as_mut()).await?;
+        verify_outbox_table_engine_on(conn.as_mut(), "outbox_event").await?;
         // 既有表升级兜底(CREATE IF NOT EXISTS 不改旧表):best-effort 补 DLT 两列,已存在则忽略错误。
         // 部署环境仍应由迁移拥有 schema;这里只服务演示环境自举的平滑升级。
         for statement in [
@@ -1154,7 +1213,7 @@ impl MySqlOutbox {
         if let Some(cap) = outbox_tenant_quota_of(context.tenant()) {
             // 验表或锁定读失败也意味着无法证明预留有效。即使调用方捕获存储错误，外层业务仍须回滚。
             let reserved = Box::pin(self.guard_quota_mutation(async {
-                verify_outbox_event_engine_on(conn.as_mut()).await?;
+                verify_outbox_table_engine_on(conn.as_mut(), "outbox_event").await?;
                 verify_outbox_quota_engine_on(conn.as_mut()).await?;
                 let current =
                     Self::lock_initialized_tenant_quota(conn.as_mut(), context.tenant()).await?;
@@ -1245,7 +1304,7 @@ impl MySqlOutbox {
             .map_err(map_err)?;
         Box::pin(self.guard_quota_mutation(async {
             // 只有同库的事务表才能让对账失败时同时撤销账本行和初始化标志。
-            verify_outbox_event_engine_on(conn.as_mut()).await?;
+            verify_outbox_table_engine_on(conn.as_mut(), "outbox_event").await?;
             verify_outbox_quota_engine_on(conn.as_mut()).await?;
             let mut write = conn.as_mut().begin().await.map_err(map_err)?;
             sqlx::query(
@@ -1531,7 +1590,7 @@ impl MySqlOutbox {
     ) -> Result<(), OutboxStoreError> {
         // 使用持有 claim 的会话，先锁设限租户账本再访问事件，避免与对账形成相反锁顺序。
         let mut tx = connection.begin().await.map_err(map_err)?;
-        verify_outbox_event_engine_on(&mut tx).await?;
+        verify_outbox_table_engine_on(&mut tx, "outbox_event").await?;
         let tenant = &failed.event.tenant;
         let quota_before = if outbox_tenant_quota_of(tenant).is_some() {
             verify_outbox_quota_engine_on(&mut tx).await?;
@@ -1698,7 +1757,7 @@ impl MySqlOutbox {
     ) -> Result<(), OutboxStoreError> {
         // 网络发布已结束。回写事务继续使用持有 claim 的会话，避免跨网络调用持有数据库事务。
         let mut tx = connection.begin().await.map_err(map_err)?;
-        verify_outbox_event_engine_on(&mut tx).await?;
+        verify_outbox_table_engine_on(&mut tx, "outbox_event").await?;
         let mut releases = BTreeMap::new();
         for row in rows {
             let tenant = row.event.tenant.as_str();

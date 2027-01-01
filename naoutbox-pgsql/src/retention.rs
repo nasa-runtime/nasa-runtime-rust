@@ -15,8 +15,8 @@ use super::{
     ensure_owner, map_err, OutboxStoreError, OwnerClaim, PendingRow, PgOutbox, OWNER_LEASE_MS,
 };
 
-const RETENTION_OWNER_ROLE: &str = "retention";
-const RETENTION_OWNER_LANE: &str = "global";
+pub(super) const RETENTION_OWNER_ROLE: &str = "retention";
+pub(super) const RETENTION_OWNER_LANE: &str = "global";
 const RETENTION_BUDGET_EXHAUSTED_REASON: &str = "retention round time budget exhausted";
 
 /// PostgreSQL 锁当前不可获得、死锁或语句因锁预算取消时使用的稳定原因。
@@ -505,6 +505,11 @@ async fn delete_and_verify(
             .await
             .map_err(map_delete_error)?
             .rows_affected();
+        if affected > 1 {
+            return Err(OutboxStoreError::new(
+                "outbox retention event identity is ambiguous",
+            ));
+        }
         deleted.push(affected == 1);
         if affected == 1 && candidate.kind == CandidateKind::Dead {
             let approval = policy
@@ -549,6 +554,24 @@ async fn delete_and_verify(
         .execute(&mut *connection)
         .await
         .map_err(map_delete_error)?;
+    // 结算触发器后按稳定事件身份复查，被换用新主键插回的行同样阻止提交。
+    for (candidate, was_deleted) in candidates.iter().zip(&deleted) {
+        if !was_deleted {
+            continue;
+        }
+        let source: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM outbox_event WHERE event_id COLLATE \"C\" = $1 LIMIT 1 FOR UPDATE",
+        )
+        .bind(&candidate.row.event.event_id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(map_delete_error)?;
+        if source.is_some() {
+            return Err(OutboxStoreError::new(
+                "outbox retention event still exists after deletion",
+            ));
+        }
+    }
     for (event_id, approval, receipt_id) in disposals {
         if disposal_matches(connection, event_id, approval, receipt_id).await? != Some(true) {
             return Err(OutboxStoreError::new(
@@ -567,23 +590,30 @@ async fn delete_and_verify(
 /// - `approval`：本次生效的独立批准。
 /// - `receipt_id`：已与归档快照匹配的收据身份。
 ///
-/// 返回：缺行返回 None，匹配或冲突返回相应布尔值，存储失败时拒绝提交。
+/// 返回：缺行返回 None，唯一记录返回是否匹配，历史重复或存储失败时拒绝提交。
 async fn disposal_matches(
     connection: &mut sqlx::PgConnection,
     event_id: &str,
     approval: &str,
     receipt_id: &str,
 ) -> Result<Option<bool>, OutboxStoreError> {
-    sqlx::query_scalar(
+    let rows: Vec<bool> = sqlx::query_scalar(
         "SELECT event_id COLLATE \"C\" = $1 AND approval COLLATE \"C\" = $2 AND receipt_event_id COLLATE \"C\" = $3 \
-         FROM outbox_dead_disposal WHERE event_id = $1 FOR UPDATE",
+         FROM outbox_dead_disposal WHERE event_id = $1 LIMIT 2 FOR UPDATE",
     )
     .bind(event_id)
     .bind(approval)
     .bind(receipt_id)
-    .fetch_optional(connection)
+    .fetch_all(connection)
     .await
-    .map_err(map_delete_error)
+    .map_err(map_delete_error)?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [matches] => Ok(Some(*matches)),
+        _ => Err(OutboxStoreError::new(
+            "outbox dead disposal has multiple records for one event",
+        )),
+    }
 }
 
 /// 业务作用：把剩余墙钟预算转换为 PostgreSQL 可接受的正毫秒上限。

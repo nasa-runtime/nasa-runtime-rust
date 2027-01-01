@@ -21,7 +21,10 @@ use naoutbox_core::{
 };
 use sqlx::{pool::PoolConnection, MySql, MySqlConnection, Row as _};
 
-use crate::{map_err, MySqlOutbox, OutboxStoreError};
+use crate::{
+    map_err, verify_dead_disposal_schema_on, verify_outbox_table_engine_on, MySqlOutbox,
+    OutboxStoreError,
+};
 
 /// 存储锁竞争的稳定原因——保留清理的删除/处置语句等待行锁超时或死锁时使用。
 /// 受管执行器据此把锁冲突与归档故障、普通存储失败分开计数与告警,不折叠成同一类。
@@ -761,6 +764,23 @@ async fn delete_candidates_committed(
             .await
             .map_err(map_err)
     });
+    // 在删除前取得事务内的元数据锁，避免验表后被 DDL 换成无法回滚的表。
+    before_commit!(deadline, async {
+        sqlx::query("SELECT event_id FROM outbox_event LIMIT 0")
+            .fetch_all(&mut *connection)
+            .await
+            .map_err(map_delete_err)?;
+        verify_outbox_table_engine_on(connection, "outbox_event").await
+    });
+    if approval.is_some() {
+        before_commit!(deadline, async {
+            sqlx::query("SELECT event_id FROM outbox_dead_disposal LIMIT 0")
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(map_delete_err)?;
+            verify_dead_disposal_schema_on(connection).await
+        });
+    }
     let sql = format!(
         "DELETE FROM outbox_event WHERE id = ? AND {} \
          AND CAST(UNIX_TIMESTAMP({}) * 1000000 AS SIGNED) = ? \
@@ -775,8 +795,7 @@ async fn delete_candidates_committed(
         window.eligibility(),
         window.time_column,
     );
-    let mut deleted = 0;
-    let mut disposals = Vec::new();
+    let mut deleted = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         // 归档期间没有持有事件行锁。删除谓词锁住当前行，并以同一终态、时间和内容核对归档事实。
         let result = before_commit!(deadline, async {
@@ -800,9 +819,14 @@ async fn delete_candidates_committed(
         if result.rows_affected() == 0 {
             continue;
         }
-        deleted += result.rows_affected();
+        if result.rows_affected() != 1 {
+            return Err(OutboxStoreError::new(
+                "outbox retention event identity is ambiguous",
+            ));
+        }
+        let event_id = candidate.event.event_id.as_str();
+        deleted.push(event_id);
         if let Some(approval) = approval {
-            let event_id = candidate.event.event_id.as_str();
             // 保留既有处置账目的原始批准与收据，冲突时回滚源行删除和本批的其它写入。
             match before_commit!(deadline, disposal_matches(connection, event_id, approval)) {
                 Some(true) => {}
@@ -830,16 +854,33 @@ async fn delete_candidates_committed(
                     }
                 }
             }
-            disposals.push((event_id, approval));
         }
     }
-    // 最后一个候选的删除也可能触发处置表写入，必须在所有关联写入完成后核对整批凭据。
-    for (event_id, approval) in disposals {
-        if before_commit!(deadline, disposal_matches(connection, event_id, approval)) != Some(true)
-        {
+    // 所有关联写入完成后锁定复查，触发器即使换用新的行主键也不能让同一事件重回队列。
+    for event_id in &deleted {
+        let source: Option<i64> = before_commit!(deadline, async {
+            sqlx::query_scalar(
+                "SELECT 1 FROM outbox_event WHERE event_id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) LIMIT 1 FOR UPDATE",
+            )
+            .bind(event_id)
+            .bind(event_id)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(map_delete_err)
+        });
+        if source.is_some() {
             return Err(OutboxStoreError::new(
-                "outbox dead disposal was not persisted",
+                "outbox retention event still exists after deletion",
             ));
+        }
+        if let Some(approval) = approval {
+            if before_commit!(deadline, disposal_matches(connection, event_id, approval))
+                != Some(true)
+            {
+                return Err(OutboxStoreError::new(
+                    "outbox dead disposal was not persisted",
+                ));
+            }
         }
     }
     // 发出 COMMIT 后等待明确答复，避免截止时间掩盖数据库可能已完成的删除。
@@ -850,7 +891,7 @@ async fn delete_candidates_committed(
         .execute(&mut *connection)
         .await
         .map_err(map_commit_err)?;
-    Ok(TxOutcome::Committed(deleted))
+    Ok(TxOutcome::Committed(deleted.len() as u64))
 }
 
 /// 业务作用：锁定死信处置记录，并按完整字节复核事件身份、批准和收据。
@@ -860,20 +901,26 @@ async fn delete_candidates_committed(
 /// - `event_id`：源事件的稳定 ID，也是已验证收据的事件身份。
 /// - `approval`：清理策略提供的独立批准标识。
 ///
-/// 返回：无记录返回 None，已有记录返回是否精确匹配，读取失败时拒绝提交。
+/// 返回：无记录返回 None，唯一记录返回是否精确匹配，历史重复或读取失败时拒绝提交。
 async fn disposal_matches(
     connection: &mut MySqlConnection,
     event_id: &str,
     approval: &str,
 ) -> Result<Option<bool>, OutboxStoreError> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT event_id, approval, receipt_event_id FROM outbox_dead_disposal WHERE event_id = ? FOR UPDATE",
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT event_id, approval, receipt_event_id FROM outbox_dead_disposal WHERE event_id = ? LIMIT 2 FOR UPDATE",
     )
     .bind(event_id)
-    .fetch_optional(connection)
+    .fetch_all(connection)
     .await
     .map_err(map_delete_err)?;
-    Ok(row.map(|(id, actual_approval, receipt_id)| {
-        id == event_id && actual_approval == approval && receipt_id == event_id
-    }))
+    match rows.as_slice() {
+        [] => Ok(None),
+        [(id, actual_approval, receipt_id)] => Ok(Some(
+            id == event_id && actual_approval == approval && receipt_id == event_id,
+        )),
+        _ => Err(OutboxStoreError::new(
+            "outbox dead disposal has multiple records for one event",
+        )),
+    }
 }

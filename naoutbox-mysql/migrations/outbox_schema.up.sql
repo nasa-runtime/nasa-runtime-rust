@@ -24,3 +24,12 @@ CREATE TABLE IF NOT EXISTS outbox_event (
     KEY idx_retention_dead (dead, dead_at),
     KEY idx_dead (dead, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- 死信达到保留期限并取得归档收据后，删除源行与写入凭据必须一起提交。
+CREATE TABLE IF NOT EXISTS outbox_dead_disposal (
+    event_id CHAR(36) NOT NULL,
+    approval VARCHAR(128) NOT NULL,
+    receipt_event_id CHAR(36) NOT NULL,
+    disposed_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (event_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

@@ -316,7 +316,7 @@ pub async fn verify_outbox_event_schema_for(
     verify_outbox_event_schema_on(connection.as_mut(), None, false).await
 }
 
-/// 业务作用：在首次外部发布前按计划核验事件结构和可表示的失败预算。
+/// 业务作用：在首次全局发布前核验事件结构、owner 和可表示的失败预算。
 ///
 /// 参数说明：
 /// - `datasource`：投递实际使用的 PostgreSQL 数据源。
@@ -328,6 +328,24 @@ pub async fn verify_outbox_dispatch_schema_for(
     datasource: impl AsRef<str>,
     max_attempts: Option<u32>,
     retention: Option<&OutboxRetentionPolicy>,
+) -> Result<(), OutboxStoreError> {
+    verify_outbox_dispatch_schema_for_lanes(datasource, max_attempts, retention, None).await
+}
+
+/// 业务作用：在首次外部发布前按实际通道计划核验事件、owner 和处置结构。
+///
+/// 参数说明：
+/// - `datasource`：投递实际使用的 PostgreSQL 数据源。
+/// - `max_attempts`：死信阈值，未设置时按阻塞模式校验。
+/// - `retention`：可选的保留清理计划。
+/// - `lanes`：实际运行的分片通道，None 使用全局 owner。
+///
+/// 返回：计划中每个 owner 都能持久化且所需表结构可用时成功，否则返回脱敏错误。
+pub async fn verify_outbox_dispatch_schema_for_lanes(
+    datasource: impl AsRef<str>,
+    max_attempts: Option<u32>,
+    retention: Option<&OutboxRetentionPolicy>,
+    lanes: Option<&[String]>,
 ) -> Result<(), OutboxStoreError> {
     let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
@@ -362,6 +380,43 @@ pub async fn verify_outbox_dispatch_schema_for(
             )));
         }
     }
+    let (role_width, lane_width) = match lanes {
+        None => (DEFAULT_OWNER_ROLE.len(), DEFAULT_CHANNEL.len()),
+        Some(lanes) => (
+            LANE_OWNER_ROLE.len(),
+            lanes.iter().map(String::len).max().unwrap_or(0),
+        ),
+    };
+    let (role_width, lane_width) = if retention.is_some() {
+        (
+            role_width.max(retention::RETENTION_OWNER_ROLE.len()),
+            lane_width.max(retention::RETENTION_OWNER_LANE.len()),
+        )
+    } else {
+        (role_width, lane_width)
+    };
+    // 宽度取真实配置值，避免短列启动后拒绝 UUID 或当前启用通道的实际领取。
+    let owner_text: Vec<String> = sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute WHERE attrelid = 'outbox_dispatch_owner'::regclass \
+         AND attname IN ('owner_id', 'owner_role', 'lane') AND NOT attisdropped \
+         AND attnotnull AND attgenerated = '' AND attidentity = '' \
+         AND (atttypid = 'text'::regtype OR (atttypid = 'varchar'::regtype AND \
+              (atttypmod < 0 OR atttypmod - 4 >= CASE attname \
+                    WHEN 'owner_id' THEN $1 WHEN 'owner_role' THEN $2 ELSE $3 END)))",
+    )
+    .bind(uuid::fmt::Hyphenated::LENGTH as i32)
+    .bind(i32::try_from(role_width).unwrap_or(i32::MAX))
+    .bind(i32::try_from(lane_width).unwrap_or(i32::MAX))
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    for column in ["owner_id", "owner_role", "lane"] {
+        if !owner_text.iter().any(|name| name == column) {
+            return Err(OutboxStoreError::new(format!(
+                "outbox_dispatch_owner.{column} must be writable non-null text with room for the enabled owner values",
+            )));
+        }
+    }
     // 接管语句依赖 role 与 lane 的立即唯一仲裁，只有列名或一条普通索引无法防止重复权威。
     let owner_arbiter: bool = sqlx::query_scalar(
         "SELECT COALESCE(bool_and(i.indimmediate), FALSE) FROM pg_index i \
@@ -388,6 +443,39 @@ pub async fn verify_outbox_dispatch_schema_for(
             &["event_id", "approval", "receipt_event_id", "disposed_at_ms"],
         )
         .await?;
+        verify_single_column_unique(connection, "outbox_dead_disposal", "event_id").await?;
+    }
+    Ok(())
+}
+
+/// 业务作用：检查事件或处置记录以完整单列键唯一存储，防止回表扩张或隐藏冲突历史。
+///
+/// 参数说明：
+/// - `connection`：运行时使用的当前会话。
+/// - `table`：由后端确定的表名，按当前搜索路径解析。
+/// - `column`：必须完整唯一的列名。
+///
+/// 返回：有效且立即生效的完整单列索引存在时成功，否则在接流前拒绝。
+async fn verify_single_column_unique(
+    connection: &mut PgConnection,
+    table: &'static str,
+    column: &'static str,
+) -> Result<(), OutboxStoreError> {
+    let unique: bool = sqlx::query_scalar(
+        "SELECT COALESCE(bool_and(i.indimmediate), FALSE) FROM pg_index i \
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attname::text = $2 AND NOT a.attisdropped \
+         WHERE i.indrelid = to_regclass($1) AND i.indisunique AND i.indisvalid AND i.indislive \
+           AND i.indpred IS NULL AND i.indnkeyatts = 1 AND i.indkey[0] = a.attnum",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)?;
+    if !unique {
+        return Err(OutboxStoreError::new(format!(
+            "{table} requires an immediate unique index on {column}",
+        )));
     }
     Ok(())
 }
@@ -465,20 +553,36 @@ async fn verify_outbox_event_schema_on(
     )
     .await?;
     // 冲突仲裁必须覆盖完整 event_id 且立即生效，约束或索引改名不影响该合同。
-    let has_event_id_arbiter: bool = sqlx::query_scalar(
-        "SELECT COALESCE(bool_and(i.indimmediate), FALSE) FROM pg_index i \
-         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attname = 'event_id' \
-         WHERE i.indrelid = 'outbox_event'::regclass AND i.indisunique \
-           AND i.indisvalid AND i.indislive AND i.indpred IS NULL \
-           AND i.indnkeyatts = 1 AND i.indkey[0] = a.attnum",
+    verify_single_column_unique(connection, "outbox_event", "event_id").await?;
+    verify_single_column_unique(connection, "outbox_event", "id").await?;
+    let readable: Vec<String> = sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute WHERE attrelid = to_regclass('outbox_event') \
+         AND NOT attisdropped AND attnotnull AND attgenerated = '' AND attidentity = '' \
+         AND ((attname IN ('event_id','aggregate_type','aggregate_id','event_type','tenant','channel') \
+               AND atttypid IN ('text'::regtype, 'varchar'::regtype)) \
+              OR (attname IN ('dispatched','dead') AND atttypid = 'boolean'::regtype) \
+              OR (attname = 'payload' AND atttypid = 'bytea'::regtype))",
     )
-    .fetch_one(&mut *connection)
+    .fetch_all(&mut *connection)
     .await
     .map_err(map_err)?;
-    if !has_event_id_arbiter {
-        return Err(OutboxStoreError::new(
-            "outbox_event requires an immediate unique index on event_id",
-        ));
+    // 一行不能解码就会阻断整个有序批次，必需字段的类型与非空约束必须覆盖存量行。
+    for column in [
+        "event_id",
+        "aggregate_type",
+        "aggregate_id",
+        "event_type",
+        "tenant",
+        "channel",
+        "dispatched",
+        "dead",
+        "payload",
+    ] {
+        if !readable.iter().any(|name| name == column) {
+            return Err(OutboxStoreError::new(format!(
+                "outbox_event.{column} must be writable, non-null and match its dispatch type",
+            )));
+        }
     }
     // INTEGER 旧库只接受能表示的预算，大阈值必须先扩列，避免队头永久溢出。
     let (counter, id, created_at, dispatched_at, dead_time, traceparent): (
@@ -489,7 +593,7 @@ async fn verify_outbox_event_schema_on(
         Option<bool>,
         bool,
     ) = sqlx::query_as(
-        "SELECT COUNT(*) FILTER (WHERE attname = 'attempts' AND attgenerated = '' \
+        "SELECT COUNT(*) FILTER (WHERE attname = 'attempts' AND attnotnull AND attgenerated = '' AND attidentity = '' \
              AND (atttypid = 'bigint'::regtype OR ($1 AND atttypid = 'integer'::regtype))) = 1, \
          COUNT(*) FILTER (WHERE attname = 'id' AND atttypid = 'bigint'::regtype \
              AND attnotnull AND attgenerated = '' AND (attidentity <> '' OR EXISTS ( \
@@ -532,7 +636,7 @@ async fn verify_outbox_event_schema_on(
     }
     if !counter {
         return Err(OutboxStoreError::new(
-            "outbox_event.attempts cannot represent the retry budget (run widen_outbox_attempts migration)",
+            "outbox_event.attempts must be a writable non-null integer that can represent the retry budget (run widen_outbox_attempts migration for insufficient capacity)",
         ));
     }
     // 任何保留查询都会解析死信列，缺列时会连同成功事件的清理一起失败。
@@ -1338,25 +1442,43 @@ impl PgOutbox {
         let mut transaction = claim.pool.begin().await.map_err(map_err)?;
         // 候选读取前先锁定并复验 owner 行，失权实例不能领取新的外部副作用工作。
         ensure_owner(&mut transaction, claim).await?;
-        // 先固定最早候选，再尝试持锁。只要其中一行无法领取，本轮保持中性且不得越过它发布后件。
+        // 候选和持锁行用完整身份匹配，防止旧表的同值 id 扩张批次或掩盖被跳过的队头。
         let rows = sqlx::query(
             "WITH head AS MATERIALIZED ( \
-               SELECT id FROM outbox_event WHERE NOT dispatched AND NOT dead \
-                 AND ($1::text IS NULL OR channel = $1) ORDER BY id LIMIT $2 \
+               SELECT id, event_id COLLATE \"C\" AS event_id FROM outbox_event WHERE NOT dispatched AND NOT dead \
+                 AND ($1::text IS NULL OR channel = $1) ORDER BY id, event_id LIMIT $2 \
              ), locked AS MATERIALIZED ( \
                SELECT e.id, e.event_id, e.aggregate_type, e.aggregate_id, e.event_type, e.payload, \
                       e.traceparent, e.tenant, e.channel, e.attempts::bigint \
-               FROM head h JOIN outbox_event e ON e.id = h.id WHERE NOT e.dispatched AND NOT e.dead \
-                 AND ($1::text IS NULL OR e.channel = $1) ORDER BY e.id FOR UPDATE OF e SKIP LOCKED \
-             ) SELECT * FROM locked WHERE NOT EXISTS ( \
-               SELECT 1 FROM head h LEFT JOIN locked l ON h.id = l.id WHERE l.id IS NULL \
-             ) ORDER BY id",
+               FROM outbox_event e WHERE NOT e.dispatched AND NOT e.dead AND ($1::text IS NULL OR e.channel = $1) \
+                 AND EXISTS (SELECT 1 FROM head h WHERE e.id = h.id AND e.event_id COLLATE \"C\" = h.event_id) \
+               ORDER BY e.id, e.event_id COLLATE \"C\" FOR UPDATE OF e SKIP LOCKED \
+             ) SELECT * FROM locked WHERE (SELECT COUNT(*) FROM locked) >= (SELECT COUNT(*) FROM head) \
+               AND NOT EXISTS (SELECT 1 FROM head h LEFT JOIN locked l \
+                   ON h.id = l.id AND h.event_id = l.event_id COLLATE \"C\" WHERE l.id IS NULL) \
+             ORDER BY id, event_id COLLATE \"C\"",
         )
         .bind(channel)
         .bind(i64::from(limit))
         .fetch_all(&mut *transaction)
         .await
         .map_err(map_err)?;
+        let rows = rows
+            .into_iter()
+            .map(parse_pending)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ids = std::collections::HashSet::with_capacity(rows.len());
+        let mut event_ids = std::collections::HashSet::with_capacity(rows.len());
+        // 独立调用或运行期 DDL 可能绕过启动门禁，任何重复身份都必须在外部发布前拒绝。
+        if rows.len() > limit as usize
+            || rows
+                .iter()
+                .any(|row| !ids.insert(row.id) || !event_ids.insert(row.event.event_id.as_str()))
+        {
+            return Err(OutboxStoreError::new(
+                "outbox poll returned duplicate or excess event identities",
+            ));
+        }
         let pending_was_skipped: bool = if rows.is_empty() {
             // 普通读取不会等待事件行锁，可以区分真正没有待投递事件和本轮无法接管积压。
             sqlx::query_scalar(
@@ -1374,10 +1496,7 @@ impl PgOutbox {
         if pending_was_skipped {
             return Ok(None);
         }
-        rows.into_iter()
-            .map(parse_pending)
-            .collect::<Result<_, _>>()
-            .map(Some)
+        Ok(Some(rows))
     }
 
     /// 业务作用：在同一 fenced 事务中标记成功前缀并释放对应租户在飞名额。
