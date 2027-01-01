@@ -18,10 +18,7 @@ use std::{
     time::Instant,
 };
 
-use naoutbox_core::{
-    confirm_archive_receipt, OutboxArchive, OutboxEvent, OutboxRetentionPolicy,
-    RetentionRoundReport,
-};
+use naoutbox_core::{OutboxArchive, OutboxEvent, OutboxRetentionPolicy, RetentionRoundReport};
 use sqlx::{pool::PoolConnection, MySql, MySqlConnection, Row as _};
 
 use crate::{
@@ -121,6 +118,26 @@ impl RetentionClaim {
         self.connection
             .as_mut()
             .expect("retention claim connection must exist until release")
+    }
+
+    /// 业务作用：在原清理会话复验 named lock，避免会话超时后继续发起归档或删除。
+    /// 参数说明: 无。
+    /// 返回：2 秒内确认锁仍归本会话时成功，失权、查询失败或超时返回错误。
+    async fn ensure_held(&mut self) -> Result<(), OutboxStoreError> {
+        let owns_lock: Option<bool> = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            sqlx::query_scalar(
+                "SELECT IS_USED_LOCK(SHA2(CONCAT('nasa-outbox-retention:', DATABASE()), 256)) = CONNECTION_ID()",
+            )
+            .fetch_one(self.connection()),
+        )
+        .await
+        .map_err(|_| OutboxStoreError::new("outbox retention ownership check timed out"))?
+        .map_err(map_err)?;
+        if owns_lock != Some(true) {
+            return Err(OutboxStoreError::new("outbox retention ownership was lost"));
+        }
+        Ok(())
     }
 
     /// 业务作用：明确未取得 claim 时解除兜底关闭，让健康连接正常回池。
@@ -556,6 +573,7 @@ impl MySqlOutbox {
                 // 死信收据是处置凭据的来源，独立于已投递阶段的归档配置。
                 let cleared = self
                     .settle_batch(
+                        claim,
                         approval.is_some() || policy.archive_required,
                         archive,
                         &candidates,
@@ -570,6 +588,8 @@ impl MySqlOutbox {
                         InnerEnd::Completed
                     });
                 }
+                // 归档回包时原会话可能已失效，写库前不得使用旧清理权限。
+                bounded_step!(claim.ensure_held());
                 match delete_candidates_committed(
                     claim.connection(),
                     window,
@@ -600,6 +620,7 @@ impl MySqlOutbox {
     /// 业务作用：为一批候选完成"归档收据在手"的删除前置，返回可进入最终复验的候选前缀长度。 收据获取顺序固定:先 `receipt_for_event` 重查（回包丢失后的幂等恢复），未归档才真实写入； 任一行拿不到收据即停止收集（保序：后续行留待下一轮），绝不跳行删除。
     ///
     /// 参数说明：
+    /// - `claim`：领取本批候选的原清理会话。
     /// - `require_receipt`：本批是否必须取得匹配事件身份的归档收据。
     /// - `archive`：需要收据时使用的归档接口，缺失时报错。
     /// - `candidates`：按删除次序提供的完整候选快照。
@@ -609,6 +630,7 @@ impl MySqlOutbox {
     /// 返回：不要求收据时返回全批长度；要求时返回已取得匹配收据的前缀长度。预算耗尽时设置报告并停止，归档错误或收据身份错误返回失败，不执行数据库删除。
     async fn settle_batch<A>(
         &self,
+        claim: &mut RetentionClaim,
         require_receipt: bool,
         archive: Option<&A>,
         candidates: &[RetentionCandidate],
@@ -636,11 +658,28 @@ impl MySqlOutbox {
                 break;
             }
             let remaining = deadline - now;
-            // 回包丢失后先复验归档端的完整事件，只有确定未归档时才发起写入。
-            let settled = tokio::time::timeout(
-                remaining,
-                confirm_archive_receipt(archive, &candidate.event),
-            )
+            let event = &candidate.event;
+            let settled = tokio::time::timeout(remaining, async {
+                // 查询旧收据和发起新归档是两个外部调用，任一等待期间都可能失去原会话。
+                claim.ensure_held().await?;
+                let receipt = match archive.receipt_for_event(event).await {
+                    Ok(Some(receipt)) => receipt,
+                    Ok(None) => {
+                        claim.ensure_held().await?;
+                        archive
+                            .archive(event)
+                            .await
+                            .map_err(|error| OutboxStoreError::new(error.reason))?
+                    }
+                    Err(error) => return Err(OutboxStoreError::new(error.reason)),
+                };
+                if receipt.event_id != event.event_id {
+                    return Err(OutboxStoreError::new(
+                        "archive receipt identity does not match the outbox event",
+                    ));
+                }
+                Ok(())
+            })
             .await;
             match settled {
                 Ok(result) => {

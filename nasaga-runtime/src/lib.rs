@@ -264,6 +264,7 @@ pub async fn ensure_orchestrator_schema_for(datasource: &str) -> anyhow::Result<
     nasaga_mysql::MySqlSagaStore::ensure_schema_on_connection(&mut lock_connection).await?;
     nainbox_mysql::MySqlInbox::ensure_schema_on_connection(&mut lock_connection).await?;
     naoutbox_mysql::MySqlOutbox::ensure_schema_on_connection(&mut lock_connection).await?;
+    verify_saga_outbox_payload_on(&mut lock_connection).await?;
     ensure_http_replay_schema(&mut lock_connection).await?;
     catalog::ensure_schema(&mut lock_connection).await?;
     release_schema_lock(&mut lock_connection).await?;
@@ -282,8 +283,29 @@ pub async fn ensure_participant_schema_for(datasource: &str) -> anyhow::Result<(
         .await?;
     nainbox_mysql::MySqlInbox::ensure_schema_on_connection(&mut lock_connection).await?;
     naoutbox_mysql::MySqlOutbox::ensure_schema_on_connection(&mut lock_connection).await?;
+    verify_saga_outbox_payload_on(&mut lock_connection).await?;
     ensure_http_replay_schema(&mut lock_connection).await?;
     release_schema_lock(&mut lock_connection).await?;
+    Ok(())
+}
+
+/// 业务作用：核对 Saga 事务域能存储完整的命令或结果信封，防止服务就绪后事务因正文容量失败。
+/// 参数说明：
+/// - `connection`：持有当前角色自举锁的同库连接。
+/// 返回：实际正文列为 Saga 标准的 LONGBLOB 时成功，窄列或无法读取结构时阻止接流。
+async fn verify_saga_outbox_payload_on(connection: &mut natx::Conn) -> anyhow::Result<()> {
+    // 持久信封包含正文及协议字段，本地调用和其他传输也共用该列，HTTP 入站上限无法限定存储大小。
+    let fits: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' \
+           AND COLUMN_NAME = 'payload' AND DATA_TYPE = 'longblob')",
+    )
+    .fetch_one(connection.as_mut())
+    .await?;
+    anyhow::ensure!(
+        fits,
+        "outbox_event.payload must be LONGBLOB for Saga envelopes"
+    );
     Ok(())
 }
 

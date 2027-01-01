@@ -2031,6 +2031,24 @@ impl MySqlOutbox {
             *expected = before - *released;
         }
         let has_dead_at = has_dead_time(&mut tx).await?;
+        // 在账本锁之后按领取顺序锁定并复验事件，再采样终态时间，行锁等待不计入保留期。
+        for row in confirmed.iter().chain(failed) {
+            let pending = ExpectedEvent {
+                id: row.id,
+                event: &row.event,
+                tenant: &row.event.tenant,
+                channel: &row.channel,
+                attempts: row.attempts,
+                dispatched_at: None,
+                dead_at: None,
+                has_dead_at,
+            };
+            if !pending.matches(&mut tx).await? {
+                return Err(OutboxStoreError::new(
+                    "outbox delivery no longer matches pending facts",
+                ));
+            }
+        }
         let dispatched_at = if confirmed.is_empty() {
             None
         } else {

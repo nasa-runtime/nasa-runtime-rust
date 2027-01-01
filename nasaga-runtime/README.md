@@ -56,6 +56,8 @@ Definition Catalog、capability registry、管理审计与配额结构；partici
 `outbox.datasource_ref` 必须与之相同，冲突在 Ready 前拒绝，省略该字段不改变扫描数据源。
 Orchestrator 与 participant 的全部受管 DDL、回填和最终复验复用取得 schema lock 的同一连接，
 `max_connections = 1` 的合法低资源池不会因启动门禁再申请第二条连接。
+两类角色的 MySQL `outbox_event.payload` 须为标准迁移定义的 `LONGBLOB`，以持久化完整的命令和结果信封。
+旧表使用较窄的二进制列时，须在开放业务前扩列。消息大小仍受数据库连接和所选传输各自的限制。
 Catalog 自举会在 schema 锁内迁移已识别的直接前代列、tenant 主键与审计字段，再核对命名 CHECK 的
 真实表达式、时间默认/自动更新、collation 和索引列序；无法唯一推导 capability 租户或最终合同漂移时
 拒绝 Ready。加列、回填、审计索引和主键目标按各自结构事实独立续跑；已识别的 DDL 中间态可在重启后

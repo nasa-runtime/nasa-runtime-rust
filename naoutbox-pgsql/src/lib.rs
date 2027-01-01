@@ -415,6 +415,7 @@ pub async fn verify_outbox_dispatch_schema_for_lanes(
         ],
     )
     .await?;
+    verify_owner_triggers_on(connection).await?;
     // 租约写入 epoch 毫秒，令牌由 RETURNING 直接按 i64 解码；列名正确不足以证明可接管。
     let owner_counters: Vec<String> = sqlx::query_scalar(
         "SELECT attname::text FROM pg_attribute WHERE attrelid = 'outbox_dispatch_owner'::regclass \
@@ -988,6 +989,7 @@ impl OwnerClaim {
                 .execute(&mut *transaction)
                 .await
                 .map_err(map_err)?;
+            guard_owner_write(&mut transaction).await?;
             // 先取得 owner 行锁，再用新的数据库时钟判断原租约，不能沿用等待前计算的时间。
             ensure_owner(&mut transaction, self).await?;
             let renewed = sqlx::query(
@@ -1054,6 +1056,8 @@ impl OwnerClaim {
     ///
     /// 返回：仍持有相同 fencing token 时释放成功；失权或数据库失败返回错误。
     async fn release(self) -> Result<(), OutboxStoreError> {
+        let mut transaction = self.pool.begin().await.map_err(map_err)?;
+        guard_owner_write(&mut transaction).await?;
         // 释放只作用于当前 token；已经被接管的旧实例不能缩短新 owner 的租约。
         let released = sqlx::query(
             "UPDATE outbox_dispatch_owner SET lease_until_ms = 0 \
@@ -1064,13 +1068,13 @@ impl OwnerClaim {
         .bind(&self.lane)
         .bind(&self.owner_id)
         .bind(self.token)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
         .map_err(map_err)?;
         if released.rows_affected() != 1 {
             return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
         }
-        Ok(())
+        commit_transaction(transaction).await
     }
 }
 
@@ -1684,6 +1688,7 @@ impl PgOutbox {
         let owner_id = uuid::Uuid::new_v4().to_string();
         // 独立入口也必须守住身份。旧索引或触发器可能改写领取目标，核实后才能提交并发布权威。
         let mut transaction = pool.begin().await.map_err(map_err)?;
+        guard_owner_write(&mut transaction).await?;
         let claimed: Option<(String, String, String, i64)> = sqlx::query_as(
             "INSERT INTO outbox_dispatch_owner \
              (owner_role, lane, owner_id, fencing_token, lease_until_ms) \
@@ -1836,7 +1841,12 @@ impl PgOutbox {
     ) -> Result<(), OutboxStoreError> {
         let mut transaction = claim.pool.begin().await.map_err(map_err)?;
         // 网络调用期间租约可能已转移，先锁定当前 owner，旧持有者不得写回或释放名额。
-        ensure_owner(&mut transaction, claim).await?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ensure_owner(&mut transaction, claim),
+        )
+        .await
+        .map_err(|_| OutboxStoreError::new("outbox delivery ownership check timed out"))??;
         let mut quotas = BTreeMap::new();
         let mut updates = Vec::with_capacity(confirmed.len() + usize::from(failed.is_some()));
         for (row, dispatched) in confirmed
@@ -1868,7 +1878,27 @@ impl PgOutbox {
                 })?
                 - *released;
         }
-        // 成功与失败共用事务时间，最终回读可精确识别被改写的终态时间。仅失败裁决依赖死信列。
+        // 先在账本锁后锁齐待确认事件。事件或账本等待期间租约可能已到期，重新确认后才能取样写入。
+        let has_dead_time = event_has_dead_time(&mut transaction).await?;
+        for (row, _, _, _) in &updates {
+            verify_delivery(
+                &mut transaction,
+                row,
+                row.attempts,
+                None,
+                None,
+                has_dead_time,
+            )
+            .await?;
+        }
+        verify_owner(&mut transaction, claim).await?;
+        let terminal_ms: i64 = sqlx::query_scalar(
+            "SELECT FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT",
+        )
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(map_err)?;
+        // 使用取锁后的同库时间写入终态，避免把等待事件行锁的耗时计入保留期。
         for (row, dispatched, attempts, dead) in &updates {
             // 未批准死信裁决的失败行只参加最终核对，不能改变重试预算。
             if !dispatched && failure_limit.is_none() {
@@ -1876,13 +1906,11 @@ impl PgOutbox {
             }
             let sql = if *dispatched {
                 "UPDATE outbox_event SET dispatched = TRUE, \
-                 dispatched_at_ms = FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT \
+                 dispatched_at_ms = $4 \
                  WHERE id = $1 AND event_id COLLATE \"C\" = $2 AND attempts::bigint = $3 \
                  AND NOT dispatched AND NOT dead AND dispatched_at_ms IS NULL"
             } else {
-                "UPDATE outbox_event SET attempts = $4::bigint, dead = $5, \
-                 dead_at_ms = CASE WHEN $5 THEN \
-                    FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT END \
+                "UPDATE outbox_event SET attempts = $4::bigint, dead = $5, dead_at_ms = $6 \
                  WHERE id = $1 AND event_id COLLATE \"C\" = $2 AND attempts::bigint = $3 \
                  AND NOT dispatched AND NOT dead AND dispatched_at_ms IS NULL AND dead_at_ms IS NULL"
             };
@@ -1891,9 +1919,12 @@ impl PgOutbox {
                 .bind(&row.event.event_id)
                 .bind(row.attempts);
             let query = if *dispatched {
-                query
+                query.bind(terminal_ms)
             } else {
-                query.bind(*attempts).bind(*dead)
+                query
+                    .bind(*attempts)
+                    .bind(*dead)
+                    .bind(dead.then_some(terminal_ms))
             };
             // 行已被推进或删除时整批作废，不能把另一轮次的结果计入当前确认。
             if query
@@ -1936,19 +1967,19 @@ impl PgOutbox {
                 ));
             }
         }
-        // 普通阻塞策略可沿用没有死信时间的旧表。已有该列时，成功事件不得同时带死信时间。
-        let has_dead_time = event_has_dead_time(&mut transaction).await?;
         for (row, dispatched, attempts, dead) in updates {
             verify_delivery(
                 &mut transaction,
                 row,
                 attempts,
-                dispatched,
-                dead,
+                dispatched.then_some(terminal_ms),
+                dead.then_some(terminal_ms),
                 has_dead_time,
             )
             .await?;
         }
+        // 事件或账本的延迟触发器可能改变令牌，最终权威必须与领域事实一并提交。
+        verify_owner(&mut transaction, claim).await?;
         commit_transaction(transaction).await
     }
 
@@ -1963,24 +1994,57 @@ impl PgOutbox {
     }
 }
 
-/// 业务作用：在 owner 行锁下复验 role、lane、owner、token 与未过期租约。
-///
+/// 业务作用：拒绝 owner 表上能绕过事件、配额和处置事务的用户触发器。
 /// 参数说明：
-/// - `transaction`：即将写结果或领取候选的短 PostgreSQL 事务。
+/// - `connection`：当前数据源连接；执行 owner 写入时调用方须持有表锁。
+/// 返回：没有启用的用户触发器时成功，否则拒绝建立或改变投递权威。
+async fn verify_owner_triggers_on(connection: &mut PgConnection) -> Result<(), OutboxStoreError> {
+    let triggers: bool = sqlx::query_scalar(
+        "WITH RECURSIVE owner_tables(oid) AS ( \
+             SELECT to_regclass('outbox_dispatch_owner')::oid \
+             UNION SELECT i.inhrelid FROM pg_inherits i JOIN owner_tables t ON i.inhparent = t.oid \
+         ) SELECT EXISTS (SELECT 1 FROM pg_trigger g JOIN owner_tables t ON g.tgrelid = t.oid \
+             WHERE NOT g.tgisinternal AND g.tgenabled <> 'D')",
+    )
+    .fetch_one(connection)
+    .await
+    .map_err(map_err)?;
+    if triggers {
+        return Err(OutboxStoreError::new(
+            "outbox_dispatch_owner does not support enabled user triggers",
+        ));
+    }
+    Ok(())
+}
+
+/// 业务作用：在写入 owner 前锁定表结构并确认没有能跨事务改写领域事实的触发器。
+/// 参数说明：
+/// - `transaction`：将取得、续租或释放 owner 的事务。
+/// 返回：结构在本次写入期间保持稳定时成功，DDL 冲突或触发器不符时拒绝写入。
+async fn guard_owner_write(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> Result<(), OutboxStoreError> {
+    // ROW EXCLUSIVE 阻挡新增触发器的 DDL，并允许不同通道的 owner 并发写各自行。
+    sqlx::query("LOCK TABLE outbox_dispatch_owner IN ROW EXCLUSIVE MODE")
+        .execute(&mut **transaction)
+        .await
+        .map_err(map_err)?;
+    verify_owner_triggers_on(transaction).await
+}
+
+/// 业务作用：锁定 owner 行，在等待结束后以新的数据库时间复验租权。
+/// 参数说明：
+/// - `transaction`：即将写结果或领取候选的 PostgreSQL 事务。
 /// - `claim`：调用方持有的数据库 owner 权威。
-///
-/// 返回：权威仍有效时成功；失权时在任何结果写前拒绝。
+/// 返回：持锁且仍有效时成功；失权时在任何结果写入前拒绝。
 async fn ensure_owner(
     transaction: &mut Transaction<'_, Postgres>,
     claim: &OwnerClaim,
 ) -> Result<(), OutboxStoreError> {
-    // owner 行锁把权威复验与后续候选/结果写串在同一事务中，接管者必须等待该事务结束。
     let token: Option<i64> = sqlx::query_scalar(
         "SELECT fencing_token FROM outbox_dispatch_owner \
          WHERE owner_role COLLATE \"C\" = $1 AND lane COLLATE \"C\" = $2 \
-         AND owner_id COLLATE \"C\" = $3 AND fencing_token = $4 \
-         AND lease_until_ms >= FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
-         FOR UPDATE",
+         AND owner_id COLLATE \"C\" = $3 AND fencing_token = $4 FOR UPDATE",
     )
     .bind(claim.role)
     .bind(&claim.lane)
@@ -1990,6 +2054,35 @@ async fn ensure_owner(
     .await
     .map_err(map_err)?;
     if token.is_none() {
+        return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
+    }
+    // 锁等待发生之前的条件求值不能证明租约在获得锁时仍然有效。
+    verify_owner(transaction, claim).await
+}
+
+/// 业务作用：在已有 owner 行锁下确认身份和租期，覆盖关联写入或锁等待造成的变化。
+/// 参数说明：
+/// - `transaction`：持有此 owner 行锁的事务。
+/// - `claim`：领取与回写使用的原权威。
+/// 返回：数据库当前时刻仍持权时成功，过期、令牌改变或行丢失时拒绝继续或提交。
+async fn verify_owner(
+    transaction: &mut Transaction<'_, Postgres>,
+    claim: &OwnerClaim,
+) -> Result<(), OutboxStoreError> {
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM outbox_dispatch_owner \
+         WHERE owner_role COLLATE \"C\" = $1 AND lane COLLATE \"C\" = $2 \
+         AND owner_id COLLATE \"C\" = $3 AND fencing_token = $4 \
+         AND lease_until_ms > FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT)",
+    )
+    .bind(claim.role)
+    .bind(&claim.lane)
+    .bind(&claim.owner_id)
+    .bind(claim.token)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(map_err)?;
+    if !valid {
         return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
     }
     Ok(())
@@ -2190,8 +2283,8 @@ async fn verify_appended_event(
 /// - `connection`：持有 owner 和事件行锁的事务连接。
 /// - `row`：实际交给下游的原事件及持久通道。
 /// - `attempts`：本次应留下的确定性失败次数。
-/// - `dispatched`：是否得到下游成功确认。
-/// - `dead`：本次失败是否到达死信阈值。
+/// - `dispatched_at`：预期成功时刻，待投递或死信为 None。
+/// - `dead_at`：预期死信时刻，待投递或成功为 None。
 /// - `has_dead_time`：当前事件表是否提供死信时间列。
 ///
 /// 返回：最终行完整匹配时成功，缺行、被改写或读取失败时拒绝提交。
@@ -2199,28 +2292,24 @@ async fn verify_delivery(
     connection: &mut PgConnection,
     row: &PendingRow,
     attempts: i64,
-    dispatched: bool,
-    dead: bool,
+    dispatched_at: Option<i64>,
+    dead_at: Option<i64>,
     has_dead_time: bool,
 ) -> Result<(), OutboxStoreError> {
     const VERIFY: &str = "SELECT 1 FROM outbox_event WHERE id = $1 AND event_id COLLATE \"C\" = $2 \
         AND tenant COLLATE \"C\" = $3 AND channel COLLATE \"C\" = $4 \
         AND aggregate_type COLLATE \"C\" = $5 AND aggregate_id COLLATE \"C\" = $6 \
         AND event_type COLLATE \"C\" = $7 AND payload = $8 AND traceparent COLLATE \"C\" IS NOT DISTINCT FROM $9 \
-        AND attempts::bigint = $10 AND dispatched = $11 AND dead = $12 \
-        AND dispatched_at_ms IS NOT DISTINCT FROM CASE WHEN $11 THEN \
-            FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT END";
+        AND attempts::bigint = $10 AND dispatched = ($11::bigint IS NOT NULL) AND dead = $12 \
+        AND dispatched_at_ms IS NOT DISTINCT FROM $11";
     let sql = if has_dead_time {
-        format!(
-            "{VERIFY} AND dead_at_ms IS NOT DISTINCT FROM CASE WHEN $12 THEN \
-            FLOOR(EXTRACT(EPOCH FROM transaction_timestamp()) * 1000)::BIGINT END"
-        )
+        format!("{VERIFY} AND dead_at_ms IS NOT DISTINCT FROM $13")
     } else {
         VERIFY.to_owned()
     };
     let sql = format!("{sql} FOR UPDATE");
     let event = &row.event;
-    let found = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+    let mut check = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(row.id)
         .bind(&event.event_id)
         .bind(&event.tenant)
@@ -2231,11 +2320,12 @@ async fn verify_delivery(
         .bind(&event.payload)
         .bind(&event.traceparent)
         .bind(attempts)
-        .bind(dispatched)
-        .bind(dead)
-        .fetch_optional(connection)
-        .await
-        .map_err(map_err)?;
+        .bind(dispatched_at)
+        .bind(dead_at.is_some());
+    if has_dead_time {
+        check = check.bind(dead_at);
+    }
+    let found = check.fetch_optional(connection).await.map_err(map_err)?;
     // 已发布的原始内容与终态必须一并存续，不能让触发器的替代行成为下次投递依据。
     if found.is_none() {
         return Err(OutboxStoreError::new(

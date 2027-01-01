@@ -12,8 +12,8 @@ use naoutbox_core::{
 use sqlx::Row as _;
 
 use super::{
-    ensure_owner, map_err, verify_columns, verify_insert_defaults, OutboxStoreError, OwnerClaim,
-    PendingRow, PgOutbox, DEAD_DISPOSAL_INSERT_COLUMNS, OWNER_LEASE_MS,
+    ensure_owner, map_err, verify_dead_disposal_schema_on, verify_owner, OutboxStoreError,
+    OwnerClaim, PendingRow, PgOutbox, MAX_EVENT_ID_BYTES, OWNER_LEASE_MS,
 };
 
 pub(super) const RETENTION_OWNER_ROLE: &str = "retention";
@@ -393,16 +393,23 @@ impl PgOutbox {
             .iter()
             .any(|candidate| candidate.kind == CandidateKind::Dead)
         {
-            verify_columns(
-                &mut transaction,
-                "outbox_dead_disposal",
-                DEAD_DISPOSAL_INSERT_COLUMNS,
+            let event_id_capacity: i32 = sqlx::query_scalar(
+                "SELECT CASE WHEN atttypid = 'varchar'::regtype AND atttypmod >= 4 \
+                    THEN LEAST(atttypmod - 4, $1) ELSE $1 END \
+                 FROM pg_attribute WHERE attrelid = to_regclass('outbox_event') \
+                    AND attname = 'event_id' AND NOT attisdropped",
             )
-            .await?;
-            verify_insert_defaults(
+            .bind(MAX_EVENT_ID_BYTES as i32)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(map_err)?;
+            verify_dead_disposal_schema_on(
                 &mut transaction,
-                "outbox_dead_disposal",
-                DEAD_DISPOSAL_INSERT_COLUMNS,
+                event_id_capacity,
+                policy
+                    .dead_approval
+                    .as_deref()
+                    .map_or(0, |approval| approval.chars().count()),
             )
             .await?;
         }
@@ -452,6 +459,8 @@ impl PgOutbox {
                     candidates,
                     receipts,
                 ).await?;
+                // 处置或删除的关联写入可能撤销控制权，最终租约复验失败时撤销本批删除和凭据。
+                verify_owner(&mut transaction, claim).await?;
                 Ok::<_, OutboxStoreError>((transaction, deleted))
             },
         ).await.map_err(|_| budget_error())??;
