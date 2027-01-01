@@ -456,11 +456,11 @@ fn length_check_excludes(
         let lower = length_literal(&bounds[..and])?;
         let upper = length_literal(&bounds[and + 1..])?;
         // MySQL 为区间的三个数值采用共同类型。任一端用指数时，边界与长度均按浮点比较。
-        let approximate = approximate_length_literal(lower) || approximate_length_literal(upper);
+        let approximate = approximate_length_literal(&lower) || approximate_length_literal(&upper);
         for (chars, bytes) in sizes {
             let length = column_measure(chars, bytes);
-            let at_or_above = compare_length_literal(lower, length, approximate)? != Greater;
-            let at_or_below = compare_length_literal(upper, length, approximate)? != Less;
+            let at_or_above = compare_length_literal(&lower, length, approximate)? != Greater;
+            let at_or_below = compare_length_literal(&upper, length, approximate)? != Less;
             if (at_or_above && at_or_below) == negated {
                 return Some(true);
             }
@@ -470,7 +470,7 @@ fn length_check_excludes(
 
     let index = tokens
         .iter()
-        .position(|token| matches!(*token, "<=" | ">=" | "<>" | "!=" | "<" | ">" | "="))?;
+        .position(|token| matches!(*token, "<=>" | "<=" | ">=" | "<>" | "!=" | "<" | ">" | "="))?;
     let (left, right) = (&tokens[..index], &tokens[index + 1..]);
     let operator = tokens[index];
     let (measure, bound, reversed) = if let Some(measure) = length_measure(left, column) {
@@ -478,9 +478,9 @@ fn length_check_excludes(
     } else {
         (length_measure(right, column)?, length_literal(left)?, true)
     };
-    let approximate = approximate_length_literal(bound);
+    let approximate = approximate_length_literal(&bound);
     for (chars, bytes) in &mut sizes {
-        let ordering = compare_length_literal(bound, measure(chars, bytes), approximate)?;
+        let ordering = compare_length_literal(&bound, measure(chars, bytes), approximate)?;
         let column_order = if reversed {
             ordering
         } else {
@@ -491,7 +491,8 @@ fn length_check_excludes(
             ">=" => column_order != Less,
             "<" => column_order == Less,
             ">" => column_order == Greater,
-            "=" => column_order == Equal,
+            // 经长度函数得到的业务长度为非空，空值安全等号与普通等号的裁决相同。
+            "=" | "<=>" => column_order == Equal,
             _ => column_order != Equal,
         };
         if !allowed {
@@ -524,7 +525,9 @@ fn tokenize_length_check(mut clause: &str) -> Option<Vec<&str>> {
             }
             b'(' | b')' | b'=' => 1,
             b'<' | b'>' | b'!' => {
-                if ["<=", ">=", "<>", "!="]
+                if clause.starts_with("<=>") {
+                    3
+                } else if ["<=", ">=", "<>", "!="]
                     .iter()
                     .any(|operator| clause.starts_with(operator))
                 {
@@ -598,15 +601,25 @@ fn length_measure(tokens: &[&str], column: &str) -> Option<fn(usize, usize) -> u
     }
 }
 
-/// 业务作用：在保留单个数值字面量语义的前提下去掉 SQL 外围分组。
+/// 业务作用：读取单个数值字面量及 MySQL 目录拆开的前置正负号。
 /// 参数说明：
 /// - `tokens`：长度谓词的数值操作数。
-/// 返回：去分组后的单标记；复合数值表达式由部署方核对。
-fn length_literal<'sql>(tokens: &[&'sql str]) -> Option<&'sql str> {
-    let [literal] = unwrap_check_groups(tokens) else {
-        return None;
-    };
-    Some(literal)
+/// 返回：等值的连续字面量；其它运算由部署方核对。
+fn length_literal<'sql>(tokens: &[&'sql str]) -> Option<std::borrow::Cow<'sql, str>> {
+    match unwrap_check_groups(tokens) {
+        [literal] => Some(std::borrow::Cow::Borrowed(literal)),
+        [sign @ ("+" | "-"), tail @ ..] => {
+            let [magnitude] = unwrap_check_groups(tail) else {
+                return None;
+            };
+            // 目录会把负字面量展开为 -(n)。只合并一元符号，避免把一般算术误判为常数。
+            if magnitude.starts_with(['+', '-']) {
+                return None;
+            }
+            Some(std::borrow::Cow::Owned(format!("{sign}{magnitude}")))
+        }
+        _ => None,
+    }
 }
 
 /// 业务作用：辨认 MySQL 按浮点处理的指数数值。

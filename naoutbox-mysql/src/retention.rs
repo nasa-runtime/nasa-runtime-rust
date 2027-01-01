@@ -25,8 +25,8 @@ use naoutbox_core::{
 use sqlx::{pool::PoolConnection, MySql, MySqlConnection, Row as _};
 
 use crate::{
-    has_dead_time, map_err, verify_dead_disposal_schema_on, verify_outbox_table_engine_on,
-    MySqlOutbox, OutboxStoreError,
+    enter_outbox_utc, has_dead_time, map_err, restore_outbox_time_zone,
+    verify_dead_disposal_schema_on, verify_outbox_table_engine_on, MySqlOutbox, OutboxStoreError,
 };
 
 /// 存储锁竞争的稳定原因——保留清理的删除/处置语句等待行锁超时或死锁时使用。
@@ -83,7 +83,7 @@ fn map_commit_err(error: sqlx::Error) -> OutboxStoreError {
 
 /// 清理会话的锁等待上界（秒）：候选行与业务写发生行锁冲突时快速让路，
 /// 由下一轮重试，绝不让清理反压业务提交。
-const RETENTION_LOCK_WAIT_SECONDS: u32 = 5;
+const RETENTION_LOCK_WAIT_SECONDS: u64 = 5;
 
 /// 绑定 MySQL session named lock 的 retention claim。
 ///
@@ -96,6 +96,8 @@ struct RetentionClaim {
     /// 本轮策略,连接来自通用业务池——归还前必须恢复原值,否则后续借到这条连接的
     /// 业务事务会在正常冲突下被随机提前判 1205。
     restore_lock_wait: Option<u64>,
+    /// 清理进入 UTC 前捕获的会话时区。
+    restore_time_zone: Option<String>,
 }
 
 impl RetentionClaim {
@@ -109,6 +111,7 @@ impl RetentionClaim {
         Self {
             connection: Some(connection),
             restore_lock_wait: None,
+            restore_time_zone: None,
         }
     }
 
@@ -152,6 +155,15 @@ impl RetentionClaim {
         let _ = self.connection.take();
     }
 
+    /// 业务作用：为原清理会话设置唯一时间基准和有限行锁等待。
+    /// 参数说明: 无。
+    /// 返回：两项会话限制均生效时成功，失败时由守卫关闭连接并释放权威。
+    async fn configure_session(&mut self) -> Result<(), OutboxStoreError> {
+        // 阈值、候选、年龄和删除复验都在这条会话上使用 UTC，避免夏令时回拨导致提前归档删除。
+        self.restore_time_zone = enter_outbox_utc(self.connection()).await?;
+        self.tighten_lock_wait().await
+    }
+
     /// 业务作用：捕获并收紧本 session 的 `innodb_lock_wait_timeout`——清理与业务写
     /// 争行锁时快速让路,由下一轮重试,绝不让清理反压业务提交。
     ///
@@ -166,14 +178,16 @@ impl RetentionClaim {
             .fetch_one(self.connection())
             .await
             .map_err(map_err)?;
-        // 语句由本文件常量拼装,无任何外部输入;显式声明已过注入审计。
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SET SESSION innodb_lock_wait_timeout = {RETENTION_LOCK_WAIT_SECONDS}"
-        )))
-        .execute(self.connection())
-        .await
-        .map_err(map_err)?;
-        self.restore_lock_wait = Some(prior);
+        // 清理只收紧会话限制。业务配置更严格时直接沿用，避免等待删除锁反压业务事务。
+        if prior > RETENTION_LOCK_WAIT_SECONDS {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SET SESSION innodb_lock_wait_timeout = {RETENTION_LOCK_WAIT_SECONDS}"
+            )))
+            .execute(self.connection())
+            .await
+            .map_err(map_err)?;
+            self.restore_lock_wait = Some(prior);
+        }
         Ok(())
     }
 
@@ -188,6 +202,13 @@ impl RetentionClaim {
     ///
     /// 返回：无；复原或释放不确定时保留关闭责任给 `Drop`。
     async fn release(mut self) {
+        let prior_zone = self.restore_time_zone.take();
+        if restore_outbox_time_zone(self.connection(), prior_zone)
+            .await
+            .is_err()
+        {
+            return;
+        }
         if let Some(prior) = self.restore_lock_wait {
             // 原值来自服务端捕获,数值拼装无外部输入。
             let restored = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -252,6 +273,29 @@ struct RetentionWindow {
     whole_second_cutoff_ms: i64,
 }
 
+/// 业务作用：确认清理使用的终态时间具有持久的绝对时刻及有效精度。
+/// 参数说明：
+/// - `connection`：受检事件表所在的独占数据库会话。
+/// - `column`：当前保留策略依赖的标准终态时间列名。
+/// 返回：TIMESTAMP 的列精度；无时区的旧 DATETIME 无法确认历史时刻，拒绝清理。
+pub(super) async fn retention_time_precision_on(
+    connection: &mut MySqlConnection,
+    column: &'static str,
+) -> Result<i64, OutboxStoreError> {
+    let precision: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(DATETIME_PRECISION AS SIGNED) FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = ? \
+           AND DATA_TYPE = 'timestamp'",
+    )
+    .bind(column)
+    .fetch_optional(connection)
+    .await
+    .map_err(map_err)?;
+    precision.ok_or_else(|| OutboxStoreError::new(format!(
+        "outbox retention requires TIMESTAMP for {column}; reconcile and migrate legacy terminal times"
+    )))
+}
+
 impl RetentionWindow {
     /// 业务作用：按列实际精度保守计算最短保留期，并保护历史上只保存整秒的时间值。
     ///
@@ -270,15 +314,7 @@ impl RetentionWindow {
         now_ms: i64,
         min_age_ms: i64,
     ) -> Result<Self, OutboxStoreError> {
-        let precision: i64 = sqlx::query_scalar(
-            "SELECT CAST(DATETIME_PRECISION AS SIGNED) FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = ? \
-               AND DATA_TYPE IN ('timestamp', 'datetime')",
-        )
-        .bind(time_column)
-        .fetch_one(connection)
-        .await
-        .map_err(map_err)?;
+        let precision = retention_time_precision_on(connection, time_column).await?;
         let slack_ms = match precision {
             0 => 1_000,
             1 => 100,
@@ -463,21 +499,18 @@ impl MySqlOutbox {
             report.claim_contended = true;
             return Ok(());
         }
-        // 收紧锁等待前先捕获原值:连接来自通用业务池,收紧只在本轮有效,归还前由
-        // release 复原。捕获/收紧失败即弃连,不让配置状态不明的连接执行清理或回池。
+        // 临时时区和锁等待只作用于本轮，归还前由 release 复原。设置失败即弃连，避免状态不明的会话执行删除。
         let now = Instant::now();
         if now >= deadline {
             drop(claim);
             report.budget_exhausted = true;
             return Ok(());
         }
-        match tokio::time::timeout(deadline - now, claim.tighten_lock_wait()).await {
+        match tokio::time::timeout(deadline - now, claim.configure_session()).await {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
                 drop(claim);
-                return Err(OutboxStoreError::new(
-                    "retention session could not bound its lock wait",
-                ));
+                return Err(error);
             }
             Err(_) => {
                 // 会话配置尚未完整确认时绝不回池；断开同时释放 retention claim。
@@ -706,12 +739,9 @@ impl MySqlOutbox {
                     Ok(Some(receipt)) => receipt,
                     Ok(None) => {
                         claim.ensure_held().await?;
-                        archive
-                            .archive(event)
-                            .await
-                            .map_err(|error| OutboxStoreError::new(error.reason))?
+                        archive.archive(event).await?
                     }
-                    Err(error) => return Err(OutboxStoreError::new(error.reason)),
+                    Err(error) => return Err(error.into()),
                 };
                 if receipt.event_id != event.event_id {
                     return Err(OutboxStoreError::new(

@@ -355,6 +355,14 @@ async fn verify_outbox_schema(
                     .is_some_and(|retention| retention.policy.delete_dead),
             )
             .await?;
+            if plan
+                .retention
+                .as_ref()
+                .is_some_and(|retention| !retention.policy.delete_dead)
+            {
+                // 保留期删除必须依赖能还原绝对时刻的列，防止旧 DATETIME 的历史时区被当前会话误解释。
+                naoutbox_mysql::verify_outbox_dispatched_retention_schema_for(datasource).await?;
+            }
             if plan.tenant_quotas.is_some() {
                 naoutbox_mysql::verify_outbox_tenant_quota_schema_for(datasource).await?;
             }

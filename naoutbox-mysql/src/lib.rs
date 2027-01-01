@@ -306,6 +306,9 @@ pub async fn verify_outbox_dispatch_schema_for(
         verify_required_dead_time_on(conn.as_mut()).await?;
     }
     if delete_dead {
+        // 清理须能从两种持久终态得到唯一时刻，旧 DATETIME 历史不能用当前连接时区推断。
+        retention::retention_time_precision_on(conn.as_mut(), "dispatched_at").await?;
+        retention::retention_time_precision_on(conn.as_mut(), "dead_at").await?;
         // 处置凭据须和源行删除一起提交，仅投递和标记死信的计划不依赖这张表。
         verify_dead_disposal_schema_on(conn.as_mut()).await?;
     }
@@ -352,6 +355,19 @@ pub async fn verify_outbox_dispatch_schema_for(
         return Err(OutboxStoreError::new(INCONSISTENT_TERMINAL_TIME));
     }
     verify_nullable_event_data_on(conn.as_mut()).await?;
+    Ok(())
+}
+
+/// 业务作用：在接流前核验仅清理已投递事件的计划具有无歧义的终态时间列。
+/// 参数说明：
+/// - `datasource`：受管清理所绑定的 MySQL 数据源。
+/// 返回：成功终态为可按绝对时刻读取的 TIMESTAMP 时通过，旧 DATETIME 须对账迁移。
+pub async fn verify_outbox_dispatched_retention_schema_for(
+    datasource: impl AsRef<str>,
+) -> Result<(), OutboxStoreError> {
+    let datasource = natx::DatasourceRef::new(datasource).map_err(map_err)?;
+    let mut conn = natx::conn_for(&datasource).await.map_err(map_err)?;
+    retention::retention_time_precision_on(conn.as_mut(), "dispatched_at").await?;
     Ok(())
 }
 
@@ -1048,10 +1064,50 @@ impl ExpectedEvent<'_> {
     }
 }
 
+/// 业务作用：在持有 Outbox 权威的专用会话内进入无歧义的 UTC，供终态写入和保留期比较使用。
+/// 参数说明：
+/// - `connection`：发生错误或取消会被关闭的独占 MySQL 会话。
+/// 返回：成功时返回待恢复的原时区，已经是 UTC 时为空；切换失败时由权威守卫弃连。
+async fn enter_outbox_utc(
+    connection: &mut MySqlConnection,
+) -> Result<Option<String>, OutboxStoreError> {
+    let prior: String = sqlx::query_scalar("SELECT @@SESSION.time_zone")
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(map_err)?;
+    if prior == "+00:00" {
+        return Ok(None);
+    }
+    // UTC 没有重复或不存在的本地时段。设置会话状态后须由原会话恢复，失败或取消则关闭。
+    sqlx::query("SET SESSION time_zone = '+00:00'")
+        .execute(connection)
+        .await
+        .map_err(map_err)?;
+    Ok(Some(prior))
+}
+
+/// 业务作用：将原时区恢复到同一物理会话，防止 Outbox 的 UTC 合同污染其他池中业务。
+/// 参数说明：
+/// - `connection`：仍由 Outbox 权威守卫独占的 MySQL 会话。
+/// - `prior`：本轮切换前捕获的会话时区；没有切换时为空。
+/// 返回：确认原时区恢复后才允许释放并回池，失败时保留关闭责任。
+async fn restore_outbox_time_zone(
+    connection: &mut MySqlConnection,
+    prior: Option<String>,
+) -> Result<(), sqlx::Error> {
+    if let Some(prior) = prior {
+        sqlx::query("SET SESSION time_zone = ?")
+            .bind(prior)
+            .execute(connection)
+            .await?;
+    }
+    Ok(())
+}
+
 /// 业务作用：在回写事务中按真实列精度取得同库终态时刻，供写入和最终复验共用。
 ///
 /// 参数说明：
-/// - `connection`：持有投递权威的同库写入事务。
+/// - `connection`：持有投递权威并已进入 UTC 的同库写入事务。
 /// - `column`：由调用方选定的成功时间或进入死信的时间列。
 ///
 /// 返回：数据库会话给出的可精确写回时刻；缺列、精度不明或查询失败时回滚回写。
@@ -1106,6 +1162,8 @@ async fn has_dead_time(connection: &mut MySqlConnection) -> Result<bool, OutboxS
 /// session 留在池中。
 struct DispatchClaim {
     connection: Option<PoolConnection<MySql>>,
+    /// 回写进入 UTC 前捕获的会话时区。
+    restore_time_zone: Option<String>,
     /// lane 名;`None` 表示未分片的全表 dispatcher claim(锁名不带通道后缀)。
     channel: Option<String>,
 }
@@ -1119,6 +1177,7 @@ impl DispatchClaim {
     fn new(connection: PoolConnection<MySql>, channel: Option<&str>) -> Self {
         Self {
             connection: Some(connection),
+            restore_time_zone: None,
             channel: channel.map(str::to_owned),
         }
     }
@@ -1200,12 +1259,19 @@ impl DispatchClaim {
         let _ = self.connection.take();
     }
 
-    /// 业务作用：显式释放 named lock；只有服务端确认释放成功才允许连接回池。
+    /// 业务作用：复原写入时区并显式释放 named lock，完成后才允许连接回池。
     ///
     /// 参数说明：无。
     ///
     /// 返回：无；释放结果不确定时保留关闭责任，由 `Drop` 关闭物理会话。
     async fn release(mut self) {
+        let prior = self.restore_time_zone.take();
+        if restore_outbox_time_zone(self.connection(), prior)
+            .await
+            .is_err()
+        {
+            return;
+        }
         let channel = self.channel.take();
         let released: Result<Option<i64>, _> = sqlx::query_scalar(
             "SELECT RELEASE_LOCK(SHA2(CONCAT('nasa-outbox:', DATABASE(), COALESCE(CONCAT(':', ?), '')), 256))",
@@ -1986,6 +2052,8 @@ impl MySqlOutbox {
         if report.published > 0 || failed.zip(failure_limit).is_some() {
             // 最后一条发布也可能跨过会话失效，确认事务不得由失权实例启动。
             claim.ensure_held().await?;
+            // 采样、写回和最终复验必须使用同一无歧义时区，整个确认事务留在原权威会话。
+            claim.restore_time_zone = enter_outbox_utc(claim.connection()).await?;
             Self::persist_delivery(
                 claim.connection(),
                 &pending[..report.published],

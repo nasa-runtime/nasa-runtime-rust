@@ -366,6 +366,16 @@ impl OutboxArchiveError {
     }
 }
 
+impl From<OutboxArchiveError> for OutboxStoreError {
+    /// 业务作用：把归档端错误带入保留轮次，保留原因并标明外部来源。
+    /// 参数说明：
+    /// - `error`：归档端提供的脱敏失败原因。
+    /// 返回：带归档来源的存储错误，归档理由不会被当作内部延期、锁冲突或预算分类。
+    fn from(error: OutboxArchiveError) -> Self {
+        Self::new(format!("outbox archive failed: {}", error.reason))
+    }
+}
+
 impl std::fmt::Display for OutboxArchiveError {
     /// 业务作用：展示归档失败的调用方原因摘要。
     ///
@@ -445,11 +455,8 @@ pub async fn confirm_archive_receipt<A: OutboxArchive + ?Sized>(
 ) -> Result<ArchiveReceipt, OutboxStoreError> {
     let receipt = match archive.receipt_for_event(event).await {
         Ok(Some(receipt)) => receipt,
-        Ok(None) => archive
-            .archive(event)
-            .await
-            .map_err(|error| OutboxStoreError::new(error.reason))?,
-        Err(error) => return Err(OutboxStoreError::new(error.reason)),
+        Ok(None) => archive.archive(event).await?,
+        Err(error) => return Err(error.into()),
     };
     if receipt.event_id != event.event_id {
         return Err(OutboxStoreError::new(

@@ -81,14 +81,18 @@ async fn create_order(order_id: i64) -> anyhow::Result<()> {
 `dispatch_batch_with_dlt(publisher, limit, max_attempts)` 时，毒丸达到阈值后移入死信，后续事件
 可以继续，这会明确放弃毒丸位置上的严格局部顺序。全表和按 lane 的死信策略均需可空的
 `dead_at`，与是否清理死信无关。受管计划在 Ready 核对终态时间和 `attempts` 能否表示配置的阈值。
-独立运行者可以调用 `verify_outbox_dispatch_schema_for` 完成相同的事件表核验。
-启用死信删除时，Ready 额外检查同库的 InnoDB 处置基表及其完整 `event_id` 单列唯一索引。
+独立运行者可以调用 `verify_outbox_dispatch_schema_for` 完成相同的事件表核验。仅清理已投递事件时，
+可调用 `verify_outbox_dispatched_retention_schema_for` 校验 `dispatched_at`。保留清理依赖的终态列须为
+`TIMESTAMP`。启用死信删除时，Ready 还检查 `dead_at`、同库的 InnoDB 处置基表及其完整
+`event_id` 单列唯一索引。
 新库可直接使用 `outbox_schema.up.sql`，已有 `dead_at` 的旧库可独立应用 `outbox_dead_disposal.up.sql`。
 处置表的 `event_id` 和 `receipt_event_id` 均须容纳源表事件 ID 的声明宽度。清理事务再次核对实际
 引擎及处置结构，并在删除前锁定本批源事件。所有关联写入结束后逐项核对，已删除的事件必须离开
 源表且具备所需凭据，未处置的锁定候选须保持行号、终态标记、时刻和失败次数。触发器重插事件、
-连带删除、重启待投递状态或留下冲突凭据都会回滚该批删除。投递回写从同库取得符合列精度的终态时刻，最终回读不一致时回滚，以免
-错误终态时刻提前消耗保留期。保留清理仍对秒级历史值留出保守余量。
+连带删除、重启待投递状态或留下冲突凭据都会回滚该批删除。投递回写在独占会话的 UTC 时区取得符合列精度的
+绝对终态，最终回读不一致时回滚。保留清理的年龄、阈值和删除复验也在 UTC 会话中完成，避免夏令时的重复时段。
+原会话时区在归还前恢复，无法确认恢复时关闭该连接。清理仍对秒级历史值留出保守余量。
+存量 `DATETIME` 终态须依据可信记录核对并迁移后才可启用保留清理。
 
 Application 服务声明 `#[nasa::application("outbox")]`，并在启动钩子提交
 `OutboxApplicationPlan::new(publisher)` 后，由组件持续投递、退避、发布 readiness 和反向停机。Saga
@@ -157,7 +161,8 @@ outbox:
   最近成功时刻保持上次完成值。本批触发器改写未处置事件的失败次数会回滚该批。待投递行永不进入候选；已投递行满足
   保留期后才可归档/删除；死信还要求独立批准标识、`dead_at` 年龄与可复验归档收据。
   保留期以取得事件行锁后采样的终态写入时间为基准。独立清理在查收据前、发起新归档前和写库前复验原会话的锁归属。
-- retention 使用独立 session claim 和有界批次。提交前步骤服从单轮 deadline；删除 `COMMIT` 发出后
+- retention 使用独立 session claim 和有界批次。行锁等待最多 5 秒，并沿用会话中更短的限制。
+  提交前步骤服从单轮 deadline；删除 `COMMIT` 发出后
   等待数据库应答。提交应答不确定单独计入
   `napp_outbox_retention_commit_uncertain_total`，不虚增删除数或最近成功时刻，下一轮按数据库事实收敛。
   后续批次失败时，已确认的归档和删除仍计入受管累计值。独立调用方可通过

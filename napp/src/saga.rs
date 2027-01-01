@@ -289,12 +289,31 @@ struct SagaHttpTransportSettings {
     concurrency_limit: Option<usize>,
 }
 
+const DEFAULT_SAGA_HTTP_REQUEST_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_SAGA_HTTP_CONCURRENCY_LIMIT: usize = 256;
+
 impl SagaHttpTransportSettings {
     /// 业务作用：按生效的 HTTP 接收正文预算约束传输，缺省值与等效显式配置使用同一合同。
     /// 参数说明: 无。
     /// 返回：配置的接收字节数，省略时为 1 MiB。
     fn effective_body_limit_bytes(&self) -> usize {
         self.body_limit_bytes.unwrap_or(1024 * 1024)
+    }
+
+    /// 业务作用：取得 HTTP 传输发出请求和接收正文共用的有效时限。
+    /// 参数说明: 无。
+    /// 返回：配置的毫秒预算，省略时为 5000 毫秒。
+    fn effective_request_timeout_ms(&self) -> u64 {
+        self.request_timeout_ms
+            .unwrap_or(DEFAULT_SAGA_HTTP_REQUEST_TIMEOUT_MS)
+    }
+
+    /// 业务作用：取得 HTTP 入站门禁和编排副本合同共用的有效并发上限。
+    /// 参数说明: 无。
+    /// 返回：配置的并发数，省略时为 256。
+    fn effective_concurrency_limit(&self) -> usize {
+        self.concurrency_limit
+            .unwrap_or(DEFAULT_SAGA_HTTP_CONCURRENCY_LIMIT)
     }
 }
 
@@ -7088,7 +7107,7 @@ async fn build_managed_protocol_publisher(
                 error,
             )
         })?;
-        let timeout = Duration::from_millis(http.request_timeout_ms.unwrap_or(5_000));
+        let timeout = Duration::from_millis(http.effective_request_timeout_ms());
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
@@ -7194,7 +7213,7 @@ async fn build_managed_protocol_publisher(
                 route,
                 "results",
                 authenticator,
-                Duration::from_millis(http.request_timeout_ms.unwrap_or(5_000)),
+                Duration::from_millis(http.effective_request_timeout_ms()),
             )?)
         } else {
             None
@@ -7205,7 +7224,7 @@ async fn build_managed_protocol_publisher(
         Ok(ManagedPublisherBuild {
             publisher: ManagedProtocolPublisher::Http(Box::new(ManagedHttpPublisher {
                 client,
-                request_timeout: Duration::from_millis(http.request_timeout_ms.unwrap_or(5_000)),
+                request_timeout: Duration::from_millis(http.effective_request_timeout_ms()),
                 producer,
                 routing: Arc::clone(&routing),
                 result_target,
@@ -8873,14 +8892,14 @@ async fn build_managed_http_server(
             1024 * 1024,
             SagaHttpTransportSettings::effective_body_limit_bytes,
         ),
-        concurrency_limit: http_transport
-            .and_then(|http| http.concurrency_limit)
-            .unwrap_or(256),
-        request_timeout: Duration::from_millis(
-            http_transport
-                .and_then(|http| http.request_timeout_ms)
-                .unwrap_or(5_000),
+        concurrency_limit: http_transport.map_or(
+            DEFAULT_SAGA_HTTP_CONCURRENCY_LIMIT,
+            SagaHttpTransportSettings::effective_concurrency_limit,
         ),
+        request_timeout: Duration::from_millis(http_transport.map_or(
+            DEFAULT_SAGA_HTTP_REQUEST_TIMEOUT_MS,
+            SagaHttpTransportSettings::effective_request_timeout_ms,
+        )),
         command_authenticators,
         result_authenticators,
         api_callers,
@@ -11100,10 +11119,10 @@ fn managed_publisher_contract_seed(
                 "routing": http.routing,
                 "command_credential_ref": http.command_credential_ref,
                 "producer_credentials": http.producer_credentials,
-                "request_timeout_ms": http.request_timeout_ms,
+                "request_timeout_ms": http.effective_request_timeout_ms(),
                 "body_limit_bytes": http.effective_body_limit_bytes(),
                 "command_body_limit_bytes": command_body_limit_bytes,
-                "concurrency_limit": http.concurrency_limit,
+                "concurrency_limit": http.effective_concurrency_limit(),
             })
         }
         SagaTransportKind::Grpc => {
@@ -13692,20 +13711,18 @@ fn build_managed_capability_publish_plan(
         orchestrator,
         "registry/capabilities",
         authenticator,
-        Duration::from_millis(
-            http_transport
-                .and_then(|http| http.request_timeout_ms)
-                .unwrap_or(5_000),
-        ),
+        Duration::from_millis(http_transport.map_or(
+            DEFAULT_SAGA_HTTP_REQUEST_TIMEOUT_MS,
+            SagaHttpTransportSettings::effective_request_timeout_ms,
+        )),
     )?;
     let (descriptors, advertised_endpoint) =
         build_managed_local_capabilities(application, settings, owner)?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(
-            http_transport
-                .and_then(|http| http.request_timeout_ms)
-                .unwrap_or(5_000),
-        ))
+        .timeout(Duration::from_millis(http_transport.map_or(
+            DEFAULT_SAGA_HTTP_REQUEST_TIMEOUT_MS,
+            SagaHttpTransportSettings::effective_request_timeout_ms,
+        )))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|error| {
