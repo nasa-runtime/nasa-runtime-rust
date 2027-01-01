@@ -167,7 +167,8 @@ pub async fn ensure_start_intent_schema_for(datasource: &str) -> anyhow::Result<
 /// 返回：聚合键可写入完整 SagaId 时成功，窄列或无法确认容量的聚合键约束阻止接流。
 async fn ensure_saga_outbox_on(connection: &mut natx_pgsql::PgConn) -> anyhow::Result<()> {
     naoutbox_pgsql::PgOutbox::ensure_schema_on_connection(connection).await?;
-    // 自定义约束可能早于应用校验拒绝合法身份。仅接纳可确认覆盖完整领域的聚合键约束。
+    // VARCHAR 调用 octet_length 时会隐式转为 TEXT，两种反解都对应同一字节约束。
+    // 其它无法证明覆盖完整 SagaId 的聚合键约束仍拒绝启动。
     let fits: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_attribute a \
          WHERE a.attrelid = to_regclass('outbox_event') AND a.attname = 'aggregate_id' \
@@ -176,7 +177,8 @@ async fn ensure_saga_outbox_on(connection: &mut natx_pgsql::PgConn) -> anyhow::R
                 AND (a.atttypmod < 0 OR a.atttypmod - 4 >= $1))) \
            AND NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid = a.attrelid \
                AND c.contype = 'c' AND a.attnum = ANY(c.conkey) \
-               AND pg_get_expr(c.conbin, c.conrelid) <> \
+               AND replace(pg_get_expr(c.conbin, c.conrelid), 'octet_length((aggregate_id)::text)', \
+                   'octet_length(aggregate_id)') <> \
                    format('((octet_length(aggregate_id) >= 1) AND (octet_length(aggregate_id) <= %s))', $1)))",
     )
     .bind(nasaga_core::OPAQUE_IDENTIFIER_MAX_BYTES as i32)

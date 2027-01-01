@@ -463,6 +463,15 @@ pub struct SagaRemoteStartRequest {
     pub payload: Option<nasaga_runtime::SagaPayload>,
 }
 
+impl SagaRemoteStartRequest {
+    /// 业务作用：提前核对可靠发起与远端共用的领域身份和正文合同，使业务事务可在写入前拒绝非法请求。
+    /// 参数说明: 无。
+    /// 返回：领域合同通过时成功；身份、定义版本、触发身份或正文无效时返回请求错误。
+    pub fn validate(&self) -> ApplicationResult<()> {
+        validate_remote_start_request(self)
+    }
+}
+
 /// 业务作用：表示远程 start 的两种可提交结论，二者都允许调用方停止重投同一请求。
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub enum SagaRemoteStartDisposition {
@@ -640,7 +649,7 @@ impl SagaRemoteClient {
         &self,
         request: &SagaRemoteStartRequest,
     ) -> ApplicationResult<SagaRemoteStartReceipt> {
-        validate_remote_start_request(request)?;
+        request.validate()?;
         match &self.transport {
             SagaRemoteClientTransport::Http(http) => {
                 let body = serde_json::to_vec(request).map_err(|error| {
@@ -958,7 +967,7 @@ impl SagaRemoteClient {
         request: &SagaRemoteStartRequest,
         traceparent: Option<&str>,
     ) -> ApplicationResult<String> {
-        validate_remote_start_request(request)?;
+        request.validate()?;
         let payload = serde_json::to_vec(request).map_err(|error| {
             saga_source_error(
                 ApplicationPhase::Running,
@@ -1020,7 +1029,8 @@ impl OutboxPublisher for SagaStartIntentPublisher {
         // 存量意图也按同一合同裁决。确定性非法意图保留原始正文和死信凭据，避免阻塞后续有效事件。
         let request: SagaRemoteStartRequest = serde_json::from_slice(&event.payload)
             .map_err(|_| OutboxPublishError::new("Saga start-intent payload is invalid"))?;
-        validate_remote_start_request(&request)
+        request
+            .validate()
             .map_err(|_| OutboxPublishError::new("Saga start-intent domain fields are invalid"))?;
         match &self.transport {
             SagaRemoteClientTransport::Http(http) => {

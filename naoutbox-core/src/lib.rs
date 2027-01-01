@@ -833,6 +833,26 @@ pub trait DurableOutboxDispatch: Send + Sync {
         .map(Some)
     }
 
+    /// 业务作用：将受管轮次的绝对期限交给后端，使数据库操作也能使用同一时间预算。
+    /// 参数说明：
+    /// - `publisher`：下游发布端。
+    /// - `channel`：对应的 lane，全表投递时为空。
+    /// - `limit`：本轮最多领取的事件数。
+    /// - `max_attempts`：有值时启用确定性死信预算。
+    /// - `_deadline`：调用方对整轮投递使用的单调时钟截止时间。
+    /// 返回：轮次报告、让路或存储错误。默认沿用投递接口，调用方负责限制外部等待。
+    async fn dispatch_round_until(
+        &self,
+        publisher: &(dyn OutboxPublisher + Sync),
+        channel: Option<&str>,
+        limit: u32,
+        max_attempts: Option<u32>,
+        _deadline: std::time::Instant,
+    ) -> Result<Option<DispatchReport>, OutboxStoreError> {
+        self.dispatch_round(publisher, channel, limit, max_attempts)
+            .await
+    }
+
     /// 业务作用：读取单个 lane 的可投递且非死信积压数。
     ///
     /// 参数说明：

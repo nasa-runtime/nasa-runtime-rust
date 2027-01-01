@@ -96,7 +96,12 @@ impl PgOutbox {
         // retention 使用独立 role 权威；只有数据库授予 claim 后才允许读取或删除治理候选。
         let claim = match tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
-            self.try_claim_owner(RETENTION_OWNER_ROLE, RETENTION_OWNER_LANE, lease_ms),
+            self.try_claim_owner(
+                RETENTION_OWNER_ROLE,
+                RETENTION_OWNER_LANE,
+                lease_ms,
+                Some(deadline),
+            ),
         )
         .await
         {

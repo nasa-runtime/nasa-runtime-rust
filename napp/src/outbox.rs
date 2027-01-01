@@ -2753,17 +2753,16 @@ async fn run_dispatch_loop(
                 max_attempts,
             } => Some(max_attempts),
         };
-        let operation = outbox.dispatch_round(
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(settings.operation_timeout_ms);
+        let operation = outbox.dispatch_round_until(
             plan.publisher.as_ref(),
             None,
             settings.batch_size,
             max_attempts,
+            deadline.into_std(),
         );
-        let outcome = tokio::time::timeout(
-            Duration::from_millis(settings.operation_timeout_ms),
-            operation,
-        )
-        .await;
+        let outcome = tokio::time::timeout_at(deadline, operation).await;
         state.rounds.fetch_add(1, Ordering::Relaxed);
         let healthy = match outcome {
             Ok(Ok(None)) => {
@@ -2783,7 +2782,11 @@ async fn run_dispatch_loop(
                     .fetch_add(report.published as u64, Ordering::Relaxed);
                 report.first_error.is_none()
             }
-            Ok(Err(_)) | Err(_) => false,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "outbox dispatch storage operation failed");
+                false
+            }
+            Err(_) => false,
         };
         let delay = if healthy {
             if let Some(health) = datasource_health.as_ref() {
@@ -2873,17 +2876,16 @@ async fn run_lane_dispatch_loop(
                 max_attempts,
             } => Some(max_attempts),
         };
-        let operation = outbox.dispatch_round(
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(settings.operation_timeout_ms);
+        let operation = outbox.dispatch_round_until(
             publisher.as_ref(),
             Some(&lane.channel),
             settings.batch_size,
             max_attempts,
+            deadline.into_std(),
         );
-        let outcome = tokio::time::timeout(
-            Duration::from_millis(settings.operation_timeout_ms),
-            operation,
-        )
-        .await;
+        let outcome = tokio::time::timeout_at(deadline, operation).await;
         state.rounds.fetch_add(1, Ordering::Relaxed);
         let healthy = match outcome {
             Ok(Ok(None)) => {
@@ -2905,7 +2907,11 @@ async fn run_lane_dispatch_loop(
                     .fetch_add(report.published as u64, Ordering::Relaxed);
                 report.first_error.is_none()
             }
-            Ok(Err(_)) | Err(_) => false,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "outbox dispatch storage operation failed");
+                false
+            }
+            Err(_) => false,
         };
         lane.healthy.store(healthy, Ordering::Relaxed);
         let delay = if healthy {

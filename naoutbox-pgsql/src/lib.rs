@@ -28,6 +28,8 @@ use tokio::sync::watch;
 
 const OWNER_LEASE_MS: i64 = 30 * 1_000;
 const PUBLISH_TIMEOUT_MS: u64 = 25 * 1_000;
+const OWNER_WRITE_BUDGET: Duration = Duration::from_millis(500);
+const POLL_BUDGET: Duration = Duration::from_secs(2);
 const CONFIRMATION_BUDGET: Duration = Duration::from_secs(3);
 const CONFIRMATION_OWNER_BUDGET: Duration = Duration::from_secs(2);
 const DEFAULT_OWNER_ROLE: &str = "dispatch-global";
@@ -969,32 +971,43 @@ struct PendingRow {
     event: OutboxEvent,
 }
 
-/// 回写期限与会话已有的超时配置共同限定服务端每条语句的等待。
-struct ConfirmationDeadline {
+/// 事务期限与会话已有的超时配置共同限定服务端每条语句的等待。
+struct TransactionBudget {
     ends_at: Instant,
     session_lock_ms: u64,
     session_statement_ms: u64,
 }
 
-impl ConfirmationDeadline {
-    /// 业务作用：取得回写事务的等待配置，保留部署方设置的更严限制。
+impl TransactionBudget {
+    /// 业务作用：从申请连接起约束事务，并保留部署方设置的更严等待限制。
     /// 参数说明：
-    /// - `transaction`：独占的确认事务。
-    /// 返回：取得事务总预算和会话上限时成功，无法确认配置时拒绝回写。
-    async fn new(transaction: &mut Transaction<'_, Postgres>) -> Result<Self, OutboxStoreError> {
-        let ends_at = Instant::now() + CONFIRMATION_BUDGET;
+    /// - `pool`：后端短事务使用的连接池。
+    /// - `ends_at`：调用方在取连接前确定的最晚结束时间。
+    /// 返回：事务与局部预算，超时或配置读取失败时释放连接并返回错误。
+    async fn begin(
+        pool: &PgPool,
+        ends_at: Instant,
+    ) -> Result<(Transaction<'static, Postgres>, Self), OutboxStoreError> {
+        let mut transaction = tokio::time::timeout_at(ends_at.into(), pool.begin())
+            .await
+            .map_err(|_| {
+                OutboxStoreError::new("outbox database transaction could not start within budget")
+            })?
+            .map_err(map_err)?;
         let (lock_ms, statement_ms): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'), \
                     (SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout')",
         )
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await
         .map_err(map_err)?;
-        Ok(Self {
+        let budget = Self {
             ends_at,
             session_lock_ms: u64::try_from(lock_ms).map_err(map_err)?,
             session_statement_ms: u64::try_from(statement_ms).map_err(map_err)?,
-        })
+        };
+        budget.apply(&mut transaction, None).await?;
+        Ok((transaction, budget))
     }
 
     /// 业务作用：按剩余预算设置服务端锁等待和语句上限，调用方取消后数据库也会自行结束等待。
@@ -1011,7 +1024,7 @@ impl ConfirmationDeadline {
         let millis = remaining.min(cap.unwrap_or(remaining)).as_millis() as u64;
         if millis == 0 {
             return Err(OutboxStoreError::new(
-                "outbox delivery confirmation budget exhausted",
+                "outbox database transaction budget exhausted",
             ));
         }
         // PostgreSQL 的零值会关闭计时器。保留更短的非零会话限制，并在后续事务恢复原配置。
@@ -1035,6 +1048,16 @@ impl ConfirmationDeadline {
     }
 }
 
+/// 业务作用：计算短事务截止时间，并收紧到调用方已设定的整轮期限。
+/// 参数说明：
+/// - `round_end`：受管、保留或轮转调用方传入的最晚时间，独立批次可省略。
+/// - `limit`：当前短事务可用的最长时间。
+/// 返回：从当前时刻起计算的局部绝对期限，且不晚于已知的整轮期限。
+fn transaction_end(round_end: Option<Instant>, limit: Duration) -> Instant {
+    let phase_end = Instant::now() + limit;
+    phase_end.min(round_end.unwrap_or(phase_end))
+}
+
 /// 数据库持久 owner claim；token 是所有结果写与清理写的 fencing 条件。
 struct OwnerClaim {
     pool: PgPool,
@@ -1042,6 +1065,7 @@ struct OwnerClaim {
     lane: String,
     owner_id: String,
     token: i64,
+    round_end: Option<Instant>,
 }
 
 impl OwnerClaim {
@@ -1052,15 +1076,21 @@ impl OwnerClaim {
     /// 返回：原权威仍有效且续租明确提交时成功，超时、身份漂移或租期不足时停止发布。
     async fn renew(&self, lease_ms: i64) -> Result<(), OutboxStoreError> {
         let publish_budget = std::time::Duration::from_millis(PUBLISH_TIMEOUT_MS);
+        let ends_at = transaction_end(self.round_end, Duration::from_secs(2));
         let renewal = async {
-            let mut transaction = self.pool.begin().await.map_err(map_err)?;
-            sqlx::query("SET LOCAL lock_timeout = '500ms'")
-                .execute(&mut *transaction)
-                .await
-                .map_err(map_err)?;
+            let (mut transaction, budget) = TransactionBudget::begin(&self.pool, ends_at).await?;
+            budget
+                .apply(&mut transaction, Some(OWNER_WRITE_BUDGET))
+                .await?;
             guard_owner_write(&mut transaction).await?;
             // 先取得 owner 行锁，再用新的数据库时钟判断原租约，不能沿用等待前计算的时间。
+            budget
+                .apply(&mut transaction, Some(OWNER_WRITE_BUDGET))
+                .await?;
             ensure_owner(&mut transaction, self).await?;
+            budget
+                .apply(&mut transaction, Some(OWNER_WRITE_BUDGET))
+                .await?;
             let renewed = sqlx::query(
                 "UPDATE outbox_dispatch_owner SET \
                  lease_until_ms = FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT + $1 \
@@ -1081,10 +1111,12 @@ impl OwnerClaim {
             }
 
             // 结算同步和延迟触发器后查实际存储的权威，影响行数不能证明租期或身份仍然有效。
+            budget.apply(&mut transaction, None).await?;
             sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
                 .execute(&mut *transaction)
                 .await
                 .map_err(map_err)?;
+            budget.apply(&mut transaction, None).await?;
             let sampled_at = tokio::time::Instant::now();
             let remaining: Option<i64> = sqlx::query_scalar(
                 "SELECT lease_until_ms - FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::BIGINT \
@@ -1105,6 +1137,7 @@ impl OwnerClaim {
                 .ok_or_else(|| {
                     OutboxStoreError::new("outbox dispatch lease cannot cover publication")
                 })?;
+            budget.apply(&mut transaction, None).await?;
             commit_transaction(transaction).await?;
             // 从发起读查询起扣除往返和提交耗时，避免刚提交就使用不足以覆盖发送的租期。
             if remaining <= sampled_at.elapsed().saturating_add(publish_budget) {
@@ -1114,7 +1147,7 @@ impl OwnerClaim {
             }
             Ok(())
         };
-        tokio::time::timeout(std::time::Duration::from_secs(2), renewal)
+        tokio::time::timeout_at(ends_at.into(), renewal)
             .await
             .map_err(|_| OutboxStoreError::new("outbox dispatch renewal timed out"))?
     }
@@ -1123,11 +1156,13 @@ impl OwnerClaim {
     ///
     /// 参数说明: 无。
     ///
-    /// 返回：仍持有相同 fencing token 时释放成功；失权或数据库失败返回错误。
+    /// 返回：同一 token 在受限预算内释放成功时返回成功，失败由原租约到期门禁兜底。
     async fn release(self) -> Result<(), OutboxStoreError> {
-        let mut transaction = self.pool.begin().await.map_err(map_err)?;
+        let ends_at = transaction_end(self.round_end, OWNER_WRITE_BUDGET);
+        let (mut transaction, budget) = TransactionBudget::begin(&self.pool, ends_at).await?;
         guard_owner_write(&mut transaction).await?;
         // 释放只作用于当前 token；已经被接管的旧实例不能缩短新 owner 的租约。
+        budget.apply(&mut transaction, None).await?;
         let released = sqlx::query(
             "UPDATE outbox_dispatch_owner SET lease_until_ms = 0 \
              WHERE owner_role COLLATE \"C\" = $1 AND lane COLLATE \"C\" = $2 \
@@ -1143,7 +1178,26 @@ impl OwnerClaim {
         if released.rows_affected() != 1 {
             return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
         }
+        budget.apply(&mut transaction, None).await?;
         commit_transaction(transaction).await
+    }
+
+    /// 业务作用：提前释放投递 owner 时保留已明确提交的确认结论。
+    /// 参数说明：
+    /// - `confirmation_committed`：本轮是否已明确提交了投递状态事务。
+    /// 返回：成功则权威已释放，失败明确区分确认已提交和没有提交确认的情况。
+    async fn release_after_dispatch(
+        self,
+        confirmation_committed: bool,
+    ) -> Result<(), OutboxStoreError> {
+        self.release().await.map_err(|error| {
+            let phase = if confirmation_committed {
+                "outbox owner release failed after delivery confirmation committed"
+            } else {
+                "outbox owner release failed"
+            };
+            OutboxStoreError::new(format!("{phase}: {}", error.reason))
+        })
     }
 }
 
@@ -1598,7 +1652,7 @@ impl PgOutbox {
     where
         P: OutboxPublisher + ?Sized,
     {
-        self.dispatch_inner(publisher, None, limit, None)
+        self.dispatch_inner(publisher, None, limit, None, None)
             .await
             .map(|report| report.unwrap_or_else(DispatchReport::empty))
     }
@@ -1620,7 +1674,7 @@ impl PgOutbox {
     where
         P: OutboxPublisher + ?Sized,
     {
-        self.dispatch_inner(publisher, None, limit, Some(max_attempts))
+        self.dispatch_inner(publisher, None, limit, Some(max_attempts), None)
             .await
             .map(|report| report.unwrap_or_else(DispatchReport::empty))
     }
@@ -1642,7 +1696,7 @@ impl PgOutbox {
     where
         P: OutboxPublisher + ?Sized,
     {
-        self.dispatch_inner(publisher, Some(channel), limit, None)
+        self.dispatch_inner(publisher, Some(channel), limit, None, None)
             .await
             .map(|report| report.unwrap_or_else(DispatchReport::empty))
     }
@@ -1666,7 +1720,7 @@ impl PgOutbox {
     where
         P: OutboxPublisher + ?Sized,
     {
-        self.dispatch_inner(publisher, Some(channel), limit, Some(max_attempts))
+        self.dispatch_inner(publisher, Some(channel), limit, Some(max_attempts), None)
             .await
             .map(|report| report.unwrap_or_else(DispatchReport::empty))
     }
@@ -1678,6 +1732,7 @@ impl PgOutbox {
     /// - `channel`：`None` 表示 global；有值表示单 lane。
     /// - `limit`：本轮最多领取的事件数。
     /// - `max_attempts`：有值时启用确定性死信预算。
+    /// - `round_end`：受管调用方传入的整轮截止时间。
     ///
     /// 返回：未取得权威或积压全被跳过时返回 None；正常轮次返回 Some 报告；失权或数据库失败返回错误。
     async fn dispatch_inner<P>(
@@ -1686,6 +1741,7 @@ impl PgOutbox {
         channel: Option<&str>,
         limit: u32,
         max_attempts: Option<u32>,
+        round_end: Option<Instant>,
     ) -> Result<Option<DispatchReport>, OutboxStoreError>
     where
         P: OutboxPublisher + ?Sized,
@@ -1710,7 +1766,10 @@ impl PgOutbox {
         };
         let lane = channel.unwrap_or(DEFAULT_CHANNEL);
         // 只有数据库原子授予 role/lane 权威后才允许读取候选，未取得 owner 的实例不能接触投递后缀。
-        let Some(claim) = self.try_claim_owner(role, lane, OWNER_LEASE_MS).await? else {
+        let Some(claim) = self
+            .try_claim_owner(role, lane, OWNER_LEASE_MS, round_end)
+            .await?
+        else {
             return Ok(None);
         };
         let Some(pending) = self.poll_pending(&claim, channel, limit).await? else {
@@ -1730,12 +1789,13 @@ impl PgOutbox {
                 .as_ref()
                 .is_some_and(|error| !error.is_transient())
         });
-        if report.published > 0 || failed.zip(failure_limit).is_some() {
+        let requires_confirmation = report.published > 0 || failed.zip(failure_limit).is_some();
+        if requires_confirmation {
             self.persist_delivery(&claim, &pending[..report.published], failed, failure_limit)
                 .await?;
         }
         // 正常轮次的全部数据库结果已经确认后再提前释放；中途取消或失权则保留租约到期门禁。
-        claim.release().await?;
+        claim.release_after_dispatch(requires_confirmation).await?;
         Ok(Some(report))
     }
 
@@ -1745,6 +1805,7 @@ impl PgOutbox {
     /// - `role`：global、lane 或 retention 等封闭执行角色。
     /// - `lane`：角色内的稳定 shard 身份。
     /// - `lease_ms`：本轮 owner 租约时长。
+    /// - `round_end`：申请连接、领取与后续操作共用的整轮截止时间。
     ///
     /// 返回：首次创建或过期接管明确提交后返回 claim；未过期 owner 存在时返回 `None`，身份不符时回滚。
     async fn try_claim_owner(
@@ -1752,12 +1813,15 @@ impl PgOutbox {
         role: &'static str,
         lane: &str,
         lease_ms: i64,
+        round_end: Option<Instant>,
     ) -> Result<Option<OwnerClaim>, OutboxStoreError> {
         let pool = natx_pgsql::pool_for_datasource(self.datasource.as_str()).map_err(map_err)?;
         let owner_id = uuid::Uuid::new_v4().to_string();
         // 独立入口也必须守住身份。旧索引或触发器可能改写领取目标，核实后才能提交并发布权威。
-        let mut transaction = pool.begin().await.map_err(map_err)?;
+        let (mut transaction, budget) =
+            TransactionBudget::begin(&pool, transaction_end(round_end, OWNER_WRITE_BUDGET)).await?;
         guard_owner_write(&mut transaction).await?;
+        budget.apply(&mut transaction, None).await?;
         let claimed: Option<(String, String, String, i64)> = sqlx::query_as(
             "INSERT INTO outbox_dispatch_owner \
              (owner_role, lane, owner_id, fencing_token, lease_until_ms) \
@@ -1777,6 +1841,7 @@ impl PgOutbox {
         .await
         .map_err(map_err)?;
         let Some((stored_role, stored_lane, stored_owner, token)) = claimed else {
+            budget.apply(&mut transaction, None).await?;
             commit_transaction(transaction).await?;
             return Ok(None);
         };
@@ -1792,13 +1857,17 @@ impl PgOutbox {
             lane: lane.to_string(),
             owner_id,
             token,
+            round_end,
         };
         // 同步或延迟触发器都可能再次改动已返回的行，提交前复验实际存续的租约。
+        budget.apply(&mut transaction, None).await?;
         sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
             .execute(&mut *transaction)
             .await
             .map_err(map_err)?;
+        budget.apply(&mut transaction, None).await?;
         ensure_owner(&mut transaction, &claim).await?;
+        budget.apply(&mut transaction, None).await?;
         commit_transaction(transaction).await?;
         Ok(Some(claim))
     }
@@ -1817,9 +1886,12 @@ impl PgOutbox {
         channel: Option<&str>,
         limit: u32,
     ) -> Result<Option<Vec<PendingRow>>, OutboxStoreError> {
-        let mut transaction = claim.pool.begin().await.map_err(map_err)?;
+        let (mut transaction, budget) =
+            TransactionBudget::begin(&claim.pool, transaction_end(claim.round_end, POLL_BUDGET))
+                .await?;
         // 候选读取前先锁定并复验 owner 行，失权实例不能领取新的外部副作用工作。
         ensure_owner(&mut transaction, claim).await?;
+        budget.apply(&mut transaction, None).await?;
         let dead_guard = if event_has_dead_time(&mut transaction).await? {
             " AND e.dead_at_ms IS NULL"
         } else {
@@ -1845,6 +1917,7 @@ impl PgOutbox {
                    ON h.id = l.id AND h.event_id = l.event_id COLLATE \"C\" WHERE l.id IS NULL) \
              ORDER BY id, event_id COLLATE \"C\"",
         );
+        budget.apply(&mut transaction, None).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(channel)
             .bind(i64::from(limit))
@@ -1874,6 +1947,7 @@ impl PgOutbox {
             ));
         }
         let pending_was_skipped: bool = if rows.is_empty() {
+            budget.apply(&mut transaction, None).await?;
             // 普通读取不会等待事件行锁，可以区分真正没有待投递事件和本轮无法接管积压。
             sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM outbox_event WHERE NOT dispatched AND NOT dead \
@@ -1886,6 +1960,7 @@ impl PgOutbox {
         } else {
             false
         };
+        budget.apply(&mut transaction, None).await?;
         commit_transaction(transaction).await?;
         if pending_was_skipped {
             return Ok(None);
@@ -1908,9 +1983,20 @@ impl PgOutbox {
         failed: Option<&PendingRow>,
         failure_limit: Option<u32>,
     ) -> Result<(), OutboxStoreError> {
-        let mut transaction = claim.pool.begin().await.map_err(map_err)?;
+        let (mut transaction, budget) = TransactionBudget::begin(
+            &claim.pool,
+            transaction_end(claim.round_end, CONFIRMATION_BUDGET),
+        )
+        .await?;
         let result = self
-            .write_delivery(&mut transaction, claim, confirmed, failed, failure_limit)
+            .write_delivery(
+                &mut transaction,
+                budget,
+                claim,
+                confirmed,
+                failed,
+                failure_limit,
+            )
             .await;
         match result {
             Ok(()) => commit_transaction(transaction).await,
@@ -1925,6 +2011,7 @@ impl PgOutbox {
     /// 业务作用：在授权范围与确认预算内核对并写入投递状态、配额和可见终态时间。
     /// 参数说明：
     /// - `transaction`：由投递端独占的确认事务。
+    /// - `deadline`：从申请连接开始计时的剩余事务预算。
     /// - `claim`：持有本次投递权威的租约。
     /// - `confirmed`：已取得成功回执的连续前缀。
     /// - `failed`：本轮首个失败事件。
@@ -1933,12 +2020,12 @@ impl PgOutbox {
     async fn write_delivery(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
+        mut deadline: TransactionBudget,
         claim: &OwnerClaim,
         confirmed: &[PendingRow],
         failed: Option<&PendingRow>,
         failure_limit: Option<u32>,
     ) -> Result<(), OutboxStoreError> {
-        let mut deadline = ConfirmationDeadline::new(transaction).await?;
         // 网络调用期间租约可能已转移，先用服务端等待上限锁定 owner，再用数据库时钟核对原持有者。
         deadline
             .apply(transaction, Some(CONFIRMATION_OWNER_BUDGET))
@@ -1946,7 +2033,9 @@ impl PgOutbox {
         ensure_owner(transaction, claim).await?;
         let sampled_at = Instant::now();
         let remaining = owner_remaining_ms(transaction, claim).await?;
-        deadline.ends_at = deadline.ends_at.min(sampled_at + remaining);
+        deadline.ends_at = deadline
+            .ends_at
+            .min(sampled_at + remaining.min(CONFIRMATION_BUDGET));
         let mut quotas = BTreeMap::new();
         let mut updates = Vec::with_capacity(confirmed.len() + usize::from(failed.is_some()));
         for (row, dispatched) in confirmed
@@ -2573,12 +2662,8 @@ where
     for event in events {
         // 发布是不可回滚的外部副作用；每条发送前先确认权威仍有效，避免租约到期后的旧实例继续推进后缀。
         claim.renew(OWNER_LEASE_MS).await?;
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(PUBLISH_TIMEOUT_MS),
-            publisher.publish(event),
-        )
-        .await
-        {
+        let ends_at = transaction_end(claim.round_end, Duration::from_millis(PUBLISH_TIMEOUT_MS));
+        match tokio::time::timeout_at(ends_at.into(), publisher.publish(event)).await {
             Ok(Ok(())) => published += 1,
             Ok(Err(error)) => {
                 first_error = Some(error);
@@ -2736,7 +2821,27 @@ impl DurableOutboxDispatch for PgOutbox {
         limit: u32,
         max_attempts: Option<u32>,
     ) -> Result<Option<DispatchReport>, OutboxStoreError> {
-        self.dispatch_inner(publisher, channel, limit, max_attempts)
+        self.dispatch_inner(publisher, channel, limit, max_attempts, None)
+            .await
+    }
+
+    /// 业务作用：以受管轮次的截止时间限制 PostgreSQL 侧领取、读出、续租、确认及释放。
+    /// 参数说明：
+    /// - `publisher`：下游接收端。
+    /// - `channel`：独立 lane，全表投递时为空。
+    /// - `limit`：本轮最大领取数。
+    /// - `max_attempts`：启用死信时的失败预算。
+    /// - `deadline`：整轮操作的最晚时间。
+    /// 返回：实际轮次报告、竞争让路或限时存储错误。
+    async fn dispatch_round_until(
+        &self,
+        publisher: &(dyn OutboxPublisher + Sync),
+        channel: Option<&str>,
+        limit: u32,
+        max_attempts: Option<u32>,
+        deadline: Instant,
+    ) -> Result<Option<DispatchReport>, OutboxStoreError> {
+        self.dispatch_inner(publisher, channel, limit, max_attempts, Some(deadline))
             .await
     }
 

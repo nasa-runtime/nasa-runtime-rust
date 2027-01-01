@@ -321,7 +321,56 @@ async fn ensure_saga_outbox_on(connection: &mut natx::Conn) -> anyhow::Result<()
         aggregate_fits,
         "outbox_event.aggregate_id must be utf8mb4 VARCHAR(256) or wider for Saga identities"
     );
+    // 自定义旧表可能在扩列后继续执行原长度约束，必须按所有生效 CHECK 复验可明确识别的上限。
+    let checks: Vec<String> = sqlx::query_scalar(
+        "SELECT c.CHECK_CLAUSE FROM information_schema.TABLE_CONSTRAINTS t \
+         JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA = t.CONSTRAINT_SCHEMA \
+              AND c.CONSTRAINT_NAME = t.CONSTRAINT_NAME \
+         WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'outbox_event' \
+              AND t.CONSTRAINT_TYPE = 'CHECK' AND t.ENFORCED = 'YES'",
+    )
+    .fetch_all(connection.as_mut())
+    .await?;
+    anyhow::ensure!(
+        !checks.iter().any(|check| aggregate_check_upper_limit(check)
+            .is_some_and(|limit| limit < nasaga_core::OPAQUE_IDENTIFIER_MAX_BYTES)),
+        "outbox_event.aggregate_id has an enforced CHECK below the 256-byte Saga identity limit; migrate the CHECK before startup"
+    );
     Ok(())
+}
+
+/// 业务作用：识别存量聚合键直接采用的常见长度上限，避免扩列后仍接收无法入库的 SagaId。
+/// 参数说明：
+/// - `clause`：MySQL 目录中反解的已启用 CHECK。
+/// 返回：明确的单列长度范围或上限返回数值，复合表达式由部署方核对。
+fn aggregate_check_upper_limit(clause: &str) -> Option<usize> {
+    let clause: String = clause
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && !matches!(ch, '`' | '(' | ')'))
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    for function in ["octet_length", "length", "char_length", "character_length"] {
+        let Some(clause) = clause
+            .strip_prefix(function)
+            .and_then(|clause| clause.strip_prefix("aggregate_id"))
+        else {
+            continue;
+        };
+        // 字符与字节的合同均须接受 256 个 ASCII 字符，因此两类窄上限都能明确拒绝。
+        if let Some(bound) = clause
+            .strip_prefix("between1and")
+            .or_else(|| clause.strip_prefix("<="))
+        {
+            return bound.parse().ok();
+        }
+        if let Some(bound) = clause.strip_prefix('<') {
+            return bound
+                .parse::<usize>()
+                .ok()
+                .map(|bound| bound.saturating_sub(1));
+        }
+    }
+    None
 }
 
 /// 业务作用：在角色事务域中建立跨副本共享的 HTTP nonce 一次性裁决表。

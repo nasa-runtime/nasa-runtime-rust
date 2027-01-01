@@ -7,7 +7,7 @@ use crate::{
     PgOutbox, DEFAULT_CHANNEL, DEFAULT_OWNER_ROLE, OWNER_LEASE_MS,
 };
 use naoutbox_core::DispatchReport;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 单一派发任务的有界轮转位置；不保存正文，不授予数据库或节点控制权。
 #[derive(Default)]
@@ -58,9 +58,10 @@ impl PgOutbox {
                 "dispatcher cannot run inside an ambient transaction",
             ));
         }
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            self.aggregate_round(publisher, cursor, max_payload_bytes),
+        let deadline = Instant::now() + Duration::from_secs(30);
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.aggregate_round(publisher, cursor, max_payload_bytes, deadline),
         )
         .await
         .map_err(|_| OutboxStoreError::new("aggregate dispatch deadline exceeded"))?
@@ -72,6 +73,7 @@ impl PgOutbox {
     /// - `publisher`：当前轮次的真实发布端。
     /// - `cursor`：成功读取候选后才能推进的非权威本地位置。
     /// - `max_payload_bytes`：已校验的正文读取预算。
+    /// - `deadline`：轮转、投递和回写共同使用的时间期限。
     ///
     /// 返回：正常轮次先确认明确成功行再释放owner；未知数据库结果保留租约到期门。
     async fn aggregate_round<P>(
@@ -79,13 +81,19 @@ impl PgOutbox {
         publisher: &P,
         cursor: &mut AggregateCursor,
         max_payload_bytes: usize,
+        deadline: Instant,
     ) -> Result<DispatchReport, OutboxStoreError>
     where
         P: OutboxPublisher + ?Sized,
     {
         // 与旧global派发共用同一租约，新增读取策略不能绕过原派发器的数据库权威。
         let Some(claim) = self
-            .try_claim_owner(DEFAULT_OWNER_ROLE, DEFAULT_CHANNEL, OWNER_LEASE_MS)
+            .try_claim_owner(
+                DEFAULT_OWNER_ROLE,
+                DEFAULT_CHANNEL,
+                OWNER_LEASE_MS,
+                Some(deadline),
+            )
             .await?
         else {
             return Ok(empty_report());
@@ -116,7 +124,7 @@ impl PgOutbox {
                 report
             }
         };
-        claim.release().await?;
+        claim.release_after_dispatch(report.published > 0).await?;
         Ok(report)
     }
 }
