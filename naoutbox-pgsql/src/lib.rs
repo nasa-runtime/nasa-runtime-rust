@@ -28,6 +28,7 @@ const OWNER_LEASE_MS: i64 = 30 * 1_000;
 const PUBLISH_TIMEOUT_MS: u64 = 25 * 1_000;
 const DEFAULT_OWNER_ROLE: &str = "dispatch-global";
 const LANE_OWNER_ROLE: &str = "dispatch-lane";
+const MAX_EVENT_ID_BYTES: usize = 128;
 
 const CREATE_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS outbox_event (
@@ -313,7 +314,8 @@ pub async fn verify_outbox_event_schema_for(
 ) -> Result<(), OutboxStoreError> {
     let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
-    verify_outbox_event_schema_on(connection.as_mut(), None, false).await
+    verify_outbox_event_schema_on(connection.as_mut(), None, false, DEFAULT_CHANNEL.len()).await?;
+    Ok(())
 }
 
 /// 业务作用：在首次全局发布前核验事件结构、owner 和可表示的失败预算。
@@ -350,7 +352,19 @@ pub async fn verify_outbox_dispatch_schema_for_lanes(
     let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
     let connection = connection.as_mut();
-    verify_outbox_event_schema_on(connection, max_attempts, retention.is_some()).await?;
+    let lane_width = lanes
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .max()
+        .unwrap_or(0);
+    let event_id_capacity = verify_outbox_event_schema_on(
+        connection,
+        max_attempts,
+        retention.is_some(),
+        lane_width.max(DEFAULT_CHANNEL.len()),
+    )
+    .await?;
     // 投递必须先领取 owner。缺少租约或 fencing 列时不能通过就绪门禁。
     verify_columns(
         connection,
@@ -382,10 +396,7 @@ pub async fn verify_outbox_dispatch_schema_for_lanes(
     }
     let (role_width, lane_width) = match lanes {
         None => (DEFAULT_OWNER_ROLE.len(), DEFAULT_CHANNEL.len()),
-        Some(lanes) => (
-            LANE_OWNER_ROLE.len(),
-            lanes.iter().map(String::len).max().unwrap_or(0),
-        ),
+        Some(_) => (LANE_OWNER_ROLE.len(), lane_width),
     };
     let (role_width, lane_width) = if retention.is_some() {
         (
@@ -435,17 +446,61 @@ pub async fn verify_outbox_dispatch_schema_for_lanes(
             "outbox_dispatch_owner requires an immediate unique index on (owner_role, lane)",
         ));
     }
-    if retention.is_some_and(|policy| policy.delete_dead) {
+    if let Some(policy) = retention.filter(|policy| policy.delete_dead) {
         // 删除死信必须在同一事务留下批准与归档凭据，不能在首次处置时才发现缺表。
-        verify_columns(
+        verify_dead_disposal_schema_on(
             connection,
-            "outbox_dead_disposal",
-            &["event_id", "approval", "receipt_event_id", "disposed_at_ms"],
+            event_id_capacity,
+            policy
+                .dead_approval
+                .as_deref()
+                .map_or(0, |approval| approval.chars().count()),
         )
         .await?;
-        verify_single_column_unique(connection, "outbox_dead_disposal", "event_id").await?;
     }
     Ok(())
+}
+
+/// 业务作用：核对死信处置账目能承载源事件身份、已批准的清理策略和 epoch 毫秒时间。
+///
+/// 参数说明：
+/// - `connection`：投递和死信清理共用的数据源连接。
+/// - `event_id_capacity`：源表按存储和写入合同允许的事件 ID 宽度。
+/// - `approval_width`：当前清理策略的实际批准字符数。
+///
+/// 返回：列均可写、容量足够且事件 ID 唯一时成功，结构不符时拒绝接流。
+async fn verify_dead_disposal_schema_on(
+    connection: &mut PgConnection,
+    event_id_capacity: i32,
+    approval_width: usize,
+) -> Result<(), OutboxStoreError> {
+    verify_columns(
+        connection,
+        "outbox_dead_disposal",
+        &["event_id", "approval", "receipt_event_id", "disposed_at_ms"],
+    )
+    .await?;
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT attname::text FROM pg_attribute WHERE attrelid = to_regclass('outbox_dead_disposal') \
+         AND NOT attisdropped AND attnotnull AND attgenerated = '' AND attidentity = '' \
+         AND ((attname = 'disposed_at_ms' AND atttypid = 'bigint'::regtype) \
+              OR (attname IN ('event_id','receipt_event_id','approval') AND (atttypid = 'text'::regtype \
+               OR (atttypid = 'varchar'::regtype AND (atttypmod < 0 OR atttypmod - 4 >= \
+                   CASE attname WHEN 'approval' THEN $1 ELSE $2 END)))))",
+    )
+    .bind(i32::try_from(approval_width).unwrap_or(i32::MAX))
+    .bind(event_id_capacity)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    for column in ["event_id", "receipt_event_id", "approval", "disposed_at_ms"] {
+        if !columns.iter().any(|name| name == column) {
+            return Err(OutboxStoreError::new(format!(
+                "outbox_dead_disposal.{column} cannot represent the configured disposal facts",
+            )));
+        }
+    }
+    verify_single_column_unique(connection, "outbox_dead_disposal", "event_id").await
 }
 
 /// 业务作用：检查事件或处置记录以完整单列键唯一存储，防止回表扩张或隐藏冲突历史。
@@ -523,13 +578,15 @@ async fn verify_columns(
 /// - `connection`：当前数据源的独占会话。
 /// - `max_attempts`：启用死信时允许的最大失败次数。
 /// - `retention`：保留清理即便只删除成功行也需要解析两种终态时间。
+/// - `channel_width`：当前写入路径使用的最大通道长度，包含默认通道。
 ///
-/// 返回：通用列和可选列符合计划时成功，依赖缺失或无法核实时返回脱敏错误。
+/// 返回：结构符合计划时返回事件 ID 的有效容量，依赖缺失或无法核实时返回脱敏错误。
 async fn verify_outbox_event_schema_on(
     connection: &mut PgConnection,
     max_attempts: Option<u32>,
     retention: bool,
-) -> Result<(), OutboxStoreError> {
+    channel_width: usize,
+) -> Result<i32, OutboxStoreError> {
     // 全局通道也显式写入 channel，缺少身份或投递列时不能放行首笔业务写入。
     verify_columns(
         connection,
@@ -555,8 +612,9 @@ async fn verify_outbox_event_schema_on(
     // 冲突仲裁必须覆盖完整 event_id 且立即生效，约束或索引改名不影响该合同。
     verify_single_column_unique(connection, "outbox_event", "event_id").await?;
     verify_single_column_unique(connection, "outbox_event", "id").await?;
-    let readable: Vec<String> = sqlx::query_scalar(
-        "SELECT attname::text FROM pg_attribute WHERE attrelid = to_regclass('outbox_event') \
+    let readable: Vec<(String, Option<i32>)> = sqlx::query_as(
+        "SELECT attname::text, CASE WHEN atttypid = 'varchar'::regtype AND atttypmod >= 4 THEN atttypmod - 4 END \
+         FROM pg_attribute WHERE attrelid = to_regclass('outbox_event') \
          AND NOT attisdropped AND attnotnull AND attgenerated = '' AND attidentity = '' \
          AND ((attname IN ('event_id','aggregate_type','aggregate_id','event_type','tenant','channel') \
                AND atttypid IN ('text'::regtype, 'varchar'::regtype)) \
@@ -578,11 +636,31 @@ async fn verify_outbox_event_schema_on(
         "dead",
         "payload",
     ] {
-        if !readable.iter().any(|name| name == column) {
+        if !readable.iter().any(|(name, _)| name == column) {
             return Err(OutboxStoreError::new(format!(
                 "outbox_event.{column} must be writable, non-null and match its dispatch type",
             )));
         }
+    }
+    let event_id_capacity = readable
+        .iter()
+        .find(|(name, _)| name == "event_id")
+        .and_then(|(_, width)| *width)
+        .unwrap_or(MAX_EVENT_ID_BYTES as i32)
+        .min(MAX_EVENT_ID_BYTES as i32);
+    if event_id_capacity < uuid::fmt::Hyphenated::LENGTH as i32 {
+        return Err(OutboxStoreError::new(
+            "outbox_event.event_id must have room for a 36-character UUID",
+        ));
+    }
+    let channel_capacity = readable
+        .iter()
+        .find(|(name, _)| name == "channel")
+        .and_then(|(_, width)| *width);
+    if channel_capacity.is_some_and(|width| (width as usize) < channel_width) {
+        return Err(OutboxStoreError::new(
+            "outbox_event.channel cannot store the enabled channel names",
+        ));
     }
     // INTEGER 旧库只接受能表示的预算，大阈值必须先扩列，避免队头永久溢出。
     let (counter, id, created_at, dispatched_at, dead_time, traceparent): (
@@ -645,7 +723,7 @@ async fn verify_outbox_event_schema_on(
             "outbox_event.dead_at_ms must be a writable nullable BIGINT when present or required by policy",
         ));
     }
-    Ok(())
+    Ok(event_id_capacity)
 }
 
 /// 业务作用：在默认 PostgreSQL datasource 上校验租户配额账本与初始化状态。
@@ -671,7 +749,7 @@ pub async fn verify_outbox_tenant_quota_schema_for(
     }
     let datasource = natx_pgsql::DatasourceRef::new(datasource).map_err(map_err)?;
     let mut connection = natx_pgsql::conn_for(&datasource).await.map_err(map_err)?;
-    verify_outbox_event_schema_on(connection.as_mut(), None, false).await?;
+    verify_outbox_event_schema_on(connection.as_mut(), None, false, DEFAULT_CHANNEL.len()).await?;
     verify_columns(
         connection.as_mut(),
         "outbox_tenant_quota",
@@ -1923,7 +2001,7 @@ async fn commit_transaction(
 /// 返回：身份、路由字段与 trace context 合法时成功；否则在数据库 I/O 前返回脱敏错误。
 fn validate_event(event: &OutboxEvent) -> Result<(), OutboxStoreError> {
     for value in [
-        (&event.event_id, 128_usize),
+        (&event.event_id, MAX_EVENT_ID_BYTES),
         (&event.aggregate_type, 128),
         (&event.aggregate_id, 190),
         (&event.event_type, 128),

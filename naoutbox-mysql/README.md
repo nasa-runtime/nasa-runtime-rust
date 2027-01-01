@@ -17,6 +17,13 @@ Ready 会核对当前库的事件表引擎，无法确认时拒绝继续。业�
 只为实际删除的死信写入和复验处置凭据。已有归档须通过 `receipt_for_event` 核对完整内容，已有处置
 凭据有冲突时保留源行。事件 ID、聚合类型、聚合 ID、事件类型、租户和通道使用字符列，
 `traceparent` 使用可空字符列。二进制列无法按投递所需的字符串类型解码，自举和 Ready 会拒绝此结构。
+`payload` 使用 `VARBINARY` 或 `BLOB` 系列列，保留正文的全部字节。按正文上限选择容量，定长
+`BINARY` 会填充短值，字符、JSON 和数值列会引入编码或转换约束。
+
+`dispatched` 和 `dead` 的有效值为 0、1，同一事件最多置位一个。未知状态会阻止积压探测和领取。
+Ready 还会核对旧表中可空但实际读取必需的列，发现 NULL 时拒绝接流，干净的旧表仍可启动。
+升级时先停止写入和投递，按事件 ID 核对已确认发布、历史失败和死信事实，再补齐缺失值并加 `NOT NULL`。
+从未记录的状态或次数须先完成对账，不能将 NULL 直接归为未投递或零次失败。
 
 新事件的 INSERT 显式设置 `dispatched=0`、`dead=0`、`attempts=0` 和 `dispatched_at=NULL`。
 所有追加都写入 `channel`，未分片时使用 `global`。普通追加不依赖死信时间列，已提供 `dead_at`
@@ -62,8 +69,11 @@ async fn create_order(order_id: i64) -> anyhow::Result<()> {
 独立运行者可以调用 `verify_outbox_dispatch_schema_for` 完成相同的事件表核验。
 启用死信删除时，Ready 额外检查同库的 InnoDB 处置基表及其完整 `event_id` 单列唯一索引。
 新库可直接使用 `outbox_schema.up.sql`，已有 `dead_at` 的旧库可独立应用 `outbox_dead_disposal.up.sql`。
-清理事务再次核对实际引擎及处置结构。所有关联写入完成后，同一 `event_id` 必须已离开源表，
-对应死信的批准与收据必须精确匹配。触发器写回源事件或留下冲突凭据时回滚该批删除。
+处置表的 `event_id` 和 `receipt_event_id` 均须容纳源表事件 ID 的声明宽度。清理事务再次核对实际
+引擎及处置结构，并在删除前锁定本批源事件。所有关联写入结束后逐项核对，已删除的事件必须离开
+源表且具备所需凭据，未处置的锁定候选应仍存在。触发器重插事件、连带删除未处置候选或留下冲突
+凭据都会回滚该批删除。投递回写从同库取得符合列精度的终态时刻，最终回读不一致时回滚，以免
+错误终态时刻提前消耗保留期。保留清理仍对秒级历史值留出保守余量。
 
 Application 服务声明 `#[nasa::application("outbox")]`，并在启动钩子提交
 `OutboxApplicationPlan::new(publisher)` 后，由组件持续投递、退避、发布 readiness 和反向停机。Saga

@@ -13,7 +13,7 @@
 //!   语句超时或超出时间预算即停止本轮并弃用连接——未提交的事务随断连回滚,轮次返回后
 //!   不存在迟到提交的未决副作用;绝不无上限 DELETE 或反复全表扫描。
 
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 
 use naoutbox_core::{
     confirm_archive_receipt, OutboxArchive, OutboxEvent, OutboxRetentionPolicy,
@@ -781,6 +781,12 @@ async fn delete_candidates_committed(
             verify_dead_disposal_schema_on(connection).await
         });
     }
+    let event_ids: Vec<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.event.event_id.as_str())
+        .collect();
+    // 在任何触发器可能改写事件前按主键顺序锁住本批身份，记录归档期间已消失的候选。
+    let locked = before_commit!(deadline, lock_retention_events(connection, &event_ids));
     let sql = format!(
         "DELETE FROM outbox_event WHERE id = ? AND {} \
          AND CAST(UNIX_TIMESTAMP({}) * 1000000 AS SIGNED) = ? \
@@ -795,9 +801,13 @@ async fn delete_candidates_committed(
         window.eligibility(),
         window.time_column,
     );
-    let mut deleted = Vec::with_capacity(candidates.len());
+    let mut deleted = HashSet::with_capacity(candidates.len());
     for candidate in candidates {
-        // 归档期间没有持有事件行锁。删除谓词锁住当前行，并以同一终态、时间和内容核对归档事实。
+        let event_id = candidate.event.event_id.as_str();
+        if !locked.contains(event_id) {
+            continue;
+        }
+        // 已锁的候选也可能在归档期间改变；只有完整终态和内容仍一致才能删除。
         let result = before_commit!(deadline, async {
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(candidate.id)
@@ -824,8 +834,7 @@ async fn delete_candidates_committed(
                 "outbox retention event identity is ambiguous",
             ));
         }
-        let event_id = candidate.event.event_id.as_str();
-        deleted.push(event_id);
+        deleted.insert(event_id);
         if let Some(approval) = approval {
             // 保留既有处置账目的原始批准与收据，冲突时回滚源行删除和本批的其它写入。
             match before_commit!(deadline, disposal_matches(connection, event_id, approval)) {
@@ -856,19 +865,21 @@ async fn delete_candidates_committed(
             }
         }
     }
-    // 所有关联写入完成后锁定复查，触发器即使换用新的行主键也不能让同一事件重回队列。
-    for event_id in &deleted {
-        let source: Option<i64> = before_commit!(deadline, async {
-            sqlx::query_scalar(
-                "SELECT 1 FROM outbox_event WHERE event_id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) LIMIT 1 FOR UPDATE",
-            )
-            .bind(event_id)
-            .bind(event_id)
-            .fetch_optional(&mut *connection)
-            .await
-            .map_err(map_delete_err)
-        });
-        if source.is_some() {
+    // 检查整份锁定集合，区分本批删除、触发器写回和触发器连带删除未处置候选。
+    let remaining = before_commit!(deadline, lock_retention_events(connection, &event_ids));
+    for event_id in event_ids {
+        if !locked.contains(event_id) {
+            continue;
+        }
+        if !deleted.contains(event_id) {
+            if !remaining.contains(event_id) {
+                return Err(OutboxStoreError::new(
+                    "outbox retention candidate disappeared without disposal in the current batch",
+                ));
+            }
+            continue;
+        }
+        if remaining.contains(event_id) {
             return Err(OutboxStoreError::new(
                 "outbox retention event still exists after deletion",
             ));
@@ -892,6 +903,36 @@ async fn delete_candidates_committed(
         .await
         .map_err(map_commit_err)?;
     Ok(TxOutcome::Committed(deleted.len() as u64))
+}
+
+/// 业务作用：用事务内当前读锁定本批事件，按稳定事件 ID 返回仍在源表的事实。
+///
+/// 参数说明：
+/// - `connection`：最终删除使用的事务连接。
+/// - `event_ids`：本批归档候选的稳定身份。
+///
+/// 返回：仍存在的精确身份集合，锁竞争或存储错误时拒绝推进清理。
+async fn lock_retention_events(
+    connection: &mut MySqlConnection,
+    event_ids: &[&str],
+) -> Result<HashSet<String>, OutboxStoreError> {
+    if event_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut query =
+        sqlx::QueryBuilder::<MySql>::new("SELECT event_id FROM outbox_event WHERE event_id IN (");
+    let mut identities = query.separated(", ");
+    for event_id in event_ids {
+        identities.push_bind(event_id);
+    }
+    query.push(") ORDER BY id FOR UPDATE");
+    let rows = query
+        .build_query_scalar::<String>()
+        .fetch_all(connection)
+        .await
+        .map_err(map_delete_err)?;
+    // 调用方以原字节判断集合成员，索引因排序规则返回的近似身份不能授权处置。
+    Ok(rows.into_iter().collect())
 }
 
 /// 业务作用：锁定死信处置记录，并按完整字节复核事件身份、批准和收据。

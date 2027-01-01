@@ -3,7 +3,7 @@
 //! retention 使用独立数据库 owner 行，不持有 dispatcher owner。候选读取和删除都复验 fencing；
 //! 待投递行被 SQL 条件结构性排除，死信删除还要求独立批准与归档收据。
 
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 
 use naoutbox_core::{
     confirm_archive_receipt, ArchiveReceipt, OutboxArchive, OutboxRetentionPolicy,
@@ -461,9 +461,19 @@ async fn delete_and_verify(
     candidates: &[RetentionCandidate],
     receipts: &[Option<ArchiveReceipt>],
 ) -> Result<Vec<bool>, OutboxStoreError> {
+    let event_ids: Vec<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.row.event.event_id.as_str())
+        .collect();
+    // 删除前锁住整个批次，发布在归档窗口中的变化和本事务触发的连带删除必须分别判定。
+    let locked = lock_retention_events(connection, &event_ids).await?;
     let mut deleted = Vec::with_capacity(candidates.len());
     let mut disposals = Vec::new();
     for (candidate, receipt) in candidates.iter().zip(receipts) {
+        if !locked.contains(candidate.row.event.event_id.as_str()) {
+            deleted.push(false);
+            continue;
+        }
         let (terminal_predicate, min_age) = match candidate.kind {
             CandidateKind::Dispatched => (
                 "dispatched AND NOT dead AND dispatched_at_ms = $3 AND dispatched_at_ms <= $4",
@@ -554,21 +564,21 @@ async fn delete_and_verify(
         .execute(&mut *connection)
         .await
         .map_err(map_delete_error)?;
-    // 结算触发器后按稳定事件身份复查，被换用新主键插回的行同样阻止提交。
-    for (candidate, was_deleted) in candidates.iter().zip(&deleted) {
-        if !was_deleted {
+    // 结算触发器后复查整个锁定集合；换主键的重插和未单独处置的删除都阻止提交。
+    let remaining = lock_retention_events(connection, &event_ids).await?;
+    for (index, event_id) in event_ids.iter().enumerate() {
+        if !locked.contains(*event_id) {
             continue;
         }
-        let source: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM outbox_event WHERE event_id COLLATE \"C\" = $1 LIMIT 1 FOR UPDATE",
-        )
-        .bind(&candidate.row.event.event_id)
-        .fetch_optional(&mut *connection)
-        .await
-        .map_err(map_delete_error)?;
-        if source.is_some() {
+        let was_deleted = deleted.get(index).copied().unwrap_or(false);
+        if was_deleted && remaining.contains(*event_id) {
             return Err(OutboxStoreError::new(
                 "outbox retention event still exists after deletion",
+            ));
+        }
+        if !was_deleted && !remaining.contains(*event_id) {
+            return Err(OutboxStoreError::new(
+                "outbox retention candidate disappeared without disposal in the current batch",
             ));
         }
     }
@@ -580,6 +590,27 @@ async fn delete_and_verify(
         }
     }
     Ok(deleted)
+}
+
+/// 业务作用：按主键顺序锁定本批事件，核对稳定身份是否仍保存在源表。
+///
+/// 参数说明：
+/// - `connection`：持有清理 owner 的最终写入事务。
+/// - `event_ids`：本轮选中的稳定事件身份。
+///
+/// 返回：按原字节匹配的源表身份集合，数据库错误或锁竞争会停止清理。
+async fn lock_retention_events(
+    connection: &mut sqlx::PgConnection,
+    event_ids: &[&str],
+) -> Result<HashSet<String>, OutboxStoreError> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT event_id FROM outbox_event WHERE event_id COLLATE \"C\" = ANY($1::text[]) ORDER BY id FOR UPDATE",
+    )
+    .bind(event_ids)
+    .fetch_all(connection)
+    .await
+    .map_err(map_delete_error)?;
+    Ok(rows.into_iter().collect())
 }
 
 /// 业务作用：锁定并逐字核对死信处置账目的身份、批准和收据。

@@ -292,7 +292,7 @@ pub async fn verify_outbox_dead_letter_schema_for(
 /// - `max_attempts`：死信阈值，Block 策略传 None。
 /// - `delete_dead`：保留策略是否删除已处置的死信。
 ///
-/// 返回：所选路径的列、计数容量及处置表满足要求时成功，结构不符时给出迁移提示。
+/// 返回：所选路径结构可用且存量事件可判定、可读取时成功，否则返回脱敏的部署错误。
 pub async fn verify_outbox_dispatch_schema_for(
     datasource: impl AsRef<str>,
     max_attempts: Option<u32>,
@@ -339,6 +339,102 @@ pub async fn verify_outbox_dispatch_schema_for(
                 "outbox_event.attempts cannot represent the retry budget (run outbox_attempts_capacity.up.sql)",
             ));
         }
+    }
+    verify_event_flags_on(conn.as_mut(), None).await?;
+    verify_nullable_event_data_on(conn.as_mut()).await?;
+    Ok(())
+}
+
+/// 业务作用：在积压计数和领取前识别会被待投递谓词静默排除的非法状态。
+///
+/// 参数说明：
+/// - `connection`：读取实际事件表的同库连接。
+/// - `channel`：当前 lane，None 核对全表。
+///
+/// 返回：状态始终可判定时成功，NULL、超出布尔范围或相互矛盾的标记阻止投递并提示核对历史。
+async fn verify_event_flags_on(
+    connection: &mut MySqlConnection,
+    channel: Option<&str>,
+) -> Result<(), OutboxStoreError> {
+    // 全局探测先于结构校验，保持它不依赖通道列，让缺列诊断由验表给出。
+    let scope = if channel.is_some() {
+        " AND channel = ?"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM outbox_event WHERE (dispatched IS NULL OR dispatched < 0 OR dispatched > 1){scope}) \
+             OR EXISTS (SELECT 1 FROM outbox_event WHERE (dead IS NULL OR dead < 0 OR dead > 1){scope}) \
+             OR EXISTS (SELECT 1 FROM outbox_event WHERE dispatched = 1 AND dead = 1{scope})",
+    );
+    let mut check = sqlx::query_scalar(sqlx::AssertSqlSafe(sql));
+    if let Some(channel) = channel {
+        check = check.bind(channel).bind(channel).bind(channel);
+    }
+    let invalid: bool = check.fetch_one(connection).await.map_err(map_err)?;
+    if invalid {
+        // 未知状态既不能计为已送达，也不能擅自重投；运维需用业务与下游事实恢复标记。
+        return Err(OutboxStoreError::new(
+            "outbox_event.dispatched or outbox_event.dead contains an invalid delivery state; reconcile stored events before dispatch",
+        ));
+    }
+    Ok(())
+}
+
+/// 业务作用：允许存量干净的旧列继续接流，同时在首次发布前拒绝会让整批无法解码的空值。
+///
+/// 参数说明：
+/// - `connection`：已通过结构核对的事件表连接。
+///
+/// 返回：必需字段有非空约束或现有数据无空值时成功，否则指出首个需要核对的列。
+async fn verify_nullable_event_data_on(
+    connection: &mut MySqlConnection,
+) -> Result<(), OutboxStoreError> {
+    const REQUIRED: &[&str] = &[
+        "event_id",
+        "aggregate_type",
+        "aggregate_id",
+        "event_type",
+        "payload",
+        "tenant",
+        "channel",
+        "attempts",
+    ];
+    let nullable: Vec<String> = sqlx::query_scalar(
+        "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'outbox_event' AND IS_NULLABLE = 'YES'",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(map_err)?;
+    let columns: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|column| nullable.iter().any(|name| name == column))
+        .collect();
+    if columns.is_empty() {
+        return Ok(());
+    }
+    // 动态 SQL 的列名只取自固定清单；合并扫描，避免每个旧列各扫描一次事件表。
+    let cases = columns
+        .iter()
+        .map(|column| format!("WHEN {column} IS NULL THEN '{column}'"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let predicates = columns
+        .iter()
+        .map(|column| format!("{column} IS NULL"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let sql = format!("SELECT CASE {cases} END FROM outbox_event WHERE {predicates} LIMIT 1");
+    let invalid: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_optional(connection)
+        .await
+        .map_err(map_err)?;
+    if let Some(column) = invalid {
+        return Err(OutboxStoreError::new(format!(
+            "outbox_event.{column} contains NULL; reconcile stored events before dispatch",
+        )));
     }
     Ok(())
 }
@@ -419,7 +515,10 @@ async fn verify_dead_disposal_schema_on(
            AND ((COLUMN_NAME IN ('event_id', 'approval', 'receipt_event_id') \
                  AND DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext') \
                  AND CHARACTER_SET_NAME <> 'binary' \
-                 AND CHARACTER_MAXIMUM_LENGTH >= IF(COLUMN_NAME = 'approval', 128, 36)) \
+                 AND CHARACTER_MAXIMUM_LENGTH >= CASE WHEN COLUMN_NAME = 'approval' THEN 128 ELSE ( \
+                     SELECT source.CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS source \
+                     WHERE source.TABLE_SCHEMA = DATABASE() AND source.TABLE_NAME = 'outbox_event' \
+                         AND source.COLUMN_NAME = 'event_id') END) \
                 OR (COLUMN_NAME = 'disposed_at' AND DATA_TYPE IN ('timestamp','datetime') \
                     AND COLUMN_DEFAULT IS NOT NULL AND EXTRA NOT LIKE '%on update%'))",
     )
@@ -428,7 +527,7 @@ async fn verify_dead_disposal_schema_on(
     .map_err(map_err)?;
     if columns != 4 {
         return Err(OutboxStoreError::new(
-            "outbox_dead_disposal requires writable event_id, approval, receipt_event_id and a non-null disposition time default",
+            "outbox_dead_disposal requires writable event_id and receipt_event_id as wide as outbox_event.event_id, approval capacity of 128 and a non-null disposition time default",
         ));
     }
     let unique_event: bool = sqlx::query_scalar(
@@ -547,8 +646,11 @@ async fn verify_outbox_event_storage_on(
                  AND (COLUMN_NAME NOT IN ('event_id','aggregate_type','aggregate_id','event_type','tenant','channel','traceparent') \
                       OR (DATA_TYPE IN ('char','varchar','tinytext','text','mediumtext','longtext') \
                           AND CHARACTER_SET_NAME <> 'binary' \
+                          AND (COLUMN_NAME <> 'event_id' OR CHARACTER_MAXIMUM_LENGTH >= 36) \
                           AND (COLUMN_NAME <> 'traceparent' OR (IS_NULLABLE = 'YES' AND CHARACTER_MAXIMUM_LENGTH >= 64)))) \
-                 AND (COLUMN_NAME <> 'attempts' OR DATA_TYPE IN ('tinyint','smallint','mediumint','int','bigint')))",
+                 AND (COLUMN_NAME NOT IN ('attempts','dispatched','dead') \
+                      OR DATA_TYPE IN ('tinyint','smallint','mediumint','int','bigint')) \
+                 AND (COLUMN_NAME <> 'payload' OR DATA_TYPE IN ('varbinary','tinyblob','blob','mediumblob','longblob')))",
     )
     .fetch_all(&mut *connection)
     .await
@@ -758,9 +860,10 @@ struct ExpectedEvent<'a> {
     tenant: &'a str,
     channel: &'a str,
     attempts: i64,
-    dispatched: bool,
+    dispatched_at: Option<&'a str>,
+    dead_at: Option<&'a str>,
     /// 仅阻塞策略使用的旧表允许缺少死信时间列。
-    dead: Option<bool>,
+    has_dead_at: bool,
 }
 
 impl ExpectedEvent<'_> {
@@ -781,14 +884,14 @@ impl ExpectedEvent<'_> {
             AND CAST(event_type AS BINARY) = CAST(? AS BINARY) \
             AND CAST(payload AS BINARY) = CAST(? AS BINARY) \
             AND CAST(traceparent AS BINARY) <=> CAST(? AS BINARY) \
-            AND attempts = ? AND dispatched = ? AND (dispatched_at IS NOT NULL) = ? AND dead = ?";
-        let suffix = match self.dead {
-            None => "",
-            Some(true) => " AND dead_at IS NOT NULL",
-            Some(false) => " AND dead_at IS NULL",
+            AND attempts = ? AND dispatched = ? AND dispatched_at <=> CAST(? AS DATETIME(6)) AND dead = ?";
+        let suffix = if self.has_dead_at {
+            " AND dead_at <=> CAST(? AS DATETIME(6))"
+        } else {
+            ""
         };
         let sql = format!("{VERIFY}{suffix} FOR UPDATE");
-        let matched = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        let mut check = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(self.id)
             .bind(&self.event.event_id)
             .bind(self.tenant)
@@ -799,14 +902,48 @@ impl ExpectedEvent<'_> {
             .bind(&self.event.payload)
             .bind(&self.event.traceparent)
             .bind(self.attempts)
-            .bind(self.dispatched)
-            .bind(self.dispatched)
-            .bind(self.dead.unwrap_or(false))
-            .fetch_optional(connection)
-            .await
-            .map_err(map_err)?;
+            .bind(self.dispatched_at.is_some())
+            .bind(self.dispatched_at)
+            .bind(self.dead_at.is_some());
+        if self.has_dead_at {
+            check = check.bind(self.dead_at);
+        }
+        let matched = check.fetch_optional(connection).await.map_err(map_err)?;
         Ok(matched.is_some())
     }
+}
+
+/// 业务作用：在回写事务中按真实列精度取得同库终态时刻，供写入和最终复验共用。
+///
+/// 参数说明：
+/// - `connection`：持有投递权威的同库写入事务。
+/// - `column`：由调用方选定的成功时间或进入死信的时间列。
+///
+/// 返回：数据库会话给出的可精确写回时刻；缺列、精度不明或查询失败时回滚回写。
+async fn terminal_time_on(
+    connection: &mut MySqlConnection,
+    column: &'static str,
+) -> Result<String, OutboxStoreError> {
+    // 显式按列精度取时，秒级旧列仍有确定值，且不会由隐式舍入改变保留期起点。
+    let time: Option<String> = sqlx::query_scalar(
+        "SELECT DATE_FORMAT(CASE DATETIME_PRECISION \
+            WHEN 0 THEN CURRENT_TIMESTAMP(0) WHEN 1 THEN CURRENT_TIMESTAMP(1) \
+            WHEN 2 THEN CURRENT_TIMESTAMP(2) WHEN 3 THEN CURRENT_TIMESTAMP(3) \
+            WHEN 4 THEN CURRENT_TIMESTAMP(4) WHEN 5 THEN CURRENT_TIMESTAMP(5) \
+            WHEN 6 THEN CURRENT_TIMESTAMP(6) END, '%Y-%m-%d %H:%i:%s.%f') \
+         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+           AND TABLE_NAME = 'outbox_event' AND COLUMN_NAME = ?",
+    )
+    .bind(column)
+    .fetch_optional(connection)
+    .await
+    .map_err(map_err)?
+    .flatten();
+    time.ok_or_else(|| {
+        OutboxStoreError::new(format!(
+            "outbox_event.{column} cannot store a terminal time"
+        ))
+    })
 }
 
 /// 业务作用：区分普通阻塞策略的旧表与具备死信时间的事件表，避免可选列成为无条件 SQL 依赖。
@@ -1239,8 +1376,9 @@ impl MySqlOutbox {
                     tenant: context.tenant(),
                     channel: channel_of(&event.aggregate_type),
                     attempts: 0,
-                    dispatched: false,
-                    dead: has_dead_time(&mut write).await?.then_some(false),
+                    dispatched_at: None,
+                    dead_at: None,
+                    has_dead_at: has_dead_time(&mut write).await?,
                 };
                 if !expected.matches(&mut write).await? {
                     return Err(OutboxStoreError::new(
@@ -1438,6 +1576,7 @@ impl MySqlOutbox {
     /// 返回：基于 `(dispatched, dead, id)` 覆盖索引返回非死信积压；数据库失败返回脱敏错误。
     pub async fn pending_count(&self) -> Result<u64, OutboxStoreError> {
         let mut conn = natx::conn_for(&self.datasource).await.map_err(map_err)?;
+        verify_event_flags_on(conn.as_mut(), None).await?;
         let row =
             sqlx::query("SELECT COUNT(*) AS n FROM outbox_event WHERE dispatched = 0 AND dead = 0")
                 .fetch_one(conn.as_mut())
@@ -1531,6 +1670,7 @@ impl MySqlOutbox {
         let Some(mut claim) = claim else {
             return Ok(None);
         };
+        verify_event_flags_on(claim.connection(), channel).await?;
         let pending = match channel {
             Some(channel) => Self::poll_pending_channel(claim.connection(), channel, limit).await?,
             None => Self::poll_pending(claim.connection(), limit).await?,
@@ -1603,17 +1743,21 @@ impl MySqlOutbox {
             .checked_add(1)
             .ok_or_else(|| OutboxStoreError::new("outbox attempts exhausted"))?;
         let becomes_dead = attempts >= i64::from(max_attempts);
+        let dead_at = if becomes_dead {
+            Some(terminal_time_on(&mut tx, "dead_at").await?)
+        } else {
+            None
+        };
         // 失败裁决只能推进实际领取的那一轮，不能把其它写入方的新次数当成本次基线。
         let result = sqlx::query(
-            "UPDATE outbox_event SET attempts = ?, dead = ?, \
-             dead_at = IF(?, CURRENT_TIMESTAMP(6), dead_at) \
+            "UPDATE outbox_event SET attempts = ?, dead = ?, dead_at = CAST(? AS DATETIME(6)) \
              WHERE id = ? AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
              AND CAST(tenant AS BINARY) = CAST(? AS BINARY) AND attempts = ? \
              AND dispatched = 0 AND dead = 0 AND dispatched_at IS NULL AND dead_at IS NULL",
         )
         .bind(attempts)
         .bind(becomes_dead)
-        .bind(becomes_dead)
+        .bind(dead_at.as_deref())
         .bind(failed.id)
         .bind(&failed.event.event_id)
         .bind(tenant)
@@ -1641,8 +1785,9 @@ impl MySqlOutbox {
             tenant,
             channel: &failed.channel,
             attempts,
-            dispatched: false,
-            dead: Some(becomes_dead),
+            dispatched_at: None,
+            dead_at: dead_at.as_deref(),
+            has_dead_at: true,
         };
         // 重试和死信都必须保留发布时的身份与正文，漂移时回滚计数以及可能的额度归还。
         if result.rows_affected() != 1 || !expected.matches(&mut tx).await? {
@@ -1777,13 +1922,15 @@ impl MySqlOutbox {
             })?;
         }
         let dead_time = has_dead_time(&mut tx).await?;
+        let dispatched_at = terminal_time_on(&mut tx, "dispatched_at").await?;
         for row in rows {
             let result = sqlx::query(
-                "UPDATE outbox_event SET dispatched = 1, dispatched_at = CURRENT_TIMESTAMP(6) \
+                "UPDATE outbox_event SET dispatched = 1, dispatched_at = CAST(? AS DATETIME(6)) \
                  WHERE dispatched = 0 AND dead = 0 AND dispatched_at IS NULL AND id = ? AND attempts = ? \
                  AND CAST(event_id AS BINARY) = CAST(? AS BINARY) \
                  AND CAST(tenant AS BINARY) = CAST(? AS BINARY)",
             )
+            .bind(&dispatched_at)
             .bind(row.id)
             .bind(row.attempts)
             .bind(&row.event.event_id)
@@ -1812,8 +1959,9 @@ impl MySqlOutbox {
                 tenant: &row.event.tenant,
                 channel: &row.channel,
                 attempts: row.attempts,
-                dispatched: true,
-                dead: dead_time.then_some(false),
+                dispatched_at: Some(&dispatched_at),
+                dead_at: None,
+                has_dead_at: dead_time,
             };
             if !expected.matches(&mut tx).await? {
                 tx.rollback().await.map_err(map_err)?;
@@ -2045,6 +2193,7 @@ impl MySqlOutbox {
             return Err(OutboxStoreError::new("invalid outbox channel name"));
         }
         let mut conn = natx::conn_for(&self.datasource).await.map_err(map_err)?;
+        verify_event_flags_on(conn.as_mut(), Some(channel)).await?;
         let row = sqlx::query(
             "SELECT COUNT(*) AS n FROM outbox_event \
              WHERE channel = ? AND dispatched = 0 AND dead = 0",
