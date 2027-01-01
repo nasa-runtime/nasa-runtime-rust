@@ -289,6 +289,15 @@ struct SagaHttpTransportSettings {
     concurrency_limit: Option<usize>,
 }
 
+impl SagaHttpTransportSettings {
+    /// 业务作用：按生效的 HTTP 接收正文预算约束传输，缺省值与等效显式配置使用同一合同。
+    /// 参数说明: 无。
+    /// 返回：配置的接收字节数，省略时为 1 MiB。
+    fn effective_body_limit_bytes(&self) -> usize {
+        self.body_limit_bytes.unwrap_or(1024 * 1024)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 /// 业务作用：冻结 gRPC command/result 数据面的发现、route 政策、mTLS 凭据与 deadline。
@@ -4832,8 +4841,7 @@ impl SagaSettings {
         let http = transport.http.as_ref()?;
         std::num::NonZeroUsize::new(
             http.command_body_limit_bytes
-                .or(http.body_limit_bytes)
-                .unwrap_or(1024 * 1024),
+                .unwrap_or_else(|| http.effective_body_limit_bytes()),
         )
     }
 
@@ -8861,9 +8869,10 @@ async fn build_managed_http_server(
             .base_path
             .clone()
             .unwrap_or_else(|| "/_nasa/saga".to_owned()),
-        body_limit_bytes: http_transport
-            .and_then(|http| http.body_limit_bytes)
-            .unwrap_or(1024 * 1024),
+        body_limit_bytes: http_transport.map_or(
+            1024 * 1024,
+            SagaHttpTransportSettings::effective_body_limit_bytes,
+        ),
         concurrency_limit: http_transport
             .and_then(|http| http.concurrency_limit)
             .unwrap_or(256),
@@ -11079,13 +11088,21 @@ fn managed_publisher_contract_seed(
             let http = selected.http.as_ref().ok_or_else(|| {
                 saga_error(phase, "managed Saga HTTP publisher settings are missing")
             })?;
+            // 同一份发起请求必须由所有编排副本作出相同裁决。摘要使用实际门禁值，避免等效配置摘流。
+            let command_body_limit_bytes = matches!(
+                settings.role,
+                Some(SagaRole::Orchestrator | SagaRole::Combined)
+            )
+            .then(|| settings.initial_command_body_limit())
+            .flatten();
             serde_json::json!({
                 "shared_replay_claim": http.shared_replay_claim,
                 "routing": http.routing,
                 "command_credential_ref": http.command_credential_ref,
                 "producer_credentials": http.producer_credentials,
                 "request_timeout_ms": http.request_timeout_ms,
-                "body_limit_bytes": http.body_limit_bytes,
+                "body_limit_bytes": http.effective_body_limit_bytes(),
+                "command_body_limit_bytes": command_body_limit_bytes,
                 "concurrency_limit": http.concurrency_limit,
             })
         }

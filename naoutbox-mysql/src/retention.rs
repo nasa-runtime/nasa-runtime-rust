@@ -18,7 +18,10 @@ use std::{
     time::Instant,
 };
 
-use naoutbox_core::{OutboxArchive, OutboxEvent, OutboxRetentionPolicy, RetentionRoundReport};
+use naoutbox_core::{
+    OutboxArchive, OutboxEvent, OutboxRetentionPolicy, RetentionRoundReport,
+    RETENTION_CANDIDATE_DEFERRED_REASON,
+};
 use sqlx::{pool::PoolConnection, MySql, MySqlConnection, Row as _};
 
 use crate::{
@@ -225,6 +228,8 @@ impl Drop for RetentionClaim {
 enum InnerEnd {
     /// 候选清空或死信合同完成,本轮完整结束。
     Completed,
+    /// 最终复验发现候选有所变化，保留该行和后继批次。
+    Deferred,
     /// 剩余预算截断了数据库步骤;报告按预算耗尽上报,连接交由 Drop 关闭。
     BudgetAbandon,
 }
@@ -342,9 +347,15 @@ impl MySqlOutbox {
         A: OutboxArchive + ?Sized,
     {
         let mut report = RetentionRoundReport::default();
-        self.retention_round_with_progress(policy, archive, now_ms, &mut report)
-            .await?;
-        Ok(report)
+        match self
+            .retention_round_with_progress(policy, archive, now_ms, &mut report)
+            .await
+        {
+            Ok(()) => Ok(report),
+            // 旧入口继续返回部分进度；受管循环通过进度入口区分到期候选延期。
+            Err(error) if error.reason == RETENTION_CANDIDATE_DEFERRED_REASON => Ok(report),
+            Err(error) => Err(error),
+        }
     }
 
     /// 业务作用：执行保留清理并在轮次失败时保留已获得的归档收据与已确认删除。
@@ -353,7 +364,7 @@ impl MySqlOutbox {
     /// - `archive`：需要收据时使用的幂等归档端。
     /// - `now_ms`：固定的轮次候选时钟。
     /// - `report`：本轮进度，进入轮次时重置，只累计明确事实。
-    /// 返回：候选已处理或按预算结束时成功，错误仍返回原分类和已确认进度。
+    /// 返回：候选已处理或按预算结束时成功。删除复验延期或存储失败返回分类，并保留已确认进度。
     pub async fn retention_round_with_progress<A>(
         &self,
         policy: &OutboxRetentionPolicy,
@@ -482,15 +493,21 @@ impl MySqlOutbox {
         match outcome {
             // 只有本轮完整走完才允许把连接交还池:release 确认会话配置已复原且 named
             // lock 已释放。释放同样受本轮预算约束——超时即弃连,由服务端断开释放锁。
-            Ok(InnerEnd::Completed) => {
+            Ok(end @ (InnerEnd::Completed | InnerEnd::Deferred)) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if tokio::time::timeout(remaining, claim.release())
                     .await
                     .is_err()
                 {
                     report.budget_exhausted = true;
+                    return Ok(());
                 }
-                Ok(())
+                match end {
+                    InnerEnd::Deferred => {
+                        Err(OutboxStoreError::new(RETENTION_CANDIDATE_DEFERRED_REASON))
+                    }
+                    _ => Ok(()),
+                }
             }
             // 预算中断:某个数据库步骤被剩余预算截断,连接上可能残留半途协议状态或
             // 裸事务——弃用连接(Drop 标记关闭),服务端断开时隐式回滚并释放 named
@@ -520,7 +537,7 @@ impl MySqlOutbox {
     /// - `claim`：已经取得且持有专用 session 的保留控制权。
     /// - `report`：逐批登记已确认归档与删除账目的累计目标。
     ///
-    /// 返回：候选处理完毕返回 Completed，剩余预算不足或步骤超时返回 BudgetAbandon；数据库与归档错误传播，已提交批次不回滚。COMMIT 已发出后由底层完成确认，不保证整个返回受 deadline 强制截断。
+    /// 返回：候选处理完毕返回 Completed，有候选在最终复验时延期返回 Deferred，剩余预算不足或步骤超时返回 BudgetAbandon；数据库与归档错误传播，已提交批次不回滚。COMMIT 已发出后由底层完成确认，不保证整个返回受 deadline 强制截断。
     async fn retention_round_inner<A>(
         &self,
         policy: &OutboxRetentionPolicy,
@@ -630,7 +647,7 @@ impl MySqlOutbox {
                         }
                         // 并发维护改变过的候选留给下一轮重新检查年龄和归档证据。
                         if deleted < cleared as u64 {
-                            return Ok(InnerEnd::Completed);
+                            return Ok(InnerEnd::Deferred);
                         }
                     }
                     TxOutcome::BudgetAbandon => return Ok(InnerEnd::BudgetAbandon),

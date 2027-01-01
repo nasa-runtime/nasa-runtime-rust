@@ -1185,7 +1185,7 @@ impl OwnerClaim {
         .bind(self.token)
         .execute(&mut *transaction)
         .await
-        .map_err(map_err)?;
+        .map_err(map_owner_statement_error)?;
         if released.rows_affected() != 1 {
             return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
         }

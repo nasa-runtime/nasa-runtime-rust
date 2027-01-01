@@ -536,6 +536,13 @@ outbox_metric!(
     &[]
 );
 outbox_metric!(
+    OUTBOX_RETENTION_CANDIDATE_DEFERRED,
+    "napp_outbox_retention_candidate_deferred_total",
+    "Retention rounds deferred because a candidate changed before deletion.",
+    nametrics_core::MetricKind::Counter,
+    &[]
+);
+outbox_metric!(
     OUTBOX_RETENTION_COMMIT_UNCERTAIN,
     "napp_outbox_retention_commit_uncertain_total",
     "Rounds whose deletion commit acknowledgement could not be confirmed.",
@@ -600,7 +607,7 @@ const OUTBOX_FIXED_METRIC_SERIES: usize = 24;
 /// 每个冻结 channel lane 的 family 数(published/failed/healthy/pending);预算按 lane 数线性扩展。
 const OUTBOX_LANE_METRIC_SERIES: usize = 4;
 
-static OUTBOX_DESCRIPTORS: [&nametrics_core::MetricDescriptor; 26] = [
+static OUTBOX_DESCRIPTORS: [&nametrics_core::MetricDescriptor; 27] = [
     &OUTBOX_EVENT_AGE,
     &OUTBOX_ROUNDS,
     &OUTBOX_PUBLISHED,
@@ -620,6 +627,7 @@ static OUTBOX_DESCRIPTORS: [&nametrics_core::MetricDescriptor; 26] = [
     &OUTBOX_RETENTION_BUDGET_EXHAUSTED,
     &OUTBOX_RETENTION_OLDEST_AGE,
     &OUTBOX_RETENTION_LOCK_CONTENTION,
+    &OUTBOX_RETENTION_CANDIDATE_DEFERRED,
     &OUTBOX_RETENTION_COMMIT_UNCERTAIN,
     &OUTBOX_RETENTION_INTERVAL,
     &OUTBOX_RETENTION_LAST_SUCCESS,
@@ -1035,6 +1043,8 @@ pub struct OutboxSnapshot {
     retention_oldest_candidate_age_ms: u64,
     /// 因行锁等待超时或死锁让路的清理轮次数。
     retention_lock_contention: u64,
+    /// 删除复验发现候选变化，保留源行待重新裁决的轮数。
+    retention_candidate_deferred: u64,
     /// 已发送提交但未确认结果的清理轮次数，不计入已确认删除数。
     retention_commit_uncertain: u64,
     /// 清理循环记录的固定间隔毫秒数，未运行清理时为零。
@@ -1141,6 +1151,13 @@ impl OutboxSnapshot {
     /// 返回：锁竞争轮累计值。
     pub fn retention_lock_contention(self) -> u64 {
         self.retention_lock_contention
+    }
+
+    /// 业务作用：读取因候选变化而延期的清理轮数。
+    /// 参数说明: 无。
+    /// 返回：进程内已观察到的候选延期累计值。
+    pub fn retention_candidate_deferred(self) -> u64 {
+        self.retention_candidate_deferred
     }
 
     /// 业务作用：读取删除事务已发出 COMMIT、但数据库应答无法确认的轮次累计。
@@ -1338,6 +1355,9 @@ impl OutboxHandle {
              # HELP napp_outbox_retention_lock_contention_total Rounds deferred because eligible rows could not be locked or storage reported a lock conflict.\n\
              # TYPE napp_outbox_retention_lock_contention_total counter\n\
              napp_outbox_retention_lock_contention_total {}\n\
+             # HELP napp_outbox_retention_candidate_deferred_total Rounds deferred because a candidate changed before deletion.\n\
+             # TYPE napp_outbox_retention_candidate_deferred_total counter\n\
+             napp_outbox_retention_candidate_deferred_total {}\n\
              # HELP napp_outbox_retention_commit_uncertain_total Rounds whose deletion COMMIT was sent but acknowledgement could not be confirmed.\n\
              # TYPE napp_outbox_retention_commit_uncertain_total counter\n\
              napp_outbox_retention_commit_uncertain_total {}\n\
@@ -1359,6 +1379,7 @@ impl OutboxHandle {
             snapshot.retention_budget_exhausted,
             snapshot.retention_oldest_candidate_age_ms,
             snapshot.retention_lock_contention,
+            snapshot.retention_candidate_deferred,
             snapshot.retention_commit_uncertain,
             snapshot.retention_interval_ms,
             snapshot.retention_last_success_ms
@@ -1402,6 +1423,8 @@ pub(crate) struct OutboxRuntimeState {
     retention_oldest_candidate_age_ms: AtomicU64,
     /// 清理因行锁超时或死锁让路的轮次数，不与普通存储失败合并。
     retention_lock_contention: AtomicU64,
+    /// 删除复验发现候选变化，推迟至下一轮的次数。
+    retention_candidate_deferred: AtomicU64,
     /// 清理提交结果不明的轮次数，同时计入清理失败总数。
     retention_commit_uncertain: AtomicU64,
     /// 清理驱动启动时记录的固定间隔毫秒数，失败不会缩短它。
@@ -1456,6 +1479,7 @@ impl OutboxRuntimeState {
             retention_budget_exhausted: AtomicU64::new(0),
             retention_oldest_candidate_age_ms: AtomicU64::new(0),
             retention_lock_contention: AtomicU64::new(0),
+            retention_candidate_deferred: AtomicU64::new(0),
             retention_commit_uncertain: AtomicU64::new(0),
             retention_interval_ms: AtomicU64::new(0),
             retention_last_success_ms: AtomicU64::new(0),
@@ -1799,6 +1823,7 @@ impl OutboxRuntimeState {
                 .retention_oldest_candidate_age_ms
                 .load(Ordering::Relaxed),
             retention_lock_contention: self.retention_lock_contention.load(Ordering::Relaxed),
+            retention_candidate_deferred: self.retention_candidate_deferred.load(Ordering::Relaxed),
             retention_commit_uncertain: self.retention_commit_uncertain.load(Ordering::Relaxed),
             retention_interval_ms: self.retention_interval_ms.load(Ordering::Relaxed),
             retention_last_success_ms: self.retention_last_success_ms.load(Ordering::Relaxed),
@@ -1912,6 +1937,10 @@ impl nametrics_core::LegacyMetricsSource for OutboxMetricsSource {
             outbox_counter(
                 OUTBOX_RETENTION_LOCK_CONTENTION.name,
                 snapshot.retention_lock_contention,
+            ),
+            outbox_counter(
+                OUTBOX_RETENTION_CANDIDATE_DEFERRED.name,
+                snapshot.retention_candidate_deferred,
             ),
             outbox_counter(
                 OUTBOX_RETENTION_COMMIT_UNCERTAIN.name,
@@ -3028,6 +3057,14 @@ async fn run_retention_loop(
                             .retention_last_success_ms
                             .store(now_ms.max(0) as u64, Ordering::Relaxed);
                     }
+                }
+                Err(error)
+                    if error.reason == naoutbox_core::RETENTION_CANDIDATE_DEFERRED_REASON =>
+                {
+                    // 唯一可见结果是保留源行等待复验；不能把部分成功当作到期候选已处理完毕。
+                    state
+                        .retention_candidate_deferred
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 Err(error) => {
                     // 锁竞争与归档/存储故障分开计数:行锁冲突是并发治理信号,折叠进

@@ -1125,7 +1125,9 @@ saga:
 
 `saga.transport.command_result.http.command_body_limit_bytes` 限制编排端首条 HTTP 命令的编码字节数。
 省略时沿用 `body_limit_bytes`，两者都省略时为 1048576 字节。部署时将其设为这条发送路径上参与方和
-代理接受的最小上限。首条命令超过上限时，创建事务回滚，HTTP start 返回 413，gRPC start 返回
+代理接受的最小上限。HTTP 接收上限与首步有效发送上限均参与 Catalog 合同。共享 Catalog 的编排
+副本使用相同有效值，生效值不一致时暂停新业务流量。更新这两项配置或更新合同的部署需在维护窗口协调
+编排副本，等待同一合同重新就绪。首条命令超过上限时，创建事务回滚，HTTP start 返回 413，gRPC start 返回
 `InvalidArgument`。已进入 Outbox 的命令若收到明确的 HTTP 413，将按确定性拒绝交由死信策略处置。
 超时、缺少可确认的响应和其它结果不明的情形仍按原事件重投。
 

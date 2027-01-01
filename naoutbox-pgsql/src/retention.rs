@@ -10,7 +10,7 @@ use std::{
 
 use naoutbox_core::{
     confirm_archive_receipt, ArchiveReceipt, OutboxArchive, OutboxRetentionPolicy,
-    RetentionRoundReport,
+    RetentionRoundReport, RETENTION_CANDIDATE_DEFERRED_REASON,
 };
 use sqlx::{Postgres, Row as _, Transaction};
 
@@ -73,9 +73,15 @@ impl PgOutbox {
         A: OutboxArchive + ?Sized,
     {
         let mut report = RetentionRoundReport::default();
-        self.retention_round_with_progress(policy, archive, now_ms, &mut report)
-            .await?;
-        Ok(report)
+        match self
+            .retention_round_with_progress(policy, archive, now_ms, &mut report)
+            .await
+        {
+            Ok(()) => Ok(report),
+            // 旧入口继续返回部分进度；受管循环通过进度入口区分到期候选延期。
+            Err(error) if error.reason == RETENTION_CANDIDATE_DEFERRED_REASON => Ok(report),
+            Err(error) => Err(error),
+        }
     }
 
     /// 业务作用：执行保留清理并在轮次失败时保留已获得的归档收据与已确认删除。
@@ -84,7 +90,7 @@ impl PgOutbox {
     /// - `archive`：需要收据时使用的幂等归档端。
     /// - `now_ms`：固定的轮次候选时钟。
     /// - `report`：本轮进度，进入轮次时重置，只累计明确事实。
-    /// 返回：候选已处理或按预算结束时成功，错误仍返回原分类和已确认进度。
+    /// 返回：候选已处理或按预算结束时成功。删除复验延期或存储失败返回分类，并保留已确认进度。
     pub async fn retention_round_with_progress<A>(
         &self,
         policy: &OutboxRetentionPolicy,
@@ -174,34 +180,37 @@ impl PgOutbox {
         let outcome = self
             .retention_round_owned(&claim, policy, archive, now_ms, deadline, report)
             .await;
-        match outcome {
-            Ok(()) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.as_millis() == 0 {
-                    report.budget_exhausted = true;
-                    return Ok(());
-                }
-                // 受控结束时尽早释放 owner；若释放本身越过预算，不再假定成功，由租约到期门禁兜底。
-                match tokio::time::timeout(remaining, claim.release()).await {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) if retention_deadline_error(&error, deadline) => {
-                        report.budget_exhausted = true;
-                        Ok(())
-                    }
-                    Ok(Err(error)) => Err(error),
-                    Err(_) => {
-                        report.budget_exhausted = true;
-                        Ok(())
-                    }
-                }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if matches!(&outcome, Err(error) if error.reason != RETENTION_CANDIDATE_DEFERRED_REASON) {
+            if !remaining.is_zero() {
+                // 已知失败同样尝试释放，但释放失败不能覆盖原始原因，由原租约到期门禁兜底。
+                let _ = tokio::time::timeout(remaining, claim.release()).await;
             }
-            Err(error) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if !remaining.is_zero() {
-                    // 已知失败同样尝试释放，但释放失败不能覆盖原始原因，租约到期仍会封住旧执行者。
-                    let _ = tokio::time::timeout(remaining, claim.release()).await;
-                }
-                Err(error)
+            return outcome;
+        }
+
+        if remaining.as_millis() == 0 {
+            report.budget_exhausted = true;
+            return Ok(());
+        }
+        // 完整轮和候选延期都执行受限释放。短阶段失败保持原分类，只有到了整轮截止才记预算耗尽。
+        match tokio::time::timeout(remaining, claim.release()).await {
+            Ok(Ok(())) => outcome,
+            Ok(Err(error))
+                if almost_at_retention_deadline(deadline)
+                    && (retention_deadline_error(&error, deadline)
+                        || error.reason == OWNER_LOCKS_UNAVAILABLE) =>
+            {
+                report.budget_exhausted = true;
+                Ok(())
+            }
+            Ok(Err(error)) if error.reason == OWNER_LOCKS_UNAVAILABLE => {
+                Err(OutboxStoreError::new(RETENTION_LOCK_CONTENTION_REASON))
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                report.budget_exhausted = true;
+                Ok(())
             }
         }
     }
@@ -340,8 +349,8 @@ impl PgOutbox {
                 }
             }
             if deferred_candidate {
-                // 保留变化后的行，交给下一轮重新核对年龄和已有归档证据。
-                break;
+                // 保留变化后的行，交给下一轮重新核对年龄和已有归档证据。本轮没有耗尽候选。
+                return Err(OutboxStoreError::new(RETENTION_CANDIDATE_DEFERRED_REASON));
             }
         }
 

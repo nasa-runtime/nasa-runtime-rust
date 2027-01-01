@@ -342,6 +342,9 @@ pub struct RetentionRoundReport {
     pub oldest_candidate_age_ms: Option<i64>,
 }
 
+/// 候选在最终删除复验时发生变化，本轮已确认的进度有效，源行留待重新领取。
+pub const RETENTION_CANDIDATE_DEFERRED_REASON: &str = "retention candidate changed before deletion";
+
 /// 归档失败原因(脱敏;不含归档端地址/凭据/payload)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxArchiveError {

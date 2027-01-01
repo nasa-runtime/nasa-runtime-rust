@@ -335,7 +335,82 @@ pub async fn verify_mysql_saga_identity_checks(
     table: &str,
     columns: &[&str],
 ) -> anyhow::Result<()> {
-    let checks: Vec<String> = sqlx::query_scalar(
+    let checks = mysql_enforced_checks(connection, table).await?;
+    let sizes = 1..=nasaga_core::OPAQUE_IDENTIFIER_MAX_BYTES;
+    for column in columns {
+        // 扩列后仍可能保留窄 CHECK，已知的直接长度比较必须允许每种可达长度。
+        if checks.iter().any(|check| {
+            length_check_excludes(check, column, sizes.clone().map(|size| (size, size)))
+                == Some(true)
+        }) {
+            anyhow::bail!("{table}.{column} has an enforced length CHECK that excludes supported Saga identities; migrate the CHECK before startup");
+        }
+    }
+    Ok(())
+}
+
+/// 业务作用：核对固定 ASCII 业务状态能否通过 MySQL 列上可识别的直接长度 CHECK。
+/// 参数说明：
+/// - `connection`：连接到实际写入库的 MySQL 会话。
+/// - `table`：包含状态列的表名。
+/// - `column`：必须容纳固定业务状态的列名。
+/// - `value`：实际写入的非空 ASCII 状态。
+/// 返回：可识别的 CHECK 允许实际长度时成功，状态被排除或字符集不可用时阻止启动。
+pub async fn verify_mysql_fixed_ascii_length_checks(
+    connection: &mut sqlx::MySqlConnection,
+    table: &str,
+    column: &str,
+    value: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !value.is_empty() && value.is_ascii(),
+        "fixed state must be nonempty ASCII"
+    );
+    let charset: String = sqlx::query_scalar(
+        "SELECT CHARACTER_SET_NAME FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_one(&mut *connection)
+    .await?;
+    // 使用目标列字符集计算实际字节数。仅信任目录中符合 MySQL 字符集标识符语法的名称。
+    anyhow::ensure!(
+        !charset.is_empty()
+            && charset
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+        "invalid MySQL character set for fixed state"
+    );
+    let bytes: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT OCTET_LENGTH(CONVERT(? USING {charset}))"
+    )))
+    .bind(value)
+    .fetch_one(&mut *connection)
+    .await?;
+    let sizes = (value.len(), usize::try_from(bytes)?);
+    if mysql_enforced_checks(connection, table)
+        .await?
+        .iter()
+        .any(|check| length_check_excludes(check, column, std::iter::once(sizes)) == Some(true))
+    {
+        anyhow::bail!(
+            "{table}.{column} has an enforced length CHECK that excludes the fixed business state"
+        );
+    }
+    Ok(())
+}
+
+/// 业务作用：从当前写入库读取已启用的 CHECK，忽略处于未执行状态的约束。
+/// 参数说明：
+/// - `connection`：被检表所在 MySQL 会话。
+/// - `table`：被检表名。
+/// 返回：当前表已启用的条件，查询失败时不能确认启动合同。
+async fn mysql_enforced_checks(
+    connection: &mut sqlx::MySqlConnection,
+    table: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
         "SELECT c.CHECK_CLAUSE FROM information_schema.TABLE_CONSTRAINTS t \
          JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA = t.CONSTRAINT_SCHEMA \
               AND c.CONSTRAINT_NAME = t.CONSTRAINT_NAME \
@@ -344,112 +419,146 @@ pub async fn verify_mysql_saga_identity_checks(
     )
     .bind(table)
     .fetch_all(connection)
-    .await?;
-    for column in columns {
-        // 旧表可能在扩列后仍执行原长度条件；只有可证明的直接约束才由运行时裁决。
-        if checks
-            .iter()
-            .any(|check| length_check_excludes_saga_identity(check, column) == Some(true))
-        {
-            anyhow::bail!("{table}.{column} has an enforced length CHECK that excludes supported Saga identities; migrate the CHECK before startup");
-        }
-    }
-    Ok(())
+    .await
 }
 
-/// 业务作用：判断 MySQL 单列长度条件能否覆盖从一个字符到最长 ASCII 身份的完整区间。
+/// 业务作用：在数据库反解的 CHECK 中识别直接长度谓词，判断给定业务值域是否被缩窄。
 /// 参数说明：
-/// - `clause`：数据库目录反解的生效 CHECK。
-/// - `column`：受检的规范小写 ASCII 列名。
-/// 返回：识别的简单长度条件返回是否缩窄，其他表达式返回空值，不能据此证明其容量。
-fn length_check_excludes_saga_identity(clause: &str, column: &str) -> Option<bool> {
+/// - `clause`：生效的 MySQL CHECK。
+/// - `column`：受检的列名。
+/// - `sizes`：业务值域内可达的字符数和实际字节数组合。
+/// 返回：可识别的条件返回是否排除任何可达长度。复合条件或未知表达式由部署方核对。
+fn length_check_excludes(
+    clause: &str,
+    column: &str,
+    mut sizes: impl Iterator<Item = (usize, usize)>,
+) -> Option<bool> {
     use std::cmp::Ordering::{Equal, Greater, Less};
 
-    let clause: String = clause
-        .chars()
-        .filter(|ch| !ch.is_ascii_whitespace())
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect();
-    let clause = unwrap_check_groups(&clause);
-    let measured = |expression: &str| {
-        let (function, argument) = unwrap_check_groups(expression)
-            .strip_suffix(')')?
-            .split_once('(')?;
-        let argument = unwrap_check_groups(argument);
-        let argument = argument
-            .strip_prefix('`')
-            .and_then(|name| name.strip_suffix('`'))
-            .unwrap_or(argument);
-        if !argument.eq_ignore_ascii_case(column) {
-            return None;
-        }
-        match function {
-            "length" | "octet_length" | "char_length" | "character_length" => Some(1),
-            "bit_length" => Some(8),
-            _ => None,
-        }
-    };
-    let max = nasaga_core::OPAQUE_IDENTIFIER_MAX_BYTES;
-    if let Some((expression, range)) = clause.split_once("between") {
-        let unit = measured(expression)?;
-        let (low, high) = range.split_once("and")?;
-        return Some(
-            compare_length_literal(low, unit)? == Greater
-                || compare_length_literal(high, max * unit)? == Less,
-        );
-    }
-    for operator in ["<=", ">=", "<>", "!=", "<", ">", "="] {
-        let Some((left, right)) = clause.split_once(operator) else {
-            continue;
-        };
-        let (unit, bound, operator) = if let Some(unit) = measured(left) {
-            (unit, right, operator)
-        } else if let Some(unit) = measured(right) {
-            let reversed = match operator {
-                "<=" => ">=",
-                ">=" => "<=",
-                "<" => ">",
-                ">" => "<",
-                other => other,
-            };
-            (unit, left, reversed)
-        } else {
-            return None;
-        };
-        let low = compare_length_literal(bound, unit)?;
-        let high = compare_length_literal(bound, max * unit)?;
-        return Some(match operator {
-            "<=" => high == Less,
-            "<" => high != Greater,
-            ">=" => low == Greater,
-            ">" => low != Less,
-            "=" => true,
-            // 位长度只会取 8 的倍数。排除不可达到的长度没有缩窄身份合同。
-            _ => {
-                low != Less
-                    && high != Greater
-                    && (1..=max)
-                        .any(|size| compare_length_literal(bound, size * unit) == Some(Equal))
+    let tokens = tokenize_length_check(clause)?;
+    let tokens = unwrap_check_groups(&tokens);
+    if let Some(index) = tokens
+        .iter()
+        .position(|word| word.eq_ignore_ascii_case("between"))
+    {
+        let (expression, tail) = tokens.split_at(index);
+        let negated = expression
+            .last()
+            .is_some_and(|word| word.eq_ignore_ascii_case("not"));
+        let column_measure = length_measure(
+            &expression[..expression.len() - usize::from(negated)],
+            column,
+        )?;
+        let bounds = &tail[1..];
+        let and = bounds
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case("and"))?;
+        let lower = length_literal(&bounds[..and])?;
+        let upper = length_literal(&bounds[and + 1..])?;
+        // MySQL 为区间的三个数值采用共同类型。任一端用指数时，边界与长度均按浮点比较。
+        let approximate = approximate_length_literal(lower) || approximate_length_literal(upper);
+        for (chars, bytes) in sizes {
+            let length = column_measure(chars, bytes);
+            let at_or_above = compare_length_literal(lower, length, approximate)? != Greater;
+            let at_or_below = compare_length_literal(upper, length, approximate)? != Less;
+            if (at_or_above && at_or_below) == negated {
+                return Some(true);
             }
-        });
+        }
+        return Some(false);
     }
-    None
+
+    let index = tokens
+        .iter()
+        .position(|token| matches!(*token, "<=" | ">=" | "<>" | "!=" | "<" | ">" | "="))?;
+    let (left, right) = (&tokens[..index], &tokens[index + 1..]);
+    let operator = tokens[index];
+    let (measure, bound, reversed) = if let Some(measure) = length_measure(left, column) {
+        (measure, length_literal(right)?, false)
+    } else {
+        (length_measure(right, column)?, length_literal(left)?, true)
+    };
+    let approximate = approximate_length_literal(bound);
+    for (chars, bytes) in &mut sizes {
+        let ordering = compare_length_literal(bound, measure(chars, bytes), approximate)?;
+        let column_order = if reversed {
+            ordering
+        } else {
+            ordering.reverse()
+        };
+        let allowed = match operator {
+            "<=" => column_order != Greater,
+            ">=" => column_order != Less,
+            "<" => column_order == Less,
+            ">" => column_order == Greater,
+            "=" => column_order == Equal,
+            _ => column_order != Equal,
+        };
+        if !allowed {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
-/// 业务作用：取出 CHECK 和操作数的分组，保留函数调用与普通列名的语法区别。
+/// 业务作用：保留 MySQL 引用标识符的原始字节，只略过标记之间的空白。
 /// 参数说明：
-/// - `expression`：数据库目录中的规范化表达式或操作数。
-/// 返回：去掉完整的外围分组，含多个独立分组的表达式保持原样。
-fn unwrap_check_groups(mut expression: &str) -> &str {
-    while let Some(inner) = expression
-        .strip_prefix('(')
-        .and_then(|text| text.strip_suffix(')'))
-    {
+/// - `clause`：数据库反解的 CHECK 表达式。
+/// 返回：供直接长度谓词识别的标记；不完整引用或其它字面量返回空值。
+fn tokenize_length_check(mut clause: &str) -> Option<Vec<&str>> {
+    let mut tokens = Vec::new();
+    while !clause.trim_start().is_empty() {
+        clause = clause.trim_start();
+        let length = match clause.as_bytes()[0] {
+            b'`' => {
+                let mut tail = &clause[1..];
+                loop {
+                    let closing = tail.find('`')?;
+                    tail = &tail[closing + 1..];
+                    if let Some(escaped) = tail.strip_prefix('`') {
+                        tail = escaped;
+                    } else {
+                        break clause.len() - tail.len();
+                    }
+                }
+            }
+            b'(' | b')' | b'=' => 1,
+            b'<' | b'>' | b'!' => {
+                if ["<=", ">=", "<>", "!="]
+                    .iter()
+                    .any(|operator| clause.starts_with(operator))
+                {
+                    2
+                } else {
+                    1
+                }
+            }
+            b'\'' | b'"' => return None,
+            _ => clause
+                .find(|ch: char| {
+                    ch.is_ascii_whitespace()
+                        || matches!(ch, '(' | ')' | '<' | '>' | '!' | '=' | '"' | '\'' | '`')
+                })
+                .unwrap_or(clause.len()),
+        };
+        let (token, remainder) = clause.split_at(length);
+        tokens.push(token);
+        clause = remainder;
+    }
+    Some(tokens)
+}
+
+/// 业务作用：区分完整分组与相邻子表达式，保留直接长度谓词的结构。
+/// 参数说明：
+/// - `tokens`：数据库 CHECK 或操作数的标记。
+/// 返回：移除配对且包住整个操作数的外围括号，其余结构原样保留。
+fn unwrap_check_groups<'a, 'sql>(mut tokens: &'a [&'sql str]) -> &'a [&'sql str] {
+    while let ["(", inner @ .., ")"] = tokens {
         let mut depth = 0_i32;
-        if !inner.bytes().all(|byte| {
-            match byte {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
+        if !inner.iter().all(|token| {
+            match *token {
+                "(" => depth += 1,
+                ")" => depth -= 1,
                 _ => {}
             }
             depth >= 0
@@ -457,20 +566,77 @@ fn unwrap_check_groups(mut expression: &str) -> &str {
         {
             break;
         }
-        expression = inner;
+        tokens = inner;
     }
-    expression
+    tokens
 }
 
-/// 业务作用：按十进制精确比较长度字面量与正整数边界，避免宽字面量溢出或浮点舍入放过窄条件。
+/// 业务作用：识别只作用于目标列的长度函数，保护与目标列名称相近的独立字段。
 /// 参数说明：
-/// - `literal`：MySQL 目录中的整数或定点十进制字面量。
-/// - `length`：完整身份合同的可达正整数长度。
-/// 返回：有效字面量与边界的顺序；非字面量返回空值。
-fn compare_length_literal(literal: &str, length: usize) -> Option<std::cmp::Ordering> {
+/// - `tokens`：长度比较的操作数。
+/// - `column`：受检列名。
+/// 返回：用字符或字节数计算函数结果，未知函数和其它字段返回空值。
+fn length_measure(tokens: &[&str], column: &str) -> Option<fn(usize, usize) -> usize> {
+    let [function, "(", argument @ .., ")"] = unwrap_check_groups(tokens) else {
+        return None;
+    };
+    let [name] = unwrap_check_groups(argument) else {
+        return None;
+    };
+    let name = name
+        .strip_prefix('`')
+        .and_then(|value| value.strip_suffix('`'))
+        .unwrap_or(name);
+    if !name.eq_ignore_ascii_case(column) {
+        return None;
+    }
+    match function.to_ascii_lowercase().as_str() {
+        "length" | "octet_length" => Some(|_, bytes| bytes),
+        "char_length" | "character_length" => Some(|chars, _| chars),
+        "bit_length" => Some(|_, bytes| bytes * 8),
+        _ => None,
+    }
+}
+
+/// 业务作用：在保留单个数值字面量语义的前提下去掉 SQL 外围分组。
+/// 参数说明：
+/// - `tokens`：长度谓词的数值操作数。
+/// 返回：去分组后的单标记；复合数值表达式由部署方核对。
+fn length_literal<'sql>(tokens: &[&'sql str]) -> Option<&'sql str> {
+    let [literal] = unwrap_check_groups(tokens) else {
+        return None;
+    };
+    Some(literal)
+}
+
+/// 业务作用：辨认 MySQL 按浮点处理的指数数值。
+/// 参数说明：
+/// - `literal`：长度谓词的数值字面量。
+/// 返回：含指数标记时为真，整数及定点字面量按十进制精确比较。
+fn approximate_length_literal(literal: &str) -> bool {
+    literal.contains(['e', 'E'])
+}
+
+/// 业务作用：按数据库采用的数值类型比较两侧，避免定点舍入误判可写长度。
+/// 参数说明：
+/// - `literal`：MySQL 目录中的数值字面量。
+/// - `length`：合法业务值的可达正整数长度。
+/// - `approximate`：该谓词在 MySQL 中是否采用浮点运算。
+/// 返回：字面量与边界的顺序；无效字面量返回空值。
+fn compare_length_literal(
+    literal: &str,
+    length: usize,
+    approximate: bool,
+) -> Option<std::cmp::Ordering> {
     use std::cmp::Ordering::{Equal, Greater, Less};
 
-    let literal = unwrap_check_groups(literal);
+    if approximate {
+        let point: f64 = literal.parse().ok()?;
+        return point
+            .is_finite()
+            .then_some(())
+            .and_then(|()| point.partial_cmp(&(length as f64)));
+    }
     let unsigned = literal.strip_prefix(['+', '-']).unwrap_or(literal);
     let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     if (whole.is_empty() && fraction.is_empty())
