@@ -321,73 +321,183 @@ async fn ensure_saga_outbox_on(connection: &mut natx::Conn) -> anyhow::Result<()
         aggregate_fits,
         "outbox_event.aggregate_id must be utf8mb4 VARCHAR(256) or wider for Saga identities"
     );
-    // 自定义旧表可能在扩列后继续执行原长度约束，必须按所有生效 CHECK 复验可明确识别的上限。
+    verify_mysql_saga_identity_checks(connection.as_mut(), "outbox_event", &["aggregate_id"]).await
+}
+
+/// 业务作用：核对 MySQL 身份列上可识别的直接长度 CHECK，避免接流后部分合法身份不能落库。
+/// 参数说明：
+/// - `connection`：使用实际写入数据库的 MySQL 会话。
+/// - `table`：需校验的业务表或 Outbox 表名。
+/// - `columns`：必须能保存全部 Saga 不透明身份的 ASCII 列名。
+/// 返回：直接长度约束覆盖完整身份时成功；可证明缩窄时返回迁移诊断。复合业务约束由部署方核对。
+pub async fn verify_mysql_saga_identity_checks(
+    connection: &mut sqlx::MySqlConnection,
+    table: &str,
+    columns: &[&str],
+) -> anyhow::Result<()> {
     let checks: Vec<String> = sqlx::query_scalar(
         "SELECT c.CHECK_CLAUSE FROM information_schema.TABLE_CONSTRAINTS t \
          JOIN information_schema.CHECK_CONSTRAINTS c ON c.CONSTRAINT_SCHEMA = t.CONSTRAINT_SCHEMA \
               AND c.CONSTRAINT_NAME = t.CONSTRAINT_NAME \
-         WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = 'outbox_event' \
+         WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_NAME = ? \
               AND t.CONSTRAINT_TYPE = 'CHECK' AND t.ENFORCED = 'YES'",
     )
-    .fetch_all(connection.as_mut())
+    .bind(table)
+    .fetch_all(connection)
     .await?;
-    anyhow::ensure!(
-        !checks.iter().any(|check| aggregate_check_upper_limit(check)
-            .is_some_and(|limit| limit < nasaga_core::OPAQUE_IDENTIFIER_MAX_BYTES)),
-        "outbox_event.aggregate_id has an enforced CHECK below the 256-byte Saga identity limit; migrate the CHECK before startup"
-    );
+    for column in columns {
+        // 旧表可能在扩列后仍执行原长度条件；只有可证明的直接约束才由运行时裁决。
+        if checks
+            .iter()
+            .any(|check| length_check_excludes_saga_identity(check, column) == Some(true))
+        {
+            anyhow::bail!("{table}.{column} has an enforced length CHECK that excludes supported Saga identities; migrate the CHECK before startup");
+        }
+    }
     Ok(())
 }
 
-/// 业务作用：识别存量聚合键直接采用的常见长度上限，避免扩列后仍接收无法入库的 SagaId。
+/// 业务作用：判断 MySQL 单列长度条件能否覆盖从一个字符到最长 ASCII 身份的完整区间。
 /// 参数说明：
-/// - `clause`：MySQL 目录中反解的已启用 CHECK。
-/// 返回：明确的单列长度范围或上限返回数值，复合表达式由部署方核对。
-fn aggregate_check_upper_limit(clause: &str) -> Option<usize> {
+/// - `clause`：数据库目录反解的生效 CHECK。
+/// - `column`：受检的规范小写 ASCII 列名。
+/// 返回：识别的简单长度条件返回是否缩窄，其他表达式返回空值，不能据此证明其容量。
+fn length_check_excludes_saga_identity(clause: &str, column: &str) -> Option<bool> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
     let clause: String = clause
         .chars()
-        .filter(|ch| !ch.is_ascii_whitespace() && !matches!(ch, '`' | '(' | ')'))
+        .filter(|ch| !ch.is_ascii_whitespace())
         .map(|ch| ch.to_ascii_lowercase())
         .collect();
-    let length_expressions = [
-        "octet_lengthaggregate_id",
-        "lengthaggregate_id",
-        "char_lengthaggregate_id",
-        "character_lengthaggregate_id",
-    ];
-    // 字符与字节上限都须接受 256 个 ASCII 字符。按完整操作数匹配，避免共享后缀的函数混淆。
-    let (bound, exclusive) = if let Some((expression, range)) = clause.split_once("between") {
-        if !length_expressions.contains(&expression) {
+    let clause = unwrap_check_groups(&clause);
+    let measured = |expression: &str| {
+        let (function, argument) = unwrap_check_groups(expression)
+            .strip_suffix(')')?
+            .split_once('(')?;
+        let argument = unwrap_check_groups(argument);
+        let argument = argument
+            .strip_prefix('`')
+            .and_then(|name| name.strip_suffix('`'))
+            .unwrap_or(argument);
+        if !argument.eq_ignore_ascii_case(column) {
             return None;
         }
-        let (lower, upper) = range.split_once("and")?;
-        lower.parse::<i128>().ok()?;
-        (upper, false)
-    } else {
-        [
-            ("<=", true, false),
-            ("<", true, true),
-            (">=", false, false),
-            (">", false, true),
-        ]
-        .into_iter()
-        .find_map(|(operator, upper_on_right, exclusive)| {
-            let (left, right) = clause.split_once(operator)?;
-            let (expression, bound) = if upper_on_right {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            length_expressions
-                .contains(&expression)
-                .then_some((bound, exclusive))
-        })?
+        match function {
+            "length" | "octet_length" | "char_length" | "character_length" => Some(1),
+            "bit_length" => Some(8),
+            _ => None,
+        }
     };
-    let bound = bound
-        .parse::<i128>()
-        .ok()?
-        .saturating_sub(i128::from(exclusive));
-    usize::try_from(bound.max(0)).ok()
+    let max = nasaga_core::OPAQUE_IDENTIFIER_MAX_BYTES;
+    if let Some((expression, range)) = clause.split_once("between") {
+        let unit = measured(expression)?;
+        let (low, high) = range.split_once("and")?;
+        return Some(
+            compare_length_literal(low, unit)? == Greater
+                || compare_length_literal(high, max * unit)? == Less,
+        );
+    }
+    for operator in ["<=", ">=", "<>", "!=", "<", ">", "="] {
+        let Some((left, right)) = clause.split_once(operator) else {
+            continue;
+        };
+        let (unit, bound, operator) = if let Some(unit) = measured(left) {
+            (unit, right, operator)
+        } else if let Some(unit) = measured(right) {
+            let reversed = match operator {
+                "<=" => ">=",
+                ">=" => "<=",
+                "<" => ">",
+                ">" => "<",
+                other => other,
+            };
+            (unit, left, reversed)
+        } else {
+            return None;
+        };
+        let low = compare_length_literal(bound, unit)?;
+        let high = compare_length_literal(bound, max * unit)?;
+        return Some(match operator {
+            "<=" => high == Less,
+            "<" => high != Greater,
+            ">=" => low == Greater,
+            ">" => low != Less,
+            "=" => true,
+            // 位长度只会取 8 的倍数。排除不可达到的长度没有缩窄身份合同。
+            _ => {
+                low != Less
+                    && high != Greater
+                    && (1..=max)
+                        .any(|size| compare_length_literal(bound, size * unit) == Some(Equal))
+            }
+        });
+    }
+    None
+}
+
+/// 业务作用：取出 CHECK 和操作数的分组，保留函数调用与普通列名的语法区别。
+/// 参数说明：
+/// - `expression`：数据库目录中的规范化表达式或操作数。
+/// 返回：去掉完整的外围分组，含多个独立分组的表达式保持原样。
+fn unwrap_check_groups(mut expression: &str) -> &str {
+    while let Some(inner) = expression
+        .strip_prefix('(')
+        .and_then(|text| text.strip_suffix(')'))
+    {
+        let mut depth = 0_i32;
+        if !inner.bytes().all(|byte| {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            depth >= 0
+        }) || depth != 0
+        {
+            break;
+        }
+        expression = inner;
+    }
+    expression
+}
+
+/// 业务作用：按十进制精确比较长度字面量与正整数边界，避免宽字面量溢出或浮点舍入放过窄条件。
+/// 参数说明：
+/// - `literal`：MySQL 目录中的整数或定点十进制字面量。
+/// - `length`：完整身份合同的可达正整数长度。
+/// 返回：有效字面量与边界的顺序；非字面量返回空值。
+fn compare_length_literal(literal: &str, length: usize) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    let literal = unwrap_check_groups(literal);
+    let unsigned = literal.strip_prefix(['+', '-']).unwrap_or(literal);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if (whole.is_empty() && fraction.is_empty())
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    if literal.starts_with('-') {
+        return Some(Less);
+    }
+    let whole = whole.trim_start_matches('0');
+    let boundary = length.to_string();
+    let fractional = if fraction.bytes().any(|byte| byte != b'0') {
+        Greater
+    } else {
+        Equal
+    };
+    Some(
+        whole
+            .len()
+            .cmp(&boundary.len())
+            .then_with(|| whole.cmp(&boundary))
+            .then(fractional),
+    )
 }
 
 /// 业务作用：在角色事务域中建立跨副本共享的 HTTP nonce 一次性裁决表。

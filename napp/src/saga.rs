@@ -285,6 +285,7 @@ struct SagaHttpTransportSettings {
     producer_credentials: BTreeMap<String, String>,
     request_timeout_ms: Option<u64>,
     body_limit_bytes: Option<usize>,
+    command_body_limit_bytes: Option<usize>,
     concurrency_limit: Option<usize>,
 }
 
@@ -991,7 +992,7 @@ impl SagaRemoteClient {
                 "this Saga client is configured for direct start only",
             )
         })?;
-        let event_id = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, &payload).to_string();
+        let event_id = start_intent_event_id(&payload);
         let mut event = naoutbox_core::OutboxEvent {
             event_id: event_id.clone(),
             aggregate_type: "SagaStartIntent".to_owned(),
@@ -1022,6 +1023,14 @@ impl SagaRemoteClient {
     }
 }
 
+/// 业务作用：以可靠发起意图的原始持久字节生成受理身份，首次入库和投递前核对共用同一合同。
+/// 参数说明：
+/// - `payload`：完整的序列化发起请求字节。
+/// 返回：按可靠发起合同确定性派生的规范 UUID 文本。
+fn start_intent_event_id(payload: &[u8]) -> String {
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, payload).to_string()
+}
+
 #[async_trait::async_trait]
 impl OutboxPublisher for SagaStartIntentPublisher {
     /// 业务作用：投递已提交的 start-intent，只有明确收据与原业务和实例身份一致才允许标记投递成功。
@@ -1034,6 +1043,12 @@ impl OutboxPublisher for SagaStartIntentPublisher {
         if event.aggregate_type != "SagaStartIntent" || event.event_type != "saga.start.requested" {
             return Err(OutboxPublishError::new(
                 "Saga start-intent publisher received an unrelated event",
+            ));
+        }
+        // 受理凭据绑定的是原始字节。正文迁移或改写若丢失该联系，必须保留证据且禁止向远端发起。
+        if event.event_id != start_intent_event_id(&event.payload) {
+            return Err(OutboxPublishError::new(
+                "Saga start-intent body does not match its durable event identity",
             ));
         }
         // 存量意图也按同一合同裁决。确定性非法意图保留原始正文和死信凭据，避免阻塞后续有效事件。
@@ -3601,6 +3616,12 @@ impl OutboxPublisher for ManagedHttpPublisher {
             .await
             .map_err(|_| OutboxPublishError::transient("Saga HTTP delivery is uncertain"))?;
         let status = response.status();
+        // 413 明确说明本次正文未被接收。旧部署已经提交的超限事件应进入可对账的死信，而非反复堵住同源事件。
+        if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            return Err(OutboxPublishError::new(
+                "Saga HTTP receiver rejected an oversized body",
+            ));
+        }
         if status.is_server_error() {
             return Err(OutboxPublishError::transient(
                 "Saga HTTP receiver did not return a commit receipt",
@@ -4798,6 +4819,22 @@ impl SagaSettings {
             }
             _ => self.datasource_ref.as_deref(),
         }
+    }
+
+    /// 业务作用：取得 HTTP 首步命令的发送正文合同，按部署方配置覆盖参与方和中间代理可承载的最小容量。
+    /// 参数说明: 无。
+    /// 返回：HTTP 数据面返回正字节上限，非 HTTP 数据面沿用自己的投递合同。
+    fn initial_command_body_limit(&self) -> Option<std::num::NonZeroUsize> {
+        let transport = self.transport.command_result.as_ref()?;
+        if transport.kind != Some(SagaTransportKind::Http) {
+            return None;
+        }
+        let http = transport.http.as_ref()?;
+        std::num::NonZeroUsize::new(
+            http.command_body_limit_bytes
+                .or(http.body_limit_bytes)
+                .unwrap_or(1024 * 1024),
+        )
     }
 
     /// 业务作用：把嵌套协调预算投影成运行核心的封闭配置。
@@ -12009,7 +12046,8 @@ async fn build_managed_orchestrator_plan(
                             "managed MySQL orchestrator construction failed",
                             error,
                         )
-                    })?,
+                    })?
+                    .with_initial_command_body_limit(settings.initial_command_body_limit()),
                 ))
             }
             #[cfg(not(feature = "saga"))]
@@ -12033,7 +12071,8 @@ async fn build_managed_orchestrator_plan(
                             "managed PostgreSQL orchestrator construction failed",
                             error,
                         )
-                    })?,
+                    })?
+                    .with_initial_command_body_limit(settings.initial_command_body_limit()),
                 ))
             }
             #[cfg(not(feature = "saga-pgsql"))]
@@ -17074,7 +17113,10 @@ fn validate_managed_transport_settings(
                 "HTTP request timeout",
                 phase,
             )?;
-            if http.body_limit_bytes == Some(0) || http.concurrency_limit == Some(0) {
+            if http.body_limit_bytes == Some(0)
+                || http.command_body_limit_bytes == Some(0)
+                || http.concurrency_limit == Some(0)
+            {
                 return Err(saga_error(
                     phase,
                     "managed Saga HTTP body and concurrency limits must be positive",

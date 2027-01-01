@@ -156,6 +156,8 @@ pub enum StartSagaError {
     DefinitionInactive,
     /// 正文格式、schema 或双重输入来源不符合冻结步骤合同。
     InvalidPayload,
+    /// 首步命令的实际编码大小超过指定数据面的正文上限。
+    CommandBodyTooLarge,
     /// 已发布 definition 没有可执行步骤。
     DefinitionEmpty,
     /// Saga 身份或业务幂等槽已被不同启动请求占用。
@@ -188,6 +190,9 @@ impl std::fmt::Display for StartSagaError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::InvalidPayload => "Saga payload contract is invalid",
+            Self::CommandBodyTooLarge => {
+                "encoded initial Saga command exceeds transport body limit"
+            }
             Self::DefinitionInactive => "Saga workflow definition is not active",
             Self::DefinitionEmpty => "Saga workflow definition has no steps",
             Self::RequestConflict => "Saga identity is already bound to a different start request",
@@ -308,6 +313,7 @@ pub struct Orchestrator<B: SagaBackend> {
     backend: B,
     registry: RwLock<Arc<DefinitionRegistry>>,
     config: OrchestratorConfig,
+    initial_command_body_limit: Option<std::num::NonZeroUsize>,
     /// 每个 runtime 实例独立的 fencing token 发行域；不承载业务状态或租约归属。
     fencing_tokens: TimerFencingTokenIssuer,
 }
@@ -569,6 +575,7 @@ where
             backend: B::default_backend()?,
             registry: RwLock::new(Arc::new(registry)),
             config,
+            initial_command_body_limit: None,
             fencing_tokens: TimerFencingTokenIssuer::new(),
         })
     }
@@ -591,8 +598,21 @@ where
             backend: B::backend_for(datasource.as_ref())?,
             registry: RwLock::new(Arc::new(registry)),
             config,
+            initial_command_body_limit: None,
             fencing_tokens: TimerFencingTokenIssuer::new(),
         })
+    }
+
+    /// 业务作用：绑定新建 Saga 的首步命令编码上限，避免把无法投递的命令和实例一起提交。
+    /// 参数说明：
+    /// - `limit`：选定传输、参与方及中间代理都能接收的最大正文；空值不施加额外上限。
+    /// 返回：使用此上限的 Orchestrator。已存在实例的原样重放仍返回持久收据。
+    pub fn with_initial_command_body_limit(
+        mut self,
+        limit: Option<std::num::NonZeroUsize>,
+    ) -> Self {
+        self.initial_command_body_limit = limit;
+        self
     }
 
     /// 业务作用：读取 Orchestrator 全部本地持久与事务链绑定的 datasource 身份。
@@ -1271,6 +1291,7 @@ where
                 None,
                 request.now_ms,
                 instance.version,
+                self.initial_command_body_limit,
             )
             .await?;
             // 实例级 deadline 与创建同事务:实例一旦可见即受全局期限保护。
@@ -2137,6 +2158,7 @@ where
                         Some(operation_id),
                         now_ms,
                         version,
+                        None,
                     )
                     .await?;
                     Ok(SagaStatus::Compensating)
@@ -2351,6 +2373,7 @@ where
                 Some(operation_id),
                 now_ms,
                 version,
+                None,
             )
             .await?;
             Ok(SagaStatus::WaitingResolution)
@@ -3215,6 +3238,7 @@ where
                         None,
                         context.now_ms,
                         version,
+                        None,
                     )
                     .await?;
                     Ok(SagaStatus::Compensating)
@@ -3325,6 +3349,7 @@ where
                     None,
                     now_ms,
                     version,
+                    None,
                 )
                 .await?;
             }
@@ -3366,6 +3391,7 @@ where
             None,
             now_ms,
             version,
+            None,
         )
         .await?;
         Ok(Some(SagaStatus::Cancelling))
@@ -3449,7 +3475,7 @@ where
             )
             .await?;
         self.issue_command(
-            instance, step_def, phase, attempt, None, None, now_ms, version,
+            instance, step_def, phase, attempt, None, None, now_ms, version, None,
         )
         .await?;
         Ok(Some(required_status))
@@ -3542,6 +3568,7 @@ where
                     None,
                     context.now_ms,
                     version,
+                    None,
                 )
                 .await?;
                 Ok(SagaStatus::Running)
@@ -3635,6 +3662,7 @@ where
                     None,
                     context.now_ms,
                     version,
+                    None,
                 )
                 .await?;
                 Ok(SagaStatus::Compensating)
@@ -3717,6 +3745,7 @@ where
                     None,
                     context.now_ms,
                     version,
+                    None,
                 )
                 .await?;
                 Ok(SagaStatus::Compensating)
@@ -3833,6 +3862,7 @@ where
                 None,
                 context.now_ms,
                 version,
+                None,
             )
             .await?;
         }
@@ -3887,6 +3917,7 @@ where
             None,
             context.now_ms,
             version,
+            None,
         )
         .await?;
         Ok(SagaStatus::WaitingResolution)
@@ -4158,6 +4189,7 @@ where
     /// - `recovery_operation_id`: 已审计人工恢复身份；普通自动命令为空。
     /// - `now_ms`: 当前时刻。
     /// - `expected_version`: timer 登记的实例版本（推进后的版本）。
+    /// - `body_limit`：新实例首条命令的完整编码上限，已有实例的推进不使用创建门禁。
     ///
     /// 返回：三件套全部落库返回 `Ok`；任一失败返回错误使整个事务回滚。
     #[allow(clippy::too_many_arguments)]
@@ -4171,15 +4203,11 @@ where
         recovery_operation_id: Option<&str>,
         now_ms: i64,
         expected_version: u64,
+        body_limit: Option<std::num::NonZeroUsize>,
     ) -> anyhow::Result<()> {
         let step = step_def.name();
         let effect = EffectId::derive(&instance.saga_id, instance.definition_version, step, phase);
         let command = CommandId::derive(&effect, attempt);
-        // journal 先占身份,再写命令:结果事件永远能找到去重锚点。
-        self.backend
-            .store()
-            .record_attempt_started(&instance.saga_id, step, phase, attempt, &effect, &command)
-            .await?;
         // 兼容输入继续写原有 JSON 字段；显式 bytes 输入只写 raw_payload，不能丢失字节或 schema。
         let (payload, raw_payload) = match payload {
             Some(CommandInput::Json(value)) => (Some(value), None),
@@ -4214,6 +4242,15 @@ where
                 .with_traceparent(base.child(natelemetry::random_span_id()).to_traceparent()),
             None => envelope.to_outbox_event()?,
         };
+        // 按真正入库的编码字节裁决。新建事务在发出首条命令之前失败时必须整体回滚。
+        if body_limit.is_some_and(|limit| event.payload.len() > limit.get()) {
+            return Err(StartSagaError::CommandBodyTooLarge.into());
+        }
+        // journal 先占身份,再写命令:结果事件永远能找到去重锚点。
+        self.backend
+            .store()
+            .record_attempt_started(&instance.saga_id, step, phase, attempt, &effect, &command)
+            .await?;
         // 关键双写:命令进 Outbox 必须与状态迁移同事务,事务外 autocommit 被拒绝。
         // 租户归因取已提交实例身份(受信写入上下文),供 Outbox 层配额与对账使用;
         // 绝不从命令 payload 解析租户。

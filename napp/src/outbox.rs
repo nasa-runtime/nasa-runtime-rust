@@ -1335,7 +1335,7 @@ impl OutboxHandle {
              # HELP napp_outbox_retention_oldest_candidate_age_ms Age of the oldest retention candidate observed in the latest round (0 = none).\n\
              # TYPE napp_outbox_retention_oldest_candidate_age_ms gauge\n\
              napp_outbox_retention_oldest_candidate_age_ms {}\n\
-             # HELP napp_outbox_retention_lock_contention_total Rounds yielded because delete/disposal statements hit row-lock wait timeout or deadlock.\n\
+             # HELP napp_outbox_retention_lock_contention_total Rounds deferred because eligible rows could not be locked or storage reported a lock conflict.\n\
              # TYPE napp_outbox_retention_lock_contention_total counter\n\
              napp_outbox_retention_lock_contention_total {}\n\
              # HELP napp_outbox_retention_commit_uncertain_total Rounds whose deletion COMMIT was sent but acknowledgement could not be confirmed.\n\
@@ -2989,23 +2989,29 @@ async fn run_retention_loop(
                 .archive
                 .as_ref()
                 .map(|archive| archive.value().as_ref() as &(dyn OutboxArchive + Sync));
-            let outcome = outbox.retention_round(&plan.policy, archive, now_ms).await;
+            let mut report = naoutbox_core::RetentionRoundReport::default();
+            let outcome = outbox
+                .retention_round_with_progress(&plan.policy, archive, now_ms, &mut report)
+                .await;
             state.retention_rounds.fetch_add(1, Ordering::Relaxed);
+            // 每个批次独立提交。后续归档或删除失败时也累计已确认进度，未知 COMMIT 仍单独计数。
+            state
+                .retention_archived
+                .fetch_add(report.archived, Ordering::Relaxed);
+            state
+                .retention_deleted_dispatched
+                .fetch_add(report.deleted_dispatched, Ordering::Relaxed);
+            state
+                .retention_deleted_dead
+                .fetch_add(report.deleted_dead, Ordering::Relaxed);
+            if outcome.is_ok() || report.oldest_candidate_age_ms.is_some() {
+                state.retention_oldest_candidate_age_ms.store(
+                    report.oldest_candidate_age_ms.unwrap_or(0).max(0) as u64,
+                    Ordering::Relaxed,
+                );
+            }
             match outcome {
-                Ok(report) => {
-                    state
-                        .retention_archived
-                        .fetch_add(report.archived, Ordering::Relaxed);
-                    state
-                        .retention_deleted_dispatched
-                        .fetch_add(report.deleted_dispatched, Ordering::Relaxed);
-                    state
-                        .retention_deleted_dead
-                        .fetch_add(report.deleted_dead, Ordering::Relaxed);
-                    state.retention_oldest_candidate_age_ms.store(
-                        report.oldest_candidate_age_ms.unwrap_or(0).max(0) as u64,
-                        Ordering::Relaxed,
-                    );
+                Ok(()) => {
                     if report.budget_exhausted {
                         state
                             .retention_budget_exhausted

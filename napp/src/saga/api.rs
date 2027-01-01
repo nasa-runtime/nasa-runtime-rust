@@ -30,6 +30,7 @@ pub(super) struct SagaApiStart {
 /// 业务作用：封闭创建入口的业务失败分类，协议适配器只映射状态码，不重新推断错误原因。
 pub(super) enum SagaApiStartFailure {
     Invalid,
+    CommandTooLarge,
     PermissionDenied,
     DefinitionInactive,
     DefinitionMismatch,
@@ -49,6 +50,7 @@ impl SagaApiStartFailure {
         use axum::http::StatusCode;
         match self {
             Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::CommandTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::PermissionDenied => StatusCode::FORBIDDEN,
             Self::DefinitionInactive => StatusCode::UNPROCESSABLE_ENTITY,
             Self::DefinitionMismatch | Self::RequestConflict => StatusCode::CONFLICT,
@@ -66,6 +68,9 @@ impl SagaApiStartFailure {
     pub(super) fn grpc_status(self) -> nagrpc::Status {
         match self {
             Self::Invalid => nagrpc::Status::invalid_argument("Saga start request is invalid"),
+            Self::CommandTooLarge => nagrpc::Status::invalid_argument(
+                "encoded initial Saga command exceeds transport body limit",
+            ),
             Self::PermissionDenied => {
                 nagrpc::Status::permission_denied("Saga start permission is required")
             }
@@ -405,6 +410,9 @@ impl SagaOrchestratorApi {
         .map_err(
             |error| match nasaga_runtime::StartSagaError::from_error(&error) {
                 Some(nasaga_runtime::StartSagaError::InvalidPayload) => Failure::Invalid,
+                Some(nasaga_runtime::StartSagaError::CommandBodyTooLarge) => {
+                    Failure::CommandTooLarge
+                }
                 Some(nasaga_runtime::StartSagaError::RequestConflict) => Failure::RequestConflict,
                 Some(nasaga_runtime::StartSagaError::TenantQuotaExceeded) => Failure::Quota,
                 Some(

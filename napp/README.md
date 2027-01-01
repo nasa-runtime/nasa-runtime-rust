@@ -1114,12 +1114,20 @@ saga:
       kind: http
       http:
         shared_replay_claim: saga-http-replay
+        body_limit_bytes: 1048576
+        command_body_limit_bytes: 1048576
         command_credential_ref: saga-command
         result_credential_ref: saga-result
         routing:
           mode: capability-registry
           address_policy_ref: saga-participant-routing
 ~~~
+
+`saga.transport.command_result.http.command_body_limit_bytes` 限制编排端首条 HTTP 命令的编码字节数。
+省略时沿用 `body_limit_bytes`，两者都省略时为 1048576 字节。部署时将其设为这条发送路径上参与方和
+代理接受的最小上限。首条命令超过上限时，创建事务回滚，HTTP start 返回 413，gRPC start 返回
+`InvalidArgument`。已进入 Outbox 的命令若收到明确的 HTTP 413，将按确定性拒绝交由死信策略处置。
+超时、缺少可确认的响应和其它结果不明的情形仍按原事件重投。
 
 动态 Catalog 允许空定义启动；未知或未激活的 workflow 仍确定性拒绝。流程所有者通过
 `#[nasa::saga_workflow]` 提供完整 definition；`napp` 使用 `registry_client` 指定的 Ed25519 私钥对
@@ -1232,7 +1240,8 @@ definition_version 与 business_key，使用 SagaRemoteClient::start 和 get；�
 重试。reliable_start 需要 client.datasource_ref，并在当前同源业务事务内调用 enqueue_start：业务事实
 与 SagaStartIntent 同时提交，after-commit 只唤醒 dispatcher，不在业务请求线程执行远端网络调用。
 三种发起入口共用 `trigger_id` 校验，要求非空、最多 190 个 UTF-8 字节、无首尾空白和控制字符。
-已提交的 start-intent 若无法通过领域校验，将按确定性失败裁决并保留原事件与正文。使用死信策略时可在
+可靠 client 在发起远端请求前，用持久化正文的原始字节复算受理事件 ID。领域校验失败或事件 ID 不匹配时，
+按确定性失败裁决并保留原事件与正文。使用死信策略时可在
 Outbox 中核对事件身份、租户、尝试次数及死信时刻，再按业务事实决定后续处置。
 调用方在本地受理结果不明时可原样重试。已留存的相同意图在正文、路由、租户和追踪上下文核验成功后
 返回原事件身份，不重复占用配额或触发唤醒。调用方仍须保证同事务中的业务写入可重试，并为超过

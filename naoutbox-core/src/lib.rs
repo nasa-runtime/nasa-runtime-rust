@@ -899,6 +899,25 @@ pub trait DurableOutboxRetention: Send + Sync {
         archive: Option<&(dyn OutboxArchive + Sync)>,
         now_ms: i64,
     ) -> Result<RetentionRoundReport, OutboxStoreError>;
+
+    /// 业务作用：让受管调用方在轮次失败时仍能累计已经取得的收据和已经明确提交的删除。
+    /// 参数说明：
+    /// - `policy`：当前清理策略。
+    /// - `archive`：可选幂等归档端。
+    /// - `now_ms`：本轮用于候选资格的统一时钟。
+    /// - `report`：由本轮覆盖的进度报告，包含已确认事实。
+    /// 返回：轮次成功或提前结束时返回成功；失败返回错误并保留可证明的进度。默认实现只提供成功报告。
+    async fn retention_round_with_progress(
+        &self,
+        policy: &OutboxRetentionPolicy,
+        archive: Option<&(dyn OutboxArchive + Sync)>,
+        now_ms: i64,
+        report: &mut RetentionRoundReport,
+    ) -> Result<(), OutboxStoreError> {
+        *report = RetentionRoundReport::default();
+        *report = self.retention_round(policy, archive, now_ms).await?;
+        Ok(())
+    }
 }
 
 /// 持久 Outbox 提交后唤醒合同；通知只优化本进程延迟，数据库轮询仍是最终事实来源。

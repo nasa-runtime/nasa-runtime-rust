@@ -31,6 +31,7 @@ const PUBLISH_TIMEOUT_MS: u64 = 25 * 1_000;
 const TRANSACTION_BUDGET_EXHAUSTED: &str = "outbox database transaction budget exhausted";
 const TRANSACTION_BEGIN_TIMED_OUT: &str =
     "outbox database transaction could not start within budget";
+const OWNER_LOCKS_UNAVAILABLE: &str = "outbox owner storage lock contention";
 const OWNER_WRITE_BUDGET: Duration = Duration::from_millis(500);
 const POLL_BUDGET: Duration = Duration::from_secs(2);
 const CONFIRMATION_BUDGET: Duration = Duration::from_secs(3);
@@ -1849,7 +1850,7 @@ impl PgOutbox {
         .bind(lease_ms)
         .fetch_optional(&mut *transaction)
         .await
-        .map_err(map_err)?;
+        .map_err(map_owner_statement_error)?;
         let Some((stored_role, stored_lane, stored_owner, token)) = claimed else {
             budget.apply(&mut transaction, None).await?;
             commit_transaction(transaction).await?;
@@ -1874,9 +1875,9 @@ impl PgOutbox {
         sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
             .execute(&mut *transaction)
             .await
-            .map_err(map_err)?;
+            .map_err(map_owner_statement_error)?;
         budget.apply(&mut transaction, None).await?;
-        ensure_owner(&mut transaction, &claim).await?;
+        ensure_owner_with_errors(&mut transaction, &claim, map_owner_statement_error).await?;
         budget.apply(&mut transaction, None).await?;
         commit_transaction(transaction).await?;
         Ok(Some(claim))
@@ -2229,8 +2230,24 @@ async fn guard_owner_write(
     sqlx::query("LOCK TABLE outbox_dispatch_owner IN ROW EXCLUSIVE MODE")
         .execute(&mut **transaction)
         .await
-        .map_err(map_err)?;
+        .map_err(map_owner_statement_error)?;
     verify_owner_triggers_on(transaction).await
+}
+
+/// 业务作用：区分 owner SQL 的锁等待、死锁和受限语句取消，供清理阶段保留准确分类。
+/// 参数说明：
+/// - `error`：owner 事务中的 PostgreSQL 错误。
+/// 返回：可识别的等待冲突使用稳定分类，其余错误使用通用脱敏分类。
+fn map_owner_statement_error(error: sqlx::Error) -> OutboxStoreError {
+    if error
+        .as_database_error()
+        .and_then(|database| database.code())
+        .is_some_and(|code| matches!(code.as_ref(), "55P03" | "40P01" | "57014"))
+    {
+        OutboxStoreError::new(OWNER_LOCKS_UNAVAILABLE)
+    } else {
+        map_err(error)
+    }
 }
 
 /// 业务作用：锁定 owner 行，在等待结束后以新的数据库时间复验租权。
@@ -3022,6 +3039,23 @@ impl DurableOutboxRetention for PgOutbox {
         now_ms: i64,
     ) -> Result<RetentionRoundReport, OutboxStoreError> {
         PgOutbox::retention_round(self, policy, archive, now_ms).await
+    }
+
+    /// 业务作用：把本后端各批的明确清理事实与最终轮次错误一起传给受管层。
+    /// 参数说明：
+    /// - `policy`：冻结的保留策略。
+    /// - `archive`：清理需要的幂等归档端。
+    /// - `now_ms`：轮次的候选时钟。
+    /// - `report`：已确认收据和删除的累计目标。
+    /// 返回：成功时轮次已结束；失败保留已有进度，结果不明确的删除不进入计数。
+    async fn retention_round_with_progress(
+        &self,
+        policy: &OutboxRetentionPolicy,
+        archive: Option<&(dyn OutboxArchive + Sync)>,
+        now_ms: i64,
+        report: &mut RetentionRoundReport,
+    ) -> Result<(), OutboxStoreError> {
+        PgOutbox::retention_round_with_progress(self, policy, archive, now_ms, report).await
     }
 }
 

@@ -341,6 +341,30 @@ impl MySqlOutbox {
     where
         A: OutboxArchive + ?Sized,
     {
+        let mut report = RetentionRoundReport::default();
+        self.retention_round_with_progress(policy, archive, now_ms, &mut report)
+            .await?;
+        Ok(report)
+    }
+
+    /// 业务作用：执行保留清理并在轮次失败时保留已获得的归档收据与已确认删除。
+    /// 参数说明：
+    /// - `policy`：冻结的保留策略。
+    /// - `archive`：需要收据时使用的幂等归档端。
+    /// - `now_ms`：固定的轮次候选时钟。
+    /// - `report`：本轮进度，进入轮次时重置，只累计明确事实。
+    /// 返回：候选已处理或按预算结束时成功，错误仍返回原分类和已确认进度。
+    pub async fn retention_round_with_progress<A>(
+        &self,
+        policy: &OutboxRetentionPolicy,
+        archive: Option<&A>,
+        now_ms: i64,
+        report: &mut RetentionRoundReport,
+    ) -> Result<(), OutboxStoreError>
+    where
+        A: OutboxArchive + ?Sized,
+    {
+        *report = RetentionRoundReport::default();
         policy.validate().map_err(|reason| {
             OutboxStoreError::new(format!("invalid retention policy: {reason}"))
         })?;
@@ -362,7 +386,6 @@ impl MySqlOutbox {
             ));
         }
 
-        let mut report = RetentionRoundReport::default();
         // 预算从轮次入口起算:取连接、竞争 claim、会话配置与最终释放都是本轮墙钟的一部分,
         // 只从主体开始计时会让 round_time_budget_ms 不是完整轮次的上界。
         let deadline = Instant::now()
@@ -385,7 +408,7 @@ impl MySqlOutbox {
                 // 只有等待连接超过本轮 deadline 才属于预算耗尽；尚未取得任何权威，
                 // 返回时没有数据库副作用。
                 report.budget_exhausted = true;
-                return Ok(report);
+                return Ok(());
             }
         };
         let natx::Conn::Pool(connection) = connection else {
@@ -400,7 +423,7 @@ impl MySqlOutbox {
         if now >= deadline {
             drop(claim);
             report.budget_exhausted = true;
-            return Ok(report);
+            return Ok(());
         }
         // 服务端锁等待参数为 0 只约束锁竞争，不能约束连接层卡顿；客户端 deadline
         // 负责在提交前安全弃连，连接断开会释放可能已取得但未回包的 named lock。
@@ -421,13 +444,13 @@ impl MySqlOutbox {
             Err(_) => {
                 drop(claim);
                 report.budget_exhausted = true;
-                return Ok(report);
+                return Ok(());
             }
         };
         if acquired != Some(1) {
             claim.disarm();
             report.claim_contended = true;
-            return Ok(report);
+            return Ok(());
         }
         // 收紧锁等待前先捕获原值:连接来自通用业务池,收紧只在本轮有效,归还前由
         // release 复原。捕获/收紧失败即弃连,不让配置状态不明的连接执行清理或回池。
@@ -435,7 +458,7 @@ impl MySqlOutbox {
         if now >= deadline {
             drop(claim);
             report.budget_exhausted = true;
-            return Ok(report);
+            return Ok(());
         }
         match tokio::time::timeout(deadline - now, claim.tighten_lock_wait()).await {
             Ok(Ok(())) => {}
@@ -449,12 +472,12 @@ impl MySqlOutbox {
                 // 会话配置尚未完整确认时绝不回池；断开同时释放 retention claim。
                 drop(claim);
                 report.budget_exhausted = true;
-                return Ok(report);
+                return Ok(());
             }
         }
 
         let outcome = self
-            .retention_round_inner(policy, archive, now_ms, deadline, &mut claim, &mut report)
+            .retention_round_inner(policy, archive, now_ms, deadline, &mut claim, report)
             .await;
         match outcome {
             // 只有本轮完整走完才允许把连接交还池:release 确认会话配置已复原且 named
@@ -467,7 +490,7 @@ impl MySqlOutbox {
                 {
                     report.budget_exhausted = true;
                 }
-                Ok(report)
+                Ok(())
             }
             // 预算中断:某个数据库步骤被剩余预算截断,连接上可能残留半途协议状态或
             // 裸事务——弃用连接(Drop 标记关闭),服务端断开时隐式回滚并释放 named
@@ -475,7 +498,7 @@ impl MySqlOutbox {
             Ok(InnerEnd::BudgetAbandon) => {
                 report.budget_exhausted = true;
                 drop(claim);
-                Ok(report)
+                Ok(())
             }
             // 任一错误(含处置事务中途失败):同样弃用连接。裸 BEGIN 不产生 SQLx 事务
             // guard,池归还路径只做 ping,不会替我们回滚——未回滚的处置行、行锁与

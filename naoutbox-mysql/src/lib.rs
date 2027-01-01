@@ -2712,6 +2712,23 @@ impl DurableOutboxRetention for MySqlOutbox {
     ) -> Result<RetentionRoundReport, OutboxStoreError> {
         MySqlOutbox::retention_round(self, policy, archive, now_ms).await
     }
+
+    /// 业务作用：把本后端各批的明确清理事实与最终轮次错误一起传给受管层。
+    /// 参数说明：
+    /// - `policy`：冻结的保留策略。
+    /// - `archive`：清理需要的幂等归档端。
+    /// - `now_ms`：轮次的候选时钟。
+    /// - `report`：已确认收据和删除的累计目标。
+    /// 返回：成功时轮次已结束；失败保留已有进度，结果不明确的删除不进入计数。
+    async fn retention_round_with_progress(
+        &self,
+        policy: &OutboxRetentionPolicy,
+        archive: Option<&(dyn OutboxArchive + Sync)>,
+        now_ms: i64,
+        report: &mut RetentionRoundReport,
+    ) -> Result<(), OutboxStoreError> {
+        MySqlOutbox::retention_round_with_progress(self, policy, archive, now_ms, report).await
+    }
 }
 
 impl DurableOutboxWakeup for MySqlOutbox {

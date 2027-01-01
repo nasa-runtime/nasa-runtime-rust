@@ -159,6 +159,8 @@ outbox:
 - retention 使用独立 session claim 和有界批次。提交前步骤服从单轮 deadline；删除 `COMMIT` 发出后
   等待数据库应答。提交应答不确定单独计入
   `napp_outbox_retention_commit_uncertain_total`，不虚增删除数或最近成功时刻，下一轮按数据库事实收敛。
+  后续批次失败时，已确认的归档和删除仍计入受管累计值。独立调用方可通过
+  `retention_round_with_progress` 同时读取已确认进度和轮次错误。
 
 ## 主要边界
 
