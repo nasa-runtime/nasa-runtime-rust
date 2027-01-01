@@ -67,7 +67,8 @@ pub(super) async fn next(
              LEFT JOIN pg_attribute att ON att.attrelid=i.indrelid AND att.attnum=i.indkey[k.n] \
              LEFT JOIN pg_opclass op ON op.oid=i.indclass[k.n] \
              WHERE att.attname IS DISTINCT FROM k.name OR op.oid IS NULL OR NOT op.opcdefault \
-                OR op.opcintype<>att.atttypid OR op.opcmethod<>c.relam \
+                OR (op.opcintype<>att.atttypid AND NOT (k.n<2 AND att.atttypid='varchar'::regtype \
+                    AND op.opcintype='text'::regtype)) OR op.opcmethod<>c.relam \
                 OR i.indcollation[k.n]<>CASE WHEN k.n<2 THEN 'pg_catalog.\"C\"'::regcollation::oid ELSE 0::oid END) \
          AND regexp_replace(pg_get_expr(i.indpred,i.indrelid),'[()[:space:]]','','g')='NOTdispatchedANDNOTdead')",
     )

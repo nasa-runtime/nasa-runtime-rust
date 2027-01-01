@@ -109,7 +109,7 @@ impl PgOutbox {
                         .await?;
                 if report.published == 1 {
                     // 发布成功仍须在原fence下精确确认并释放名额，不能把轮转后继当作成功前缀。
-                    self.mark_dispatched_exact(&claim, std::slice::from_ref(&row))
+                    self.persist_delivery(&claim, std::slice::from_ref(&row), None, None)
                         .await?;
                 }
                 report
