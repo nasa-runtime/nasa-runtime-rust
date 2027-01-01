@@ -3,17 +3,21 @@
 //! retention 使用独立数据库 owner 行，不持有 dispatcher owner。候选读取和删除都复验 fencing；
 //! 待投递行被 SQL 条件结构性排除，死信删除还要求独立批准与归档收据。
 
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use naoutbox_core::{
     confirm_archive_receipt, ArchiveReceipt, OutboxArchive, OutboxRetentionPolicy,
     RetentionRoundReport,
 };
-use sqlx::Row as _;
+use sqlx::{Postgres, Row as _, Transaction};
 
 use super::{
-    ensure_owner, map_err, verify_dead_disposal_schema_on, verify_owner, OutboxStoreError,
-    OwnerClaim, PendingRow, PgOutbox, MAX_EVENT_ID_BYTES, OWNER_LEASE_MS,
+    ensure_owner_with_errors, map_err, verify_dead_disposal_schema_on, verify_owner,
+    OutboxStoreError, OwnerClaim, PendingRow, PgOutbox, TransactionBudget, MAX_EVENT_ID_BYTES,
+    OWNER_LEASE_MS, TRANSACTION_BEGIN_TIMED_OUT, TRANSACTION_BUDGET_EXHAUSTED,
 };
 
 pub(super) const RETENTION_OWNER_ROLE: &str = "retention";
@@ -110,6 +114,10 @@ impl PgOutbox {
                 report.claim_contended = true;
                 return Ok(report);
             }
+            Ok(Err(error)) if retention_deadline_error(&error, deadline) => {
+                report.budget_exhausted = true;
+                return Ok(report);
+            }
             Ok(Err(error)) => return Err(error),
             Err(_) => {
                 report.budget_exhausted = true;
@@ -123,13 +131,17 @@ impl PgOutbox {
         match outcome {
             Ok(mut report) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if remaining.as_millis() == 0 {
                     report.budget_exhausted = true;
                     return Ok(report);
                 }
                 // 受控结束时尽早释放 owner；若释放本身越过预算，不再假定成功，由租约到期门禁兜底。
                 match tokio::time::timeout(remaining, claim.release()).await {
                     Ok(Ok(())) => Ok(report),
+                    Ok(Err(error)) if retention_deadline_error(&error, deadline) => {
+                        report.budget_exhausted = true;
+                        Ok(report)
+                    }
                     Ok(Err(error)) => Err(error),
                     Err(_) => {
                         report.budget_exhausted = true;
@@ -171,38 +183,33 @@ impl PgOutbox {
     where
         A: OutboxArchive + ?Sized,
     {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            report.budget_exhausted = true;
-            return Ok(report);
-        }
-        report.oldest_candidate_age_ms =
-            match tokio::time::timeout(remaining, self.oldest_candidate_age(claim, policy, now_ms))
-                .await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    report.budget_exhausted = true;
-                    return Ok(report);
-                }
-            };
+        report.oldest_candidate_age_ms = match self
+            .oldest_candidate_age(claim, policy, now_ms, deadline)
+            .await
+        {
+            Ok(age) => age,
+            Err(error) if retention_deadline_error(&error, deadline) => {
+                report.budget_exhausted = true;
+                return Ok(report);
+            }
+            Err(error) => return Err(error),
+        };
 
         loop {
             if Instant::now() >= deadline {
                 report.budget_exhausted = true;
                 break;
             }
-            let candidates = match tokio::time::timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                self.fetch_retention_candidates(claim, policy, now_ms),
-            )
-            .await
+            let candidates = match self
+                .fetch_retention_candidates(claim, policy, now_ms, deadline)
+                .await
             {
-                Ok(result) => result?,
-                Err(_) => {
+                Ok(rows) => rows,
+                Err(error) if retention_deadline_error(&error, deadline) => {
                     report.budget_exhausted = true;
                     break;
                 }
+                Err(error) => return Err(error),
             };
             if candidates.is_empty() {
                 break;
@@ -263,11 +270,7 @@ impl PgOutbox {
                 .await
             {
                 Ok(deleted) => deleted,
-                Err(error)
-                    if error.reason == RETENTION_BUDGET_EXHAUSTED_REASON
-                        || (error.reason == RETENTION_LOCK_CONTENTION_REASON
-                            && Instant::now() >= deadline) =>
-                {
+                Err(error) if retention_deadline_error(&error, deadline) => {
                     report.budget_exhausted = true;
                     break;
                 }
@@ -305,6 +308,7 @@ impl PgOutbox {
     /// - `claim`：本轮 retention owner 权威。
     /// - `policy`：冻结保留策略。
     /// - `now_ms`：统一 epoch 毫秒时钟。
+    /// - `deadline`：从申请连接起共用的轮次截止时间。
     ///
     /// 返回：存在候选时返回非负年龄；无候选返回 `None`；失权或数据库失败返回错误。
     async fn oldest_candidate_age(
@@ -312,12 +316,14 @@ impl PgOutbox {
         claim: &OwnerClaim,
         policy: &OutboxRetentionPolicy,
         now_ms: i64,
+        deadline: Instant,
     ) -> Result<Option<i64>, OutboxStoreError> {
-        let mut transaction = claim.pool.begin().await.map_err(map_err)?;
+        let (mut transaction, budget) = begin_retention(claim, deadline).await?;
         // 年龄观测会驱动治理决策，先复验 owner，避免失权实例继续产出本轮报告。
-        ensure_owner(&mut transaction, claim).await?;
+        ensure_owner_with_errors(&mut transaction, claim, map_statement_error).await?;
         let dispatched_before = now_ms.saturating_sub(policy.dispatched_min_age_ms);
         let dead_before = policy.dead_min_age_ms.map(|age| now_ms.saturating_sub(age));
+        budget.apply(&mut transaction, None).await?;
         let oldest: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(lifecycle_at_ms) FROM ( \
              SELECT dispatched_at_ms AS lifecycle_at_ms FROM outbox_event \
@@ -333,7 +339,8 @@ impl PgOutbox {
         .bind(dead_before.unwrap_or(-1))
         .fetch_one(&mut *transaction)
         .await
-        .map_err(map_err)?;
+        .map_err(map_statement_error)?;
+        budget.apply(&mut transaction, None).await?;
         transaction.commit().await.map_err(map_commit_error)?;
         Ok(oldest.map(|value| now_ms.saturating_sub(value).max(0)))
     }
@@ -344,6 +351,7 @@ impl PgOutbox {
     /// - `claim`：本轮 retention owner 权威。
     /// - `policy`：冻结保留策略。
     /// - `now_ms`：统一 epoch 毫秒时钟。
+    /// - `deadline`：从申请连接起共用的轮次截止时间。
     ///
     /// 返回：按生命周期与 `id` 稳定排序的候选；失权、提交不确定或数据库失败返回错误。
     async fn fetch_retention_candidates(
@@ -351,15 +359,17 @@ impl PgOutbox {
         claim: &OwnerClaim,
         policy: &OutboxRetentionPolicy,
         now_ms: i64,
+        deadline: Instant,
     ) -> Result<Vec<RetentionCandidate>, OutboxStoreError> {
-        let mut transaction = claim.pool.begin().await.map_err(map_err)?;
+        let (mut transaction, budget) = begin_retention(claim, deadline).await?;
         // 在候选加锁前先锁定 owner 行，确保本轮领取与权威复验属于同一数据库事务。
-        ensure_owner(&mut transaction, claim).await?;
+        ensure_owner_with_errors(&mut transaction, claim, map_statement_error).await?;
         let dispatched_before = now_ms.saturating_sub(policy.dispatched_min_age_ms);
         let dead_before = policy
             .dead_min_age_ms
             .map(|age| now_ms.saturating_sub(age))
             .unwrap_or(-1);
+        budget.apply(&mut transaction, None).await?;
         let rows = sqlx::query(
             "SELECT id, event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, \
              tenant, channel, attempts::bigint, CASE WHEN dead THEN 1 ELSE 0 END AS candidate_kind, \
@@ -375,7 +385,7 @@ impl PgOutbox {
         .bind(i64::from(policy.batch_limit))
         .fetch_all(&mut *transaction)
         .await
-        .map_err(map_delete_error)?;
+        .map_err(map_statement_error)?;
         let candidates = rows
             .into_iter()
             .map(|row| {
@@ -398,6 +408,7 @@ impl PgOutbox {
             .iter()
             .any(|candidate| candidate.kind == CandidateKind::Dead)
         {
+            budget.apply(&mut transaction, None).await?;
             let event_id_capacity: i32 = sqlx::query_scalar(
                 "SELECT CASE WHEN atttypid = 'varchar'::regtype AND atttypmod >= 4 \
                     THEN LEAST(atttypmod - 4, $1) ELSE $1 END \
@@ -408,6 +419,7 @@ impl PgOutbox {
             .fetch_one(&mut *transaction)
             .await
             .map_err(map_err)?;
+            budget.apply(&mut transaction, None).await?;
             verify_dead_disposal_schema_on(
                 &mut transaction,
                 event_id_capacity,
@@ -418,6 +430,7 @@ impl PgOutbox {
             )
             .await?;
         }
+        budget.apply(&mut transaction, None).await?;
         transaction.commit().await.map_err(map_commit_error)?;
         Ok(candidates)
     }
@@ -442,46 +455,64 @@ impl PgOutbox {
         candidates: &[RetentionCandidate],
         receipts: &[Option<ArchiveReceipt>],
     ) -> Result<Vec<bool>, OutboxStoreError> {
-        let budget_error = || OutboxStoreError::new(RETENTION_BUDGET_EXHAUSTED_REASON);
-        // 从取连接开始使用同一个截止点；超时会丢弃事务，已执行的删除与凭据都随之回滚。
-        let (transaction, deleted) = tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            async {
-                let mut transaction = claim.pool.begin().await.map_err(map_err)?;
-                let remaining_ms = remaining_millis(deadline).ok_or_else(budget_error)?;
-                sqlx::query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)")
-                    .bind(format!("{}ms", remaining_ms.min(5_000)))
-                    .bind(format!("{remaining_ms}ms"))
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(map_delete_error)?;
-                // 先锁定并复验 owner，失权的清理实例无权删除任何候选或写入处置事实。
-                ensure_owner(&mut transaction, claim).await?;
-                let deleted = delete_and_verify(
-                    &mut transaction,
-                    policy,
-                    now_ms,
-                    candidates,
-                    receipts,
-                ).await?;
-                // 处置或删除的关联写入可能撤销控制权，最终租约复验失败时撤销本批删除和凭据。
-                verify_owner(&mut transaction, claim).await?;
-                Ok::<_, OutboxStoreError>((transaction, deleted))
-            },
-        ).await.map_err(|_| budget_error())??;
-        // COMMIT 发出前最后检查期限，发出后必须等待真实应答。
-        if Instant::now() >= deadline {
-            return Err(budget_error());
+        let (mut transaction, budget) = begin_retention(claim, deadline).await?;
+        let result = async {
+            // 先锁定并复验 owner；失权实例无权删除事件。接下来的事件行锁只可使用剩余时间。
+            ensure_owner_with_errors(&mut transaction, claim, map_statement_error).await?;
+            let deleted = delete_and_verify(
+                &mut transaction,
+                &budget,
+                policy,
+                now_ms,
+                candidates,
+                receipts,
+            )
+            .await?;
+            // 处置或删除的关联写入可能撤销控制权，最终复验失败时撤销删除与凭据。
+            budget.apply(&mut transaction, None).await?;
+            verify_owner(&mut transaction, claim).await?;
+            budget.apply(&mut transaction, None).await?;
+            Ok::<_, OutboxStoreError>(deleted)
         }
-        transaction.commit().await.map_err(map_commit_error)?;
-        Ok(deleted)
+        .await;
+        match result {
+            Ok(deleted) => {
+                // COMMIT 发出前最后检查期限，发出后等待明确应答，不把已提交的事实当作预算耗尽。
+                if Instant::now() >= deadline {
+                    transaction.rollback().await.map_err(map_err)?;
+                    return Err(OutboxStoreError::new(RETENTION_BUDGET_EXHAUSTED_REASON));
+                }
+                transaction.commit().await.map_err(map_commit_error)?;
+                Ok(deleted)
+            }
+            Err(error) => {
+                transaction.rollback().await.map_err(map_err)?;
+                Err(error)
+            }
+        }
     }
+}
+
+/// 业务作用：从取连接起限制清理事务，保留会话限制并启用清理阶段的锁等待上限。
+/// 参数说明：
+/// - `claim`：本轮清理租约的同库连接池和身份。
+/// - `deadline`：整个清理轮次的绝对截止时间。
+/// 返回：已启用数据库侧预算的事务和预算对象，超时或数据库失败时拒绝读写。
+async fn begin_retention(
+    claim: &OwnerClaim,
+    deadline: Instant,
+) -> Result<(Transaction<'static, Postgres>, TransactionBudget), OutboxStoreError> {
+    let (mut transaction, mut budget) = TransactionBudget::begin(&claim.pool, deadline).await?;
+    budget.limit_lock_wait(Duration::from_secs(5));
+    budget.apply(&mut transaction, None).await?;
+    Ok((transaction, budget))
 }
 
 /// 业务作用：在当前持锁事务内，以归档时的完整事件和终态核对删除资格，并结算实际删除的死信凭据。
 ///
 /// 参数说明：
-/// - `connection`：已复验清理 owner 的事务连接。
+/// - `transaction`：已复验清理 owner 的事务。
+/// - `budget`：限制同事务后续锁等待和写入的剩余预算。
 /// - `policy`：冻结保留策略。
 /// - `now_ms`：本轮固定的 epoch 毫秒时刻。
 /// - `candidates`：领取的有界候选快照。
@@ -489,7 +520,8 @@ impl PgOutbox {
 ///
 /// 返回：每个候选的实际删除结果；收据、处置凭据或数据库校验失败时禁止提交。
 async fn delete_and_verify(
-    connection: &mut sqlx::PgConnection,
+    transaction: &mut Transaction<'_, Postgres>,
+    budget: &TransactionBudget,
     policy: &OutboxRetentionPolicy,
     now_ms: i64,
     candidates: &[RetentionCandidate],
@@ -500,7 +532,8 @@ async fn delete_and_verify(
         .map(|candidate| candidate.row.event.event_id.as_str())
         .collect();
     // 删除前锁住整个批次，发布在归档窗口中的变化和本事务触发的连带删除必须分别判定。
-    let locked = lock_retention_events(connection, &event_ids).await?;
+    budget.apply(transaction, None).await?;
+    let locked = lock_retention_events(transaction, &event_ids).await?;
     let mut deleted = Vec::with_capacity(candidates.len());
     let mut disposals = Vec::new();
     for (candidate, receipt) in candidates.iter().zip(receipts) {
@@ -532,6 +565,7 @@ async fn delete_and_verify(
              AND tenant COLLATE \"C\" = $10 AND channel COLLATE \"C\" = $11 AND attempts::bigint = $12"
         );
         // 归档期间未持行锁，DELETE 必须复验现行的内容、身份、终态和原保留截止。
+        budget.apply(transaction, None).await?;
         let affected = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(candidate.row.id)
             .bind(&event.event_id)
@@ -545,9 +579,9 @@ async fn delete_and_verify(
             .bind(&event.tenant)
             .bind(&candidate.row.channel)
             .bind(candidate.row.attempts)
-            .execute(&mut *connection)
+            .execute(&mut **transaction)
             .await
-            .map_err(map_delete_error)?
+            .map_err(map_statement_error)?
             .rows_affected();
         if affected > 1 {
             return Err(OutboxStoreError::new(
@@ -564,7 +598,9 @@ async fn delete_and_verify(
                 OutboxStoreError::new("dead-letter retention requires an archive receipt")
             })?;
             // 仅为本次实际删除的死信持久化处置事实，先核实已有记录，禁止覆盖历史冲突。
-            match disposal_matches(connection, &event.event_id, approval, &receipt.event_id).await?
+            budget.apply(transaction, None).await?;
+            match disposal_matches(transaction, &event.event_id, approval, &receipt.event_id)
+                .await?
             {
                 Some(true) => {}
                 Some(false) => {
@@ -573,6 +609,7 @@ async fn delete_and_verify(
                     ))
                 }
                 None => {
+                    budget.apply(transaction, None).await?;
                     let inserted = sqlx::query(
                         "INSERT INTO outbox_dead_disposal (event_id, approval, receipt_event_id, disposed_at_ms) VALUES ($1, $2, $3, $4)",
                     )
@@ -580,9 +617,9 @@ async fn delete_and_verify(
                     .bind(approval)
                     .bind(&receipt.event_id)
                     .bind(now_ms)
-                    .execute(&mut *connection)
+                    .execute(&mut **transaction)
                     .await
-                    .map_err(map_delete_error)?;
+                    .map_err(map_statement_error)?;
                     if inserted.rows_affected() != 1 {
                         return Err(OutboxStoreError::new(
                             "outbox dead disposal was not inserted",
@@ -594,12 +631,14 @@ async fn delete_and_verify(
         }
     }
     // 清理事务独占约束时序；结算延迟触发器后再核对，防止提交时改写处置凭据。
+    budget.apply(transaction, None).await?;
     sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
-        .execute(&mut *connection)
+        .execute(&mut **transaction)
         .await
-        .map_err(map_delete_error)?;
+        .map_err(map_statement_error)?;
     // 结算触发器后复查锁定的身份及生命周期，同一 ID 被改回待投递也会阻止提交。
-    let remaining = lock_retention_events(connection, &event_ids).await?;
+    budget.apply(transaction, None).await?;
+    let remaining = lock_retention_events(transaction, &event_ids).await?;
     for (index, event_id) in event_ids.iter().enumerate() {
         let Some(before) = locked.get(*event_id) else {
             continue;
@@ -626,7 +665,8 @@ async fn delete_and_verify(
         }
     }
     for (event_id, approval, receipt_id) in disposals {
-        if disposal_matches(connection, event_id, approval, receipt_id).await? != Some(true) {
+        budget.apply(transaction, None).await?;
+        if disposal_matches(transaction, event_id, approval, receipt_id).await? != Some(true) {
             return Err(OutboxStoreError::new(
                 "outbox dead disposal was not persisted",
             ));
@@ -664,7 +704,7 @@ async fn lock_retention_events(
     .bind(event_ids)
     .fetch_all(connection)
     .await
-    .map_err(map_delete_error)?;
+    .map_err(map_statement_error)?;
     Ok(rows
         .into_iter()
         .map(
@@ -702,7 +742,7 @@ async fn disposal_matches(
     .bind(receipt_id)
     .fetch_all(connection)
     .await
-    .map_err(map_delete_error)?;
+    .map_err(map_statement_error)?;
     match rows.as_slice() {
         [] => Ok(None),
         [matches] => Ok(Some(*matches)),
@@ -712,18 +752,22 @@ async fn disposal_matches(
     }
 }
 
-/// 业务作用：把剩余墙钟预算转换为 PostgreSQL 可接受的正毫秒上限。
-///
+/// 业务作用：将本轮时间耗尽与会话施加的更短等待拒绝区分，保留准确的清理报告。
 /// 参数说明：
-/// - `deadline`：本轮统一截止时刻。
-///
-/// 返回：尚有预算时返回至少一毫秒且不超过 `i64` 的上限；截止后返回 `None`。
-fn remaining_millis(deadline: Instant) -> Option<i64> {
-    let remaining = deadline.checked_duration_since(Instant::now())?;
-    if remaining.is_zero() {
-        return None;
-    }
-    Some(remaining.as_millis().max(1).min(i64::MAX as u128) as i64)
+/// - `error`：连接池或数据库返回的脱敏失败原因。
+/// - `deadline`：整个清理轮次的绝对截止点。
+/// 返回：确认耗尽本轮预算时为真，部署方的更短锁超时等存储错误保留原分类。
+fn retention_deadline_error(error: &OutboxStoreError, deadline: Instant) -> bool {
+    matches!(
+        error.reason.as_str(),
+        RETENTION_BUDGET_EXHAUSTED_REASON
+            | TRANSACTION_BEGIN_TIMED_OUT
+            | TRANSACTION_BUDGET_EXHAUSTED
+    ) || (error.reason == RETENTION_LOCK_CONTENTION_REASON
+        && deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            <= 1)
 }
 
 /// 业务作用：把候选/删除 SQL 的 PostgreSQL 错误按锁竞争与通用存储失败分类。
@@ -732,7 +776,7 @@ fn remaining_millis(deadline: Instant) -> Option<i64> {
 /// - `error`：SQLx 数据库错误。
 ///
 /// 返回：锁不可用、死锁或查询取消映射为稳定竞争原因；其它错误返回通用脱敏分类。
-fn map_delete_error(error: sqlx::Error) -> OutboxStoreError {
+fn map_statement_error(error: sqlx::Error) -> OutboxStoreError {
     if error
         .as_database_error()
         .and_then(|database| database.code())

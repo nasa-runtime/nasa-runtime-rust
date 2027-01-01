@@ -2,9 +2,10 @@
 
 use crate::{
     commit_transaction, ensure_owner, event_has_dead_time, map_err, parse_dispatch_candidate,
-    OutboxStoreError, OwnerClaim, PendingRow,
+    transaction_end, OutboxStoreError, OwnerClaim, PendingRow, TransactionBudget,
 };
 use sqlx::{Postgres, Row, Transaction};
+use std::time::Duration;
 
 pub(super) struct Key {
     aggregate_type: String,
@@ -28,20 +29,17 @@ pub(super) enum Candidate {
 /// 参数说明：
 /// - `claim`：本轮已取得的global租约与fence。
 ///
-/// 返回：已收紧语句和锁等待并复验权威的事务；失败不读取事件正文。
-async fn begin(claim: &OwnerClaim) -> Result<Transaction<'static, Postgres>, OutboxStoreError> {
-    let mut transaction = claim.pool.begin().await.map_err(map_err)?;
-    sqlx::query("SET LOCAL statement_timeout = '2s'")
-        .execute(&mut *transaction)
-        .await
-        .map_err(map_err)?;
-    sqlx::query("SET LOCAL lock_timeout = '250ms'")
-        .execute(&mut *transaction)
-        .await
-        .map_err(map_err)?;
+/// 返回：已收紧等待上限并复验权威的事务及预算；失败时不读取事件正文。
+async fn begin(
+    claim: &OwnerClaim,
+) -> Result<(Transaction<'static, Postgres>, TransactionBudget), OutboxStoreError> {
+    let deadline = transaction_end(claim.round_end, Duration::from_secs(2));
+    let (mut transaction, mut budget) = TransactionBudget::begin(&claim.pool, deadline).await?;
+    budget.limit_lock_wait(Duration::from_millis(250));
+    budget.apply(&mut transaction, None).await?;
     // 获取候选和读取正文分别复验；第一次成功不能延长第二次事务的控制权威。
     ensure_owner(&mut transaction, claim).await?;
-    Ok(transaction)
+    Ok((transaction, budget))
 }
 
 /// 业务作用：按聚合根的精确身份通过有界索引寻找轮转后继并回绕，折叠排序的列仍须区分不同根。
@@ -55,7 +53,8 @@ pub(super) async fn next(
     claim: &OwnerClaim,
     after: Option<&Key>,
 ) -> Result<Option<Head>, OutboxStoreError> {
-    let mut transaction = begin(claim).await?;
+    let (mut transaction, budget) = begin(claim).await?;
+    budget.apply(&mut transaction, None).await?;
     let indexed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid \
          JOIN pg_am a ON a.oid=c.relam WHERE i.indrelid=to_regclass('outbox_event') \
@@ -82,6 +81,7 @@ pub(super) async fn next(
         ));
     }
     let mut row = if let Some(after) = after {
+        budget.apply(&mut transaction, None).await?;
         sqlx::query(
             "SELECT id,event_id,aggregate_type,aggregate_id FROM outbox_event \
              WHERE NOT dispatched AND NOT dead AND (aggregate_type COLLATE \"C\",aggregate_id COLLATE \"C\")>($1,$2) \
@@ -96,6 +96,7 @@ pub(super) async fn next(
         None
     };
     if row.is_none() {
+        budget.apply(&mut transaction, None).await?;
         row = sqlx::query(
             "SELECT id,event_id,aggregate_type,aggregate_id FROM outbox_event \
              WHERE NOT dispatched AND NOT dead \
@@ -117,6 +118,7 @@ pub(super) async fn next(
             })
         })
         .transpose()?;
+    budget.apply(&mut transaction, None).await?;
     commit_transaction(transaction).await?;
     Ok(head)
 }
@@ -134,7 +136,8 @@ pub(super) async fn load(
     head: &Head,
     max_payload_bytes: usize,
 ) -> Result<Candidate, OutboxStoreError> {
-    let mut transaction = begin(claim).await?;
+    let (mut transaction, budget) = begin(claim).await?;
+    budget.apply(&mut transaction, None).await?;
     let dead_guard = if event_has_dead_time(&mut transaction).await? {
         " AND dead_at_ms IS NULL"
     } else {
@@ -148,6 +151,7 @@ pub(super) async fn load(
          FROM outbox_event WHERE id=$1 AND event_id COLLATE \"C\"=$2 AND NOT dispatched AND NOT dead \
          FOR UPDATE NOWAIT",
     );
+    budget.apply(&mut transaction, None).await?;
     let selected = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(head.id)
         .bind(&head.event_id)
@@ -179,6 +183,7 @@ pub(super) async fn load(
         Candidate::Empty
     };
     // 身份与正文事务均须明确完成，网络发布不持有数据库连接或行锁。
+    budget.apply(&mut transaction, None).await?;
     commit_transaction(transaction).await?;
     Ok(candidate)
 }

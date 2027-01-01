@@ -60,7 +60,7 @@ MySQL Orchestrator、participant 和可靠 client 的 `outbox_event.payload` 须
 `aggregate_id` 须为至少 256 字符的 `utf8mb4 VARCHAR`，分别存储完整正文和最多 256 个 UTF-8 字节的 `SagaId`。
 旧标准表可应用 `naoutbox-mysql` 的 `outbox_aggregate_identity.up.sql`，正文窄列须扩为 `LONGBLOB`，
 完成后再启动对应角色。自定义表仍须核对生效的聚合键 CHECK。直接作用于 `aggregate_id` 的常见长度
-检查若低于 256，角色会拒绝就绪；复合 CHECK 需由部署方确认覆盖完整 SagaId。消息大小仍受数据库
+检查若低于 256，角色会拒绝就绪，范围的下界和不等式方向可用等价形式。复合 CHECK 需由部署方确认覆盖完整 SagaId。消息大小仍受数据库
 和传输各自的限制。
 Catalog 自举会在 schema 锁内迁移已识别的直接前代列、tenant 主键与审计字段，再核对命名 CHECK 的
 真实表达式、时间默认/自动更新、collation 和索引列序；无法唯一推导 capability 租户或最终合同漂移时

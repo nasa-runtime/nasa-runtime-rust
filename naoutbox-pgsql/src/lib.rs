@@ -28,6 +28,9 @@ use tokio::sync::watch;
 
 const OWNER_LEASE_MS: i64 = 30 * 1_000;
 const PUBLISH_TIMEOUT_MS: u64 = 25 * 1_000;
+const TRANSACTION_BUDGET_EXHAUSTED: &str = "outbox database transaction budget exhausted";
+const TRANSACTION_BEGIN_TIMED_OUT: &str =
+    "outbox database transaction could not start within budget";
 const OWNER_WRITE_BUDGET: Duration = Duration::from_millis(500);
 const POLL_BUDGET: Duration = Duration::from_secs(2);
 const CONFIRMATION_BUDGET: Duration = Duration::from_secs(3);
@@ -990,9 +993,7 @@ impl TransactionBudget {
     ) -> Result<(Transaction<'static, Postgres>, Self), OutboxStoreError> {
         let mut transaction = tokio::time::timeout_at(ends_at.into(), pool.begin())
             .await
-            .map_err(|_| {
-                OutboxStoreError::new("outbox database transaction could not start within budget")
-            })?
+            .map_err(|_| OutboxStoreError::new(TRANSACTION_BEGIN_TIMED_OUT))?
             .map_err(map_err)?;
         let (lock_ms, statement_ms): (i64, i64) = sqlx::query_as(
             "SELECT (SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'), \
@@ -1010,11 +1011,22 @@ impl TransactionBudget {
         Ok((transaction, budget))
     }
 
+    /// 业务作用：叠加当前阶段的锁等待上限，同时保留会话已有的更短值和独立语句上限。
+    /// 参数说明：
+    /// - `limit`：当前阶段允许的最长锁等待。
+    /// 返回：收紧局部预算对象；下一次设置事务超时时启用该限制。
+    fn limit_lock_wait(&mut self, limit: Duration) {
+        let millis = limit.as_millis().max(1) as u64;
+        if self.session_lock_ms == 0 || self.session_lock_ms > millis {
+            self.session_lock_ms = millis;
+        }
+    }
+
     /// 业务作用：按剩余预算设置服务端锁等待和语句上限，调用方取消后数据库也会自行结束等待。
     /// 参数说明：
-    /// - `transaction`：即将执行回写语句的事务。
+    /// - `transaction`：即将执行数据库语句的事务。
     /// - `cap`：某一步可使用的额外上限，空值使用剩余总预算。
-    /// 返回：事务局部上限生效时允许下一条语句，超预算或设置失败时回滚整轮确认。
+    /// 返回：事务局部上限生效时允许下一条语句，超预算或设置失败时拒绝继续事务。
     async fn apply(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
@@ -1023,9 +1035,7 @@ impl TransactionBudget {
         let remaining = self.ends_at.saturating_duration_since(Instant::now());
         let millis = remaining.min(cap.unwrap_or(remaining)).as_millis() as u64;
         if millis == 0 {
-            return Err(OutboxStoreError::new(
-                "outbox database transaction budget exhausted",
-            ));
+            return Err(OutboxStoreError::new(TRANSACTION_BUDGET_EXHAUSTED));
         }
         // PostgreSQL 的零值会关闭计时器。保留更短的非零会话限制，并在后续事务恢复原配置。
         let lock_ms = if self.session_lock_ms == 0 {
@@ -2232,6 +2242,20 @@ async fn ensure_owner(
     transaction: &mut Transaction<'_, Postgres>,
     claim: &OwnerClaim,
 ) -> Result<(), OutboxStoreError> {
+    ensure_owner_with_errors(transaction, claim, map_err).await
+}
+
+/// 业务作用：锁定并复验 owner，同时让清理调用方区分等待超时与失权。
+/// 参数说明：
+/// - `transaction`：持有本轮状态的数据库事务。
+/// - `claim`：要复验的原始租约身份。
+/// - `map_sql_error`：按本操作的返回合同归类 SQL 错误。
+/// 返回：持锁且仍持权时完成，存储失败、等待超时或租约无效时拒绝继续。
+async fn ensure_owner_with_errors(
+    transaction: &mut Transaction<'_, Postgres>,
+    claim: &OwnerClaim,
+    map_sql_error: fn(sqlx::Error) -> OutboxStoreError,
+) -> Result<(), OutboxStoreError> {
     let token: Option<i64> = sqlx::query_scalar(
         "SELECT fencing_token FROM outbox_dispatch_owner \
          WHERE owner_role COLLATE \"C\" = $1 AND lane COLLATE \"C\" = $2 \
@@ -2243,7 +2267,7 @@ async fn ensure_owner(
     .bind(claim.token)
     .fetch_optional(&mut **transaction)
     .await
-    .map_err(map_err)?;
+    .map_err(map_sql_error)?;
     if token.is_none() {
         return Err(OutboxStoreError::new("outbox dispatch ownership was lost"));
     }

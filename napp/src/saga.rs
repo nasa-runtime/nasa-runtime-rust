@@ -611,6 +611,13 @@ impl SagaStartIntentOutbox {
     }
 }
 
+/// 业务作用：以完整业务身份读取实例，支持不能作为 URL 路径段传输的合法身份。
+#[derive(Deserialize, Serialize)]
+struct SagaHttpInstanceKey<'a> {
+    tenant_id: std::borrow::Cow<'a, str>,
+    saga_id: std::borrow::Cow<'a, str>,
+}
+
 /// 业务作用：冻结远程 client 的唯一协议实现，调用方 API 不暴露连接与认证差异。
 #[derive(Clone)]
 enum SagaRemoteClientTransport {
@@ -659,14 +666,7 @@ impl SagaRemoteClient {
                         error,
                     )
                 })?;
-                let response = http
-                    .send_signed(
-                        reqwest::Method::POST,
-                        http.instances_target.url.clone(),
-                        &http.instances_target.signed_path,
-                        body,
-                    )
-                    .await?;
+                let response = http.send_signed(reqwest::Method::POST, &[], body).await?;
                 if !response.status.is_success() {
                     return Err(remote_http_status_error("start", response.status));
                 }
@@ -772,15 +772,28 @@ impl SagaRemoteClient {
         })?;
         match &self.transport {
             SagaRemoteClientTransport::Http(http) => {
-                let signed_path = format!(
-                    "{}/{}/{}",
-                    http.instances_target.signed_path, tenant_id, saga_id
-                );
-                let mut url = http.instances_target.url.clone();
-                url.set_path(&signed_path);
-                let response = http
-                    .send_signed(reqwest::Method::GET, url, &signed_path, Vec::new())
-                    .await?;
+                // URL 库会收起单独的点路径段；这类合法身份通过相同权限的正文查询入口发送。
+                let response = if [tenant_id, saga_id]
+                    .iter()
+                    .any(|value| matches!(*value, "." | ".."))
+                {
+                    let key = SagaHttpInstanceKey {
+                        tenant_id: tenant_id.into(),
+                        saga_id: saga_id.into(),
+                    };
+                    let body = serde_json::to_vec(&key).map_err(|error| {
+                        saga_source_error(
+                            ApplicationPhase::Running,
+                            "remote Saga instance key encoding failed",
+                            error,
+                        )
+                    })?;
+                    http.send_signed(reqwest::Method::POST, &["lookup"], body)
+                        .await?
+                } else {
+                    http.send_signed(reqwest::Method::GET, &[tenant_id, saga_id], Vec::new())
+                        .await?
+                };
                 if response.status == reqwest::StatusCode::NOT_FOUND {
                     return Ok(None);
                 }
@@ -866,9 +879,6 @@ impl SagaRemoteClient {
         }
         match &self.transport {
             SagaRemoteClientTransport::Http(http) => {
-                let signed_path = format!("{}/query", http.instances_target.signed_path);
-                let mut url = http.instances_target.url.clone();
-                url.set_path(&signed_path);
                 let body = serde_json::to_vec(&serde_json::json!({
                     "tenant_id": request.tenant_id,
                     "workflow": request.workflow,
@@ -886,7 +896,7 @@ impl SagaRemoteClient {
                     )
                 })?;
                 let response = http
-                    .send_signed(reqwest::Method::POST, url, &signed_path, body)
+                    .send_signed(reqwest::Method::POST, &["query"], body)
                     .await?;
                 if !response.status.is_success() {
                     return Err(remote_http_status_error("query", response.status));
@@ -1014,12 +1024,12 @@ impl SagaRemoteClient {
 
 #[async_trait::async_trait]
 impl OutboxPublisher for SagaStartIntentPublisher {
-    /// 业务作用：投递已提交的 start-intent，只有远端明确 Committed 或 Duplicate 才允许 Outbox 前移。
+    /// 业务作用：投递已提交的 start-intent，只有明确收据与原业务和实例身份一致才允许标记投递成功。
     ///
     /// 参数说明：
     /// - `event`：`event` 必须是可靠 client 写入的稳定 Saga start 请求。
     ///
-    /// 返回：持久收据明确时成功；确定性合同拒绝可进入 DLT，网络不明、限流或服务端故障保留原事件重投。
+    /// 返回：身份匹配的持久收据成功；异 ID 收据进入待核对的死信裁决；网络不明、限流或服务端故障保留原事件重投。
     async fn publish(&self, event: &naoutbox_core::OutboxEvent) -> Result<(), OutboxPublishError> {
         if event.aggregate_type != "SagaStartIntent" || event.event_type != "saga.start.requested" {
             return Err(OutboxPublishError::new(
@@ -1032,39 +1042,35 @@ impl OutboxPublisher for SagaStartIntentPublisher {
         request
             .validate()
             .map_err(|_| OutboxPublishError::new("Saga start-intent domain fields are invalid"))?;
-        match &self.transport {
+        // 事件和正文是同一个持久意图，路由身份漂移时禁止发起任何实例。
+        if event.tenant != request.tenant_id || event.aggregate_id != request.saga_id {
+            return Err(OutboxPublishError::new(
+                "Saga start-intent identity does not match its event",
+            ));
+        }
+        let receipt = match &self.transport {
             SagaRemoteClientTransport::Http(http) => {
                 let response = http
-                    .send_signed(
-                        reqwest::Method::POST,
-                        http.instances_target.url.clone(),
-                        &http.instances_target.signed_path,
-                        event.payload.clone(),
-                    )
+                    .send_signed(reqwest::Method::POST, &[], event.payload.clone())
                     .await
                     .map_err(|_| {
                         OutboxPublishError::transient("Saga start delivery is uncertain")
                     })?;
-                if response.status.is_success() {
-                    let receipt: SagaRemoteStartReceipt = serde_json::from_slice(&response.body)
-                        .map_err(|_| {
-                            OutboxPublishError::transient("Saga start receipt body is unavailable")
-                        })?;
-                    return match receipt.status {
-                        SagaRemoteStartDisposition::Committed
-                        | SagaRemoteStartDisposition::Duplicate => Ok(()),
-                    };
-                }
-                if response.status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                    || response.status.is_server_error()
-                {
-                    return Err(OutboxPublishError::transient(
-                        "Saga start receiver is temporarily unavailable",
+                if !response.status.is_success() {
+                    if response.status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || response.status.is_server_error()
+                    {
+                        return Err(OutboxPublishError::transient(
+                            "Saga start receiver is temporarily unavailable",
+                        ));
+                    }
+                    return Err(OutboxPublishError::new(
+                        "Saga start receiver deterministically rejected the intent",
                     ));
                 }
-                Err(OutboxPublishError::new(
-                    "Saga start receiver deterministically rejected the intent",
-                ))
+                serde_json::from_slice::<SagaRemoteStartReceipt>(&response.body).map_err(|_| {
+                    OutboxPublishError::transient("Saga start receipt body is unavailable")
+                })?
             }
             #[cfg(any(feature = "saga-grpc", feature = "saga-grpc-pgsql"))]
             SagaRemoteClientTransport::Grpc(_) => {
@@ -1072,7 +1078,7 @@ impl OutboxPublisher for SagaStartIntentPublisher {
                     transport: self.transport.clone(),
                     start_intent: None,
                 };
-                client.start(&request).await.map(|_| ()).map_err(|error| {
+                client.start(&request).await.map_err(|error| {
                     if managed_grpc_start_rejection_is_deterministic(&error) {
                         OutboxPublishError::new(
                             "Saga gRPC start receiver deterministically rejected the intent",
@@ -1082,9 +1088,26 @@ impl OutboxPublisher for SagaStartIntentPublisher {
                             "Saga gRPC start receiver is temporarily unavailable",
                         )
                     }
-                })
+                })?
             }
+        };
+        if receipt.saga.tenant_id != request.tenant_id
+            || receipt.saga.workflow != request.workflow
+            || receipt.saga.definition_version != request.definition_version
+            || receipt.saga.business_key != request.business_key
+        {
+            return Err(OutboxPublishError::transient(
+                "Saga start receipt does not match the requested business identity",
+            ));
         }
+        // 重复收据可以指向另一客户端先建成的实例。可靠调用方已持久绑定请求 ID，不能将该收据当作成功或改绑。
+        if receipt.saga.saga_id != request.saga_id {
+            tracing::warn!(event_id = %event.event_id, "Saga start receipt requires instance identity reconciliation");
+            return Err(OutboxPublishError::new(
+                "Saga start receipt requires instance identity reconciliation",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1121,34 +1144,29 @@ impl SagaRemoteHttpClient {
     ///
     /// 参数说明：
     /// - `method`：本次 API 操作使用的 HTTP 方法，直接交给请求构造器。
-    /// - `url`：提供请求查询串；实际主机和基础路径取自本次解析到的服务实例。
-    /// - `signed_path`：基于配置入口构造的操作路径，须保留入口前缀；替换为解析后的基础路径再签名。
+    /// - `segments`：相对于已解析实例入口的独立原始路径段。
     /// - `body`：签名与发送共同使用的原始正文，避免重新序列化造成验签差异。
-    ///
-    /// 共同约束：禁止重定向改变签名目标。
-    ///
-    /// 返回：解析、签名和读取成功且正文未超过上限时返回状态与字节；路径、时钟、传输或大小检查失败返回错误，不在此处重试。
+    /// 返回：已解析目标返回的有界状态与原始字节，路径、时钟或传输错误不在此处重试。
     async fn send_signed(
         &self,
         method: reqwest::Method,
-        url: reqwest::Url,
-        signed_path: &str,
+        segments: &[&str],
         body: Vec<u8>,
     ) -> ApplicationResult<SagaRemoteHttpResponse> {
         let (target, remaining) = self.instances_target.resolve().await?;
-        let suffix = signed_path
-            .strip_prefix(&self.instances_target.signed_path)
-            .ok_or_else(|| {
-                saga_error(
-                    ApplicationPhase::Running,
-                    "Saga API operation path is invalid",
-                )
-            })?;
-        let resolved_path = format!("{}{suffix}", target.signed_path);
         let mut resolved_url = target.url.clone();
-        resolved_url.set_path(&resolved_path);
-        resolved_url.set_query(url.query());
-        let signed_path = resolved_path.as_str();
+        if !segments.is_empty() {
+            // 每个身份只编码一次，斜杠也保留在原段内；签名使用 URL 最终发出的编码路径。
+            resolved_url
+                .path_segments_mut()
+                .map_err(|_| {
+                    saga_error(
+                        ApplicationPhase::Running,
+                        "Saga API operation path is invalid",
+                    )
+                })?
+                .extend(segments.iter().copied());
+        }
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| {
@@ -1167,7 +1185,7 @@ impl SagaRemoteHttpClient {
             )
         })?;
         let nonce = nasaga_runtime::SagaHttpMessageAuthenticator::issue_nonce();
-        let signature = self.http_signature(signed_path, timestamp_ms, &nonce, &body);
+        let signature = self.http_signature(resolved_url.path(), timestamp_ms, &nonce, &body);
         let response = target
             .send(
                 self.client
@@ -9428,6 +9446,49 @@ async fn managed_http_get_instance(
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> axum::response::Response {
+    managed_http_instance_response(
+        application,
+        Some((tenant_text, saga_text)),
+        uri,
+        headers,
+        body,
+    )
+    .await
+}
+
+/// 业务作用：经签名正文读取无法作为单一路径段表达的实例身份。
+/// 参数说明：
+/// - `application`：提供受管运行时和授权目录。
+/// - `uri`：参与认证的原始请求地址。
+/// - `headers`：请求身份与签名。
+/// - `body`：含完整租户和 Saga ID 的原始 JSON 字节。
+/// 返回：与路径详情入口相同的实例快照和授权裁决。
+#[cfg(feature = "web")]
+async fn managed_http_lookup_instance(
+    axum::extract::State(application): axum::extract::State<Application>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    managed_http_instance_response(application, None, uri, headers, body).await
+}
+
+/// 业务作用：为路径详情和正文详情共用同一认证、租户权限和实例查询。
+/// 参数说明：
+/// - `application`：提供受管运行时和授权目录。
+/// - `path_key`：路径解析的身份，空值表示验签后从正文读取。
+/// - `uri`：参与认证的线上请求地址。
+/// - `headers`：请求身份与签名。
+/// - `body`：与线上签名一致的原始字节。
+/// 返回：只回传当前主体可读取的实例快照，身份、认证或存储失败时返回对应状态。
+#[cfg(feature = "web")]
+async fn managed_http_instance_response(
+    application: Application,
+    path_key: Option<(String, String)>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     let state = application.saga_runtime();
     if state.ensure_ready().is_err() {
@@ -9452,7 +9513,18 @@ async fn managed_http_get_instance(
     if state.ensure_ready().is_err() {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if authorize_managed_http_api(&server, &producer, &tenant_text, "read").is_err() {
+    let key = if let Some((tenant_id, saga_id)) = path_key {
+        SagaHttpInstanceKey {
+            tenant_id: tenant_id.into(),
+            saga_id: saga_id.into(),
+        }
+    } else {
+        match serde_json::from_slice::<SagaHttpInstanceKey<'_>>(&body) {
+            Ok(key) => key,
+            Err(_) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+        }
+    };
+    if authorize_managed_http_api(&server, &producer, &key.tenant_id, "read").is_err() {
         return axum::http::StatusCode::FORBIDDEN.into_response();
     }
     let Some(orchestrator) = state.managed_orchestrator() else {
@@ -9462,7 +9534,7 @@ async fn managed_http_get_instance(
         return axum::http::StatusCode::FORBIDDEN.into_response();
     };
     match orchestrator
-        .get_instance(&caller.actor, &tenant_text, &saga_text)
+        .get_instance(&caller.actor, &key.tenant_id, &key.saga_id)
         .await
     {
         Ok(row) => axum::Json(managed_http_instance_json(&row)).into_response(),
@@ -10384,6 +10456,7 @@ pub(crate) fn managed_http_router(
         subtree = subtree
             .route("/instances", post(managed_http_start))
             .route("/instances/query", post(managed_http_query_instances))
+            .route("/instances/lookup", post(managed_http_lookup_instance))
             .route(
                 "/instances/{tenant}/{saga_id}",
                 get(managed_http_get_instance),

@@ -349,28 +349,45 @@ fn aggregate_check_upper_limit(clause: &str) -> Option<usize> {
         .filter(|ch| !ch.is_ascii_whitespace() && !matches!(ch, '`' | '(' | ')'))
         .map(|ch| ch.to_ascii_lowercase())
         .collect();
-    for function in ["octet_length", "length", "char_length", "character_length"] {
-        let Some(clause) = clause
-            .strip_prefix(function)
-            .and_then(|clause| clause.strip_prefix("aggregate_id"))
-        else {
-            continue;
-        };
-        // 字符与字节的合同均须接受 256 个 ASCII 字符，因此两类窄上限都能明确拒绝。
-        if let Some(bound) = clause
-            .strip_prefix("between1and")
-            .or_else(|| clause.strip_prefix("<="))
-        {
-            return bound.parse().ok();
+    let length_expressions = [
+        "octet_lengthaggregate_id",
+        "lengthaggregate_id",
+        "char_lengthaggregate_id",
+        "character_lengthaggregate_id",
+    ];
+    // 字符与字节上限都须接受 256 个 ASCII 字符。按完整操作数匹配，避免共享后缀的函数混淆。
+    let (bound, exclusive) = if let Some((expression, range)) = clause.split_once("between") {
+        if !length_expressions.contains(&expression) {
+            return None;
         }
-        if let Some(bound) = clause.strip_prefix('<') {
-            return bound
-                .parse::<usize>()
-                .ok()
-                .map(|bound| bound.saturating_sub(1));
-        }
-    }
-    None
+        let (lower, upper) = range.split_once("and")?;
+        lower.parse::<i128>().ok()?;
+        (upper, false)
+    } else {
+        [
+            ("<=", true, false),
+            ("<", true, true),
+            (">=", false, false),
+            (">", false, true),
+        ]
+        .into_iter()
+        .find_map(|(operator, upper_on_right, exclusive)| {
+            let (left, right) = clause.split_once(operator)?;
+            let (expression, bound) = if upper_on_right {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            length_expressions
+                .contains(&expression)
+                .then_some((bound, exclusive))
+        })?
+    };
+    let bound = bound
+        .parse::<i128>()
+        .ok()?
+        .saturating_sub(i128::from(exclusive));
+    usize::try_from(bound.max(0)).ok()
 }
 
 /// 业务作用：在角色事务域中建立跨副本共享的 HTTP nonce 一次性裁决表。

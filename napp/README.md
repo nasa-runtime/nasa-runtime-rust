@@ -1250,9 +1250,15 @@ Ready；省略该字段或只设置 Outbox 轮询预算不改变此绑定。MySQ
 
 `enqueue_start` 返回稳定 `event_id` 表示已向当前事务追加意图，不表示外层事务已提交。调用方必须等
 外层事务明确成功后才能返回本地已受理；业务事实和意图任一失败都应回滚整个事务。远端调用不在该
-事务内执行，只有 `Committed` 或 `Duplicate` 收据允许 dispatcher 标记完成；超时、连接失败和收据
-丢失都保留原事件重投。Ready 不是远端完成证明，应同时观测 `napp_outbox_pending`、
+事务内执行。`Committed` 或 `Duplicate` 收据必须匹配原意图的租户、流程、定义版本、业务键和 `saga_id`，
+才能标记投递完成。同步直发仍可按业务键返回其他已存在的 Saga ID。可靠发起已经持久绑定请求 ID，
+收到异 ID 收据时保留原意图为待核对的死信，记录可关联的事件 ID，供授权业务方核对原实例与本地绑定。
+旧版已标为投递成功的记录仍需由业务按实际实例查询结果核对。超时、连接失败和收据丢失都保留原事件重投。
+Ready 不是远端完成证明，应同时观测 `napp_outbox_pending`、
 `napp_outbox_published_total` 和远端实例状态；确定性拒绝还需关注 `napp_outbox_dead`。
+
+HTTP 详情请求将租户和 Saga ID 各自作为一个路径段编码，验签绑定线上编码路径。单独的 `.` 或 `..`
+身份通过 `POST /instances/lookup` 的签名 JSON 正文传输，使用与路径详情相同的租户及 `read` 权限门禁。
 
 ~~~yaml
 saga:
