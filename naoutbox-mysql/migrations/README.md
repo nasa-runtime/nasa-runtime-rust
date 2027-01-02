@@ -53,7 +53,18 @@
 阈值前必须完成扩列，原有失败次数保留。
 
 已有 `dispatched_at TIMESTAMP` 列可通过 `outbox_dispatched_time_precision.up.sql` 保留未来写入的微秒精度。
-保留清理依赖的终态列应为 `TIMESTAMP`，低精度和扩列前的整秒记录仍按保守余量计算。
+保留清理依赖的终态列应为 `TIMESTAMP`。扩列只改变以后能保存的精度，已有值按可能的原始刻度保留余量，
+例如与十分之一秒对齐的微秒记录在保留期结束后再等待一个十分之一秒刻度。
+终态缺失或为 MySQL 零日期时保留源行。部署方可用下列独立只读查询找出需要对账的终态事件：
+
+```sql
+SELECT event_id, dispatched, dispatched_at, dead, dead_at
+FROM outbox_event
+WHERE (dispatched = 1 AND (dispatched_at IS NULL OR UNIX_TIMESTAMP(dispatched_at) = 0))
+   OR (dead = 1 AND (dead_at IS NULL OR UNIX_TIMESTAMP(dead_at) = 0));
+```
+
+没有 `dead_at` 的旧 Block 表仅需运行成功终态的分支。取证后按事件核实并恢复正确时刻，再应用保留策略。
 如果存量库使用 `DATETIME`，先暂停写入、投递和清理，备份并依据可信记录核对每个终态的实际时刻。
 历史记录采用不同写入时区或落在夏令时重复时段时，须按事件核实真实时刻。完成核对后，在
 UTC 维护会话中将已校正为 UTC 的值迁移到可空的 `TIMESTAMP(6)` 列，逐行核对 epoch、空值和终态标记，

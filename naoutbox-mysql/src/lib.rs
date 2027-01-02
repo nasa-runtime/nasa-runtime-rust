@@ -2636,8 +2636,16 @@ impl DurableOutboxDispatch for MySqlOutbox {
     /// 返回：非负毫秒数；无待确认事件时为零，数据库失败时返回错误。
     async fn oldest_pending_age_ms(&self, event_type: &str) -> Result<u64, OutboxStoreError> {
         let mut connection = natx::conn_for(&self.datasource).await.map_err(map_err)?;
-        let age: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(GREATEST(TIMESTAMPDIFF(MICROSECOND, MIN(created_at), CURRENT_TIMESTAMP(6)) DIV 1000, 0), 0) AS SIGNED) FROM outbox_event WHERE dispatched = 0 AND dead = 0 AND event_type = ?")
-            .bind(event_type).fetch_one(connection.as_mut()).await.map_err(map_err)?;
+        // 先逐行读取 TIMESTAMP 的 epoch 再比较最早时刻。会话本地时钟在回拨时会重复，不能用来做时间差。
+        let age: i64 = sqlx::query_scalar(
+            "SELECT CAST(COALESCE(GREATEST((TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(6)) \
+                - MIN(UNIX_TIMESTAMP(created_at)) * 1000000) DIV 1000, 0), 0) AS SIGNED) \
+             FROM outbox_event WHERE dispatched = 0 AND dead = 0 AND event_type = ?",
+        )
+        .bind(event_type)
+        .fetch_one(connection.as_mut())
+        .await
+        .map_err(map_err)?;
         Ok(age.max(0) as u64)
     }
 

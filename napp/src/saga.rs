@@ -329,6 +329,18 @@ struct SagaGrpcTransportSettings {
     request_timeout_ms: Option<u64>,
 }
 
+const DEFAULT_SAGA_GRPC_REQUEST_TIMEOUT_MS: u64 = 5_000;
+
+impl SagaGrpcTransportSettings {
+    /// 业务作用：为 gRPC 投递、探测、能力发布和副本合同提供统一的有效时限。
+    /// 参数说明: 无。
+    /// 返回：配置的毫秒预算，省略时为 5000 毫秒。
+    fn effective_request_timeout_ms(&self) -> u64 {
+        self.request_timeout_ms
+            .unwrap_or(DEFAULT_SAGA_GRPC_REQUEST_TIMEOUT_MS)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 /// 业务作用：冻结 Kafka command/result 的受管 client、topic、group、DLT 与 route 合同。
@@ -8086,7 +8098,7 @@ async fn build_managed_grpc_publisher(
         ));
     }
     let credential = Arc::new(credential);
-    let timeout = Duration::from_millis(grpc.request_timeout_ms.unwrap_or(5_000));
+    let timeout = Duration::from_millis(grpc.effective_request_timeout_ms());
     let dynamic = grpc.routing.mode.as_deref() == Some("capability-registry");
     let owns_command_routing = matches!(role, SagaRole::Orchestrator | SagaRole::Combined);
     // mTLS result target 使用参与方显式的 Orchestrator endpoint；只有 command 路由消费目录地址。
@@ -11133,7 +11145,7 @@ fn managed_publisher_contract_seed(
                 "routing": grpc.routing,
                 "credential_ref": grpc.credential_ref,
                 "peer_principals": grpc.peer_principals,
-                "request_timeout_ms": grpc.request_timeout_ms,
+                "request_timeout_ms": grpc.effective_request_timeout_ms(),
             })
         }
         SagaTransportKind::Kafka => {
@@ -11371,9 +11383,7 @@ fn managed_definition_activation_contract(
         )?;
         (
             Some(Arc::new(credential)),
-            Some(Duration::from_millis(
-                grpc.request_timeout_ms.unwrap_or(5_000),
-            )),
+            Some(Duration::from_millis(grpc.effective_request_timeout_ms())),
         )
     } else {
         (None, None)
@@ -13786,11 +13796,10 @@ fn build_managed_grpc_capability_publish_plan(
         application,
         settings,
         orchestrator,
-        Duration::from_millis(
-            grpc_transport
-                .and_then(|grpc| grpc.request_timeout_ms)
-                .unwrap_or(5_000),
-        ),
+        Duration::from_millis(grpc_transport.map_or(
+            DEFAULT_SAGA_GRPC_REQUEST_TIMEOUT_MS,
+            SagaGrpcTransportSettings::effective_request_timeout_ms,
+        )),
         &credential,
     )?;
     let (descriptors, advertised_endpoint) =

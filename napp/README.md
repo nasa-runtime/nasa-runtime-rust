@@ -1132,6 +1132,9 @@ saga:
 `InvalidArgument`。已进入 Outbox 的命令若收到明确的 HTTP 413，将按确定性拒绝交由死信策略处置。
 超时、缺少可确认的响应和其它结果不明的情形仍按原事件重投。
 
+gRPC 数据面的 `saga.transport.command_result.grpc.request_timeout_ms` 同时约束投递、探测和能力发布。
+省略与显式配置 5000 ms 使用同一 Catalog 合同，共享目录的编排副本使用不一致的有效时限时暂停新业务流量。
+
 动态 Catalog 允许空定义启动；未知或未激活的 workflow 仍确定性拒绝。流程所有者通过
 `#[nasa::saga_workflow]` 提供完整 definition；`napp` 使用 `registry_client` 指定的 Ed25519 私钥对
 canonical artifact 签名并自动发布。Orchestrator 从 `signing_keys` 引用的独立公钥验签，不信任请求

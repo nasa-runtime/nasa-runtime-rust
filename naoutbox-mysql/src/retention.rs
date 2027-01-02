@@ -270,7 +270,7 @@ struct RetentionWindow {
     class_guard: &'static str,
     has_dead_at: bool,
     cutoff_ms: i64,
-    whole_second_cutoff_ms: i64,
+    history_cutoff_ms: i64,
 }
 
 /// 业务作用：确认清理使用的终态时间具有持久的绝对时刻及有效精度。
@@ -297,7 +297,7 @@ pub(super) async fn retention_time_precision_on(
 }
 
 impl RetentionWindow {
-    /// 业务作用：按列实际精度保守计算最短保留期，并保护历史上只保存整秒的时间值。
+    /// 业务作用：按当前精度和可能的历史采样精度计算最短保留期。
     ///
     /// 参数说明：
     /// - `connection`：清理使用的专用数据库会话。
@@ -334,13 +334,13 @@ impl RetentionWindow {
             (_, true) => "dispatched = 1 AND dead = 0 AND dead_at IS NULL",
             (_, false) => "dispatched = 1 AND dead = 0",
         };
-        // 旧表升级后，原先截断的整秒值仍无法还原。额外留足一秒，以免边界处先于保留期删除。
+        // 当前列精度只约束新写入，升级前的截断误差还要用历史时间值单独复验。
         Ok(Self {
             time_column,
             class_guard,
             has_dead_at,
             cutoff_ms: cutoff_ms.saturating_sub(slack_ms),
-            whole_second_cutoff_ms: cutoff_ms.saturating_sub(1_000),
+            history_cutoff_ms: cutoff_ms,
         })
     }
 
@@ -351,9 +351,18 @@ impl RetentionWindow {
     /// 返回：只含内部固定列名和两个参数占位符的谓词，时间阈值由调用方绑定。
     fn eligibility(&self) -> String {
         let time = self.time_column;
+        // UTC 下第一个合法 TIMESTAMP 是 epoch 后一秒。零日期与 NULL 都没有可证明的保留期。
+        // 扩列后仍按时间值能对齐的最粗粒度留足一个刻度，避免把截断的旧值当成精确时刻。
         format!(
-            "{} AND {time} <= FROM_UNIXTIME(? / 1000.0) \
-             AND (MICROSECOND({time}) <> 0 OR {time} <= FROM_UNIXTIME(? / 1000.0))",
+            "{} AND {time} >= FROM_UNIXTIME(1) AND {time} <= FROM_UNIXTIME(CAST(? AS DECIMAL(25,3)) / 1000) \
+             AND {time} <= FROM_UNIXTIME((CAST(? AS DECIMAL(25,6)) * 1000 - CASE \
+                 WHEN MICROSECOND({time}) = 0 THEN 1000000 \
+                 WHEN MOD(MICROSECOND({time}), 100000) = 0 THEN 100000 \
+                 WHEN MOD(MICROSECOND({time}), 10000) = 0 THEN 10000 \
+                 WHEN MOD(MICROSECOND({time}), 1000) = 0 THEN 1000 \
+                 WHEN MOD(MICROSECOND({time}), 100) = 0 THEN 100 \
+                 WHEN MOD(MICROSECOND({time}), 10) = 0 THEN 10 \
+                 ELSE 0 END) / 1000000)",
             self.class_guard,
         )
     }
@@ -789,7 +798,7 @@ async fn oldest_candidate_age(
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(now_ms)
         .bind(window.cutoff_ms)
-        .bind(window.whole_second_cutoff_ms)
+        .bind(window.history_cutoff_ms)
         .fetch_one(connection)
         .await
         .map_err(map_err)
@@ -818,7 +827,7 @@ async fn fetch_candidates(
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(window.cutoff_ms)
-        .bind(window.whole_second_cutoff_ms)
+        .bind(window.history_cutoff_ms)
         .bind(limit)
         .fetch_all(connection)
         .await
@@ -944,7 +953,7 @@ async fn delete_candidates_committed(
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(candidate.id)
                 .bind(window.cutoff_ms)
-                .bind(window.whole_second_cutoff_ms)
+                .bind(window.history_cutoff_ms)
                 .bind(candidate.terminal_time_us)
                 .bind(&candidate.event.event_id)
                 .bind(&candidate.event.aggregate_type)
